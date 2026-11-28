@@ -56,7 +56,7 @@ give a tree search a noisy evaluator.
 
 ## Outline
 
-Thirteen parts and 93 chapters, framed by a preface and an epilogue. The spine
+Thirteen parts and 94 chapters, framed by a preface and an epilogue. The spine
 is the lifecycle of a capability, read as a stack. Each part below links to
 its opening page on the site.
 
