@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.0 - 2026-11-28
+
 ### Added
 
 - **State of the Field, November 2026.** A new page records where models,
