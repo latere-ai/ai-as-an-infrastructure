@@ -38,10 +38,14 @@ func (c *Config) ServingURL() string {
 	return c.DatabaseURL
 }
 
+// parseEnv fills a struct from the environment. It is a variable so a test can
+// make parsing fail, which no string-typed field can do on its own.
+var parseEnv = env.Parse
+
 // Load parses the configuration from environment variables.
 func Load() (*Config, error) {
 	cfg := &Config{}
-	if err := env.Parse(cfg); err != nil {
+	if err := parseEnv(cfg); err != nil {
 		return nil, err
 	}
 	return cfg, nil
