@@ -10,6 +10,24 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Agents, Frameworks, and Sandboxes is rewritten** in English and Chinese as
+  the second chapter under the new conventions. It keeps the running task of
+  The Harness and follows a team that has to choose a framework, connect tools
+  through the Model Context Protocol, and decide where a repository's code
+  runs, with two new diagrams. Ideas that another chapter explains now get a
+  sentence and a pointer.
+
+### Fixed
+
+- **OpenAI's hosted Codex is described as its documentation stands.** The
+  two-phase design is the one OpenAI now calls Codex Cloud (Legacy), and the
+  current design is described beside it.
+- **Two claims in the same chapter say what their sources say:** which branch
+  GitHub Copilot's cloud agent can push to and when workflows run on its
+  changes, and where cache reuse drops in a sample of Copilot traces.
+
 ## v0.11.0 - 2026-11-28
 
 ### Added
