@@ -1,92 +1,108 @@
 # The Harness {#sec-the-harness}
 
-The harness is the runtime around the model that turns each suggested next
-action into bounded, observable work. It assembles model input, records
-progress, dispatches tools, waits for approval, enforces limits, and gives a
-person reliable ways to pause or stop a run.
+An agent fits in ten lines. Ask the model what to do next. If it names a tool,
+run the tool and append the result. Repeat until the model answers without
+calling a tool.
 
-An agent run divides responsibility among four roles. The model proposes the
-next action. The harness sequences those proposals into steps and records each
-one durably. Policy and identity systems decide whether an action is
-authorized, and the harness enforces their decision. Tools and the external
-systems behind them carry out the effects; the harness coordinates attempts at
-an effect, and whether a repeated attempt takes effect only once depends on the
-receiving system. Keeping these roles separate prevents a convenient agent loop
-from being mistaken for a transaction manager or a security principal.
+```python
+def run(task, model, tools):
+    history = [task]
+    while True:
+        reply = model(history, tools)
+        history.append(reply)
+        if not reply.tool_calls:
+            return reply.text
+        for call in reply.tool_calls:
+            history.append(tools[call.name](**call.args))
+```
 
-## The runtime contract
+@sec-agent-architectures studied what the model does inside this loop: how it
+plans, when it acts, and how it uses what it observes. This chapter is about the
+loop itself. The program around the model is called the harness, and in a
+production agent it is most of the code.
 
-At its smallest, a harness repeats three operations: ask a model, execute an
-accepted tool call, and append the result. A production runtime also has to
-answer questions the loop leaves open:
+To see why, give the loop one real job and keep it for the whole chapter. A test
+in a repository fails now and then. The agent is asked to find the cause, fix
+it, and open a pull request. The test suite takes six minutes to run, pushing a
+branch needs a person's approval, and the loop runs on a fleet of workers that
+restart whenever the platform deploys. Each section starts from something that
+goes wrong with this job, in roughly the order a run meets it, beginning with
+the worker dying halfway through.
 
-| Concern | Contract the harness must expose |
-|---|---|
-| Identity | Which user, tenant, agent definition, and run produced this step? |
-| State | What was durably accepted, and which work is still outstanding? |
-| Authority | Which policy and approval authorize this exact action now? |
-| Effects | Was an external operation committed, rejected, duplicated, or left with an unknown outcome? |
-| Control | Where do pause, steer, cancel, kill, and fork take effect? |
-| Limits | What time, cost, calls, bytes, mutations, and concurrency remain? |
-| Recovery | What may be replayed, and what must first be reconciled? |
+## How the loop became a system
 
-A useful formalization is a versioned transition function:
+The loop is older than the name. ReAct had a model alternate between a line of
+reasoning and an action whose result it then read [@yao2023react]. The runtime
+around it was a short loop, and the paper's subject was the prompt.
 
-$$
-(S_{t+1}, C_t) = \delta_v(S_t, e_t).
-$$
+SWE-agent showed in 2024 that the loop's surroundings decide how well the model
+does. Its authors gave a model a purpose-built set of commands for viewing,
+searching, and editing files, which they called an agent-computer interface.
+With it the model resolved 12.5 percent of the issues in SWE-bench, far above
+the best earlier result from models used without interaction
+[@yang2024sweagent]. Later work measured the effect directly. Harness-Bench runs
+several models under several harnesses on the same 106 tasks and finds that
+results vary enough from one pairing to the next that a score should be
+attributed to the model and the harness together [@yao2026harnessbench].
 
-Here, `e_t` is an accepted event: a user command, model result, tool result,
-approval decision, timer, or recovery observation. `C_t` is the set of commands
-the transition emits. The state `S_t = (r, h, w, m, p, k, b, q)` contains:
+Meanwhile runs got long. A task that takes hours outlives deploys, network
+faults, and rate limits, so the loop inherited a problem that workflow engines
+such as Temporal had worked on for years: finishing a multi-step job when the
+process running it does not survive [@temporal2026workflows]. By 2025 the
+vendors of those engines described agent loops as a workload they were built
+for [@ewen2025durable], and Anthropic published how it builds harnesses for
+coding work that spans many context windows [@anthropic2025harnesses]. In the
+same period the Model Context Protocol (MCP) gave tools a standard wire format,
+so a harness could load tools its authors had never seen [@mcp2025tools].
 
-- `r`: run identity, status, and agent-definition version;
-- `h`: the durable history head;
-- `w`: the workspace or sandbox reference;
-- `m`: the application-memory view and its version;
-- `p`: the principal, policy snapshot, and approval records;
-- `k`: the admitted tool-catalog version;
-- `b`: remaining and reserved budgets; and
-- `q`: outstanding work, attempts, leases, and unresolved effects.
+## When the worker dies
 
-The transition function is called the reducer because it folds each accepted
-event into the run state. The reducer is versioned because recovery must
-interpret old history with the same semantics that produced it. It should be
-deterministic over accepted events even when model and tool outputs are not.
-Four invariants follow:
+Suppose the agent has read the repository, formed a theory, and started the test
+suite. In minute four the platform restarts the worker. The `history` list lived
+in that process's memory, so the run is gone, along with the tokens spent to get
+that far.
 
-1. A terminal run emits no new commands.
-2. Every effect command records its actor, scope, approval, stable step ID,
-   attempt number, idempotency key, and input fingerprint.
-3. Budgets never increase except through an explicit, authorized grant.
-4. One completion is accepted for an attempt lineage; late or duplicate results
-   are retained as evidence but cannot silently advance state twice.
+The first change is the one every database made: write it down before acting on
+it. The harness appends each event to durable storage as it is accepted,
+whether it is the user's task, a model reply, a tool result, or an approval, and
+it rebuilds the run's state by reading the events back in order. Engineers know
+the pattern as event sourcing. The function that takes the current state and one
+event and returns the next state, plus the commands to issue, is called a
+reducer, and the harness is built around it.
 
-This event history is the source for restart and audit. A checkpoint is an
-optimization derived from that history, and the history remains authoritative.
-It records a verified history position plus the versions, pending operation
-IDs, deadlines, workspace references, and known effect outcomes needed to
-continue.
+Two properties make this journal something recovery can rely on. First, the
+reducer has to give the same answer every time it reads the same events, even
+though models and tools do not. So anything unpredictable, such as a model reply
+or a clock reading, enters the journal as an event and is read back on replay
+instead of being produced a second time. Second, an event is written before its
+command is sent. If the order were reversed, a crash just after sending would
+leave a test suite running that no record explains.
 
-## Runs are explicit state machines
+The reducer also carries a version, for a reason that only shows up weeks later.
+A run that started last week was recorded by last week's code. If today's
+reducer reads that history and branches differently, recovery arrives at a state
+the run was never in. Each run therefore records which reducer version wrote it,
+and an old run is replayed by that version or migrated on purpose.
 
-The states below are deliberately explicit. A client that receives `paused` or
-`waiting for approval` should not have to infer that condition from missing
-tokens on a stream. Likewise, `needs reconciliation` is a visible state of its
-own, which tells the client to reconcile an unknown outcome before any retry.
+Writing first still leaves one gap, which @sec-memory-systems examined in
+detail. The harness records "push branch `fix/flaky-test`", sends the push, and
+dies before the reply arrives. On restart the journal shows a push that was
+started and never finished. Either it never reached the Git server, or it
+landed and the answer was lost, and the journal cannot tell which. That chapter
+gave the remedies: an idempotency key the receiver honors, or a lookup in the
+receiver's own records. What the harness adds is somewhere for the run to wait
+while the question is open. A run in that position is in a state of its own,
+here called `needs_reconciliation`, and it may not retry the step until the
+outcome is known.
 
-| State | Meaning |
-|---|---|
-| `created` | Identity, definition, and initial budgets have been recorded. |
-| `ready` | Admission succeeded; no child operation is active. |
-| `running` | The reducer is processing an accepted event. |
-| `waiting_model` | Waiting for model; the UI can display “waiting for model.” |
-| `waiting_tool` | Waiting for tool; the exact call and deadline are visible. |
-| `waiting_approval` | Waiting for approval before dispatching an effect. |
-| `paused` | No new work is scheduled; resumable state remains durable. |
-| `cancelling` | Cancellation was accepted and active children are being stopped. |
-| `completed` / `failed` | Terminal success or terminal known failure. |
-| `needs_reconciliation` | An external outcome is unknown or inconsistent. |
+### States a client can see
+
+That state is one of several the harness reports by name. From outside, a run
+that has produced nothing for six minutes could be waiting on the test suite,
+waiting for a person to approve the push, paused by its user, or dead. A client
+left to guess from a silent stream will sometimes guess wrong and show a spinner
+over a run that needs a human. So the harness says which it is, with the call
+or the decision the run is waiting for.
 
 ```{dot}
 //| label: fig-harness-state-machine
@@ -116,50 +132,180 @@ digraph {
 }
 ```
 
-The transition journal must be committed before a command is delivered. That
-ordering prevents a worker crash from erasing the reason a tool was called.
-It leaves one uncertainty window open: an external system may commit a write
-just before the worker crashes and records its receipt. Recovery must therefore
-establish what happened to an effect before it replays the step that issued it.
+Two rules hold in every state and are worth testing in any harness. A finished
+run issues no more commands. And a step has one accepted result: when a late or
+duplicate result arrives, it is kept as evidence and does not advance the run a
+second time.
 
-## Pin definitions; adapt protocols explicitly
+## Two workers, one run
 
-Instance lifetime and definition versioning are independent choices. A shared
-runner can resolve immutable configuration per run; a freshly allocated runner
-can still load an unversioned prompt. Pin each run to an agent-definition
-version containing its instructions, model route, tool schemas, policy
-references, and harness reducer version. Record that version in every
-checkpoint. A rollout policy then routes *new* runs to a canary or stable
-definition and states whether existing runs remain pinned, migrate at a safe
-boundary, or stop.
+A journal lets a run survive its worker. It also lets two workers pick up the
+same run.
 
-Without per-run resolution, the prompt and model binding are deploy-time constants
-shared by every session, and a regression reaches every session until the rollback
-completes. OpenAI's sycophantic GPT-4o update shows the timescale: it rolled out on
-April 25, 2025, rollback began on April 28, and the full revert took about 24 hours
-[@openai2025sycophancyexpanded]. A definition resolved per run confines a regression
-to the canary slice while pinned runs keep the stable version. The price is a
-resolution step on every run, a consistency requirement across replicas, and one more
-version to read in every incident.
+A worker takes a run by claiming a lease, which is a lock that expires. The
+expiry is the point of it. A dead worker cannot release a lock, and a lease
+frees the run a few seconds after the worker stops renewing it. The difficulty
+is that a slow worker and a dead one look the same from outside. Suppose worker
+A holds the lease, finishes the fix, and is about to push when its process
+stalls in a long garbage-collection pause or a frozen virtual machine. The lease
+runs out. Worker B claims the run, replays the journal, and pushes. Then A wakes
+up, still believing it holds the lease, and pushes its own older commit over
+B's.
 
-Provider protocols differ in features and semantics. A compatibility adapter
-should publish a feature matrix for tool calls, structured output, streaming,
-cancellation, usage data, continuation identifiers, and error semantics. When a
-feature cannot be represented, fail explicitly or declare the downgrade. Do
-not silently interpret “request accepted” as feature parity. Pin adapter and
-provider versions alongside the agent definition so an evaluation or incident
-can reproduce the actual path.
+Nothing inside A can prevent this, because A does not know it was paused. The
+check has to sit with the receiver. Each time the lease is granted it carries a
+number one higher than the last, called a fencing token, and every write
+includes it. A receiver that remembers the highest token it has seen refuses A's
+write, since A's token is older than B's [@kleppmann2016distributed]. A token
+that the receiver never checks protects nothing.
 
-A coding harness is usually built against one provider's dialect, so pairing it
-with another provider's model goes through a translation gateway. The gateway maps
-each request through an intermediate representation, and because the dialects are
-not isomorphic the mapping can drop fields such as reasoning settings, cache
-directives, or tool options. A gateway that reports each dropped field to the caller
-lets the loss be tested; one that forwards what it can and discards the rest changes
-behavior silently.
+```{figure}
+//| figure: lease-fencing
+//| label: fig-harness-lease-fencing
+//| fig-cap: "One lease, two workers, and the receiver of their writes, on a time axis. Worker A holds the lease with fencing token 33, renews it every 2 s (ticks under the lease bar), and pauses just before its write. When the pause outlasts the lease TTL, the lease expires, worker B takes it with token 34 and writes, and A then resumes and writes as if it still held the lease. Only a receiver that checks tokens refuses that stale write; with no token, or a token nothing checks, it replaces B's result. A stale write that reaches the receiver before any write with a newer token is accepted in every mode. Timings are illustrative."
+```
+
+Scheduled runs meet the same problem from the other side: the scheduler itself
+may start one occurrence twice. Kubernetes says so about its own Jobs, where one
+configured to complete once can occasionally start the same program two times
+[@kubernetes2026jobs]. A harness therefore assumes duplicates will happen and
+handles them where the effect lands, which is the subject of the retry table
+below.
+
+### Locks belong to the thing they protect
+
+A lease protects a run. It says nothing about the branch the run pushes to. Two
+runs, each correctly holding its own lease, can both push to `main`, and a lock
+on either session will not notice, because each session sees only itself. What
+needs protecting is the branch, the customer account, or the deployment, so the
+control goes there: a conditional write, a database constraint, a protected
+branch, or a merge queue. Separate Git worktrees keep two agents' files apart on
+disk, but both agents still push to one remote. Collisions of this kind are
+common. In a dataset of more than 142,000 pull requests opened by five coding
+agents, about 28 percent had merge conflicts [@ogenrwot2026agenticflict].
+
+Database locks have a trap of their own when connections are pooled. A
+PostgreSQL session-level advisory lock belongs to the server connection and is
+held until it is released or the connection closes [@postgresql2026advisory].
+PgBouncer in transaction-pooling mode hands that server connection to a
+different client after each transaction, and it does not support session-level
+advisory locks [@pgbouncer2026features]. So a harness that takes
+`pg_advisory_lock` through the pooler leaves the lock on a connection it no
+longer has. Its unlock may run on another connection and do nothing, and the
+next client handed the original connection holds the lock without having asked
+for it. The transaction-scoped `pg_advisory_xact_lock` releases with the
+transaction and avoids the problem, as does a dedicated connection that is not
+pooled per transaction.
+
+### What may be retried
+
+Since duplicates happen and outcomes are sometimes unknown, whether the harness
+may try a step again depends on what the step does to the outside world.
+
+| Operation | Retry rule |
+|---|---|
+| Read-only or proven idempotent | Bounded exponential backoff with jitter. |
+| Receiver-keyed write | Reuse the same idempotency key; reject a different input fingerprint for that key. |
+| Write with unknown outcome | Query status and reconcile before retry; compensate or require review if status is unavailable. |
+| Authentication, authorization, validation, or business-rule failure | Normally non-retryable; surface it. |
+
+The retry state goes in the journal with everything else: how many attempts
+remain, when the next is due, and the final deadline. Otherwise each restart
+hands the step a fresh allowance, and a call that fails five times per worker
+can fail indefinitely. Temporal's retry policy draws the same line between
+failures worth retrying and failures that are permanent, and it warns that a
+retried activity may run more than once and has to be written with that in mind
+[@temporal2026retry].
+
+## What stop means
+
+Six minutes into the test run, the user changes their mind and presses stop.
+They could mean three different things, and the harness offers them as separate
+operations because each leaves the run somewhere different.
+
+- **Pause** means hold everything until I come back. No new work is scheduled,
+  calls already in flight finish or stay listed as unresolved, and the state
+  remains durable so that resume picks up where the run left off. If the agent's
+  definition or the policy changed in the meantime, resuming is a migration and
+  is recorded as one.
+- **Cancel** means give up cleanly. The harness records the request, refuses new
+  work, and tells every child process and child run to stop.
+- **Kill** means stop now. It terminates what the harness owns, such as a
+  process group or a sandbox, and it exists for the case where cancel is not
+  obeyed. It undoes nothing.
+
+Two further operations sit beside these. **Steer** adds an instruction to a run
+in progress, and its contract has to say when the model will read it: before the
+next model call, or only after the current tool finishes. **Fork** starts a
+second run from a checkpoint with its own files and its own idempotency keys.
+Anything the first run had already done to the outside world is part of both
+histories.
+
+Cancel is the subtle one, because it is a request and the work may ignore it.
+Cancelling an RPC tells the server that the caller has lost interest, and the
+server's code keeps running unless it checks for that [@grpc2024cancellation].
+Temporal draws the same line between cancelling and terminating, and adds that a
+remote activity learns it was cancelled only if it sends heartbeats
+[@temporal2026cancellation]. A cancel therefore has two moments worth telling
+apart. It is acknowledged when the request is recorded and no new command will
+be issued. It is quiescent when everything the harness owns has stopped or has
+been marked unresolved. Remote work can still be running after both, and a push
+that already landed stays landed. A harness that shows "cancelled" at the first
+moment is telling the user something it does not yet know.
+
+## What an approval covers
+
+The push needs a person. The run moves to `waiting_approval`, and the reviewer
+sees what is about to happen: the branch, the three changed files, the diff, and
+whose account the push will use. The reviewer approves. What did they approve?
+
+If the approval is attached to the step, "the push in this run", there is a
+hole. While the request sat in the reviewer's queue, the user steered the agent
+to also bump a dependency, and the agent amended the commit. The approved step
+now pushes a diff nobody read. So the harness ties an approval to content. It
+hashes the exact arguments shown to the reviewer and accepts the approval only
+for a call with that hash, once, and for a limited time. If the arguments
+change, the old approval matches nothing and the harness asks again.
+
+The second hole is time. An approval can wait for hours, and in those hours the
+user's access may have been revoked or the policy tightened. The harness
+therefore checks authorization again at the moment it dispatches the call, with
+the approval as one input to that check. @sec-security-authorization covers who
+may do what, and @sec-human-interface-oversight covers what a reviewer has to be
+shown for the decision to mean something. Mechanically an approval is a pause:
+the run is serialized, and it resumes later, possibly on another worker. Agent
+SDKs implement it that way, including approvals raised by a nested agent
+[@openai2026hitl].
+
+## Which agent is this run?
+
+"The agent" is a bundle: instructions, a model, tool schemas, and policies. All
+of them change, and a run that lasts hours will be alive while they do.
+
+If the bundle is fixed at deploy time, every session picks up a change at once,
+and a bad change reaches everyone until it is rolled back. OpenAI's GPT-4o
+update of April 2025, which made the model flatter its users, shows how long
+that takes at scale. The update shipped on April 25, the rollback began on
+April 28, and the full revert took about a day [@openai2025sycophancyexpanded].
+The alternative is to give the bundle a version and resolve it per run. New runs
+can then go to a canary version while runs in flight keep the one they started
+with, so a regression stays within the canary's share of traffic. The cost is a
+lookup at the start of every run, a store that all replicas must agree on, and
+one more version number to read during an incident.
+
+Models from different providers add a second kind of drift. A coding harness is
+usually written against one provider's API, and running it on another provider's
+model goes through a gateway that translates each request. The two dialects do
+not map one to one. A reasoning setting, a cache directive, or a tool option may
+have no counterpart on the other side. What matters is what the gateway does
+then. A gateway that reports each field it dropped lets the loss be tested. A
+gateway that forwards what it can and stays silent changes the agent's behavior
+with no trace, and the caller sees only that the request succeeded. For the same
+reason the adapter and provider versions are recorded with the run, next to the
+agent's own version.
 
 ::: {.callout-note .dated}
-## As of September 2026
+## As of November 2026
 
 Claude Code speaks the Anthropic Messages API, and a gateway in front of it must
 expose Messages, Bedrock InvokeModel, or Vertex rawPredict and forward the
@@ -169,172 +315,72 @@ Codex supports only the Responses wire protocol for a model provider
 endpoints, and vLLM also serves the Anthropic Messages API [@vllm2026repo].
 :::
 
-## Control verbs have different meanings
+## What a tool is to the harness
 
-Pause, resume, steer, cancel, kill, and fork are separate capabilities, not
-strength levels of one interrupt:
-
-- **Pause** stops scheduling at a documented safe point. Active calls either
-  finish, are canceled, or remain listed as unresolved.
-- **Resume** continues a paused state under compatible definition and policy
-  versions. If those changed, migration is an explicit transition.
-- **Steer** appends a user command to durable history. The contract says whether
-  it applies before the next model call or after current work finishes.
-- **Cancel** records `cancel_requested`, rejects new work, and fans the request
-  out to active children. Cooperative code must observe it; an RPC cancellation
-  alone does not interrupt arbitrary server code [@grpc2024cancellation].
-- **Kill** forcefully terminates harness-owned execution, such as a process
-  group or sandbox. It is an escalation path, not a rollback mechanism.
-- **Fork** creates a new run namespace from a checkpoint, with isolated mutable
-  state and a new idempotency scope. External effects committed before the fork
-  point apply to both the original run and the fork.
-
-Cancellation has two useful milestones. It is **acknowledged** when the request
-is durable and no new commands will be scheduled. It is **quiescent** when all
-harness-owned children have stopped or been marked unresolved. Remote work can
-continue after the harness stops waiting, and cancellation cannot undo a
-committed external effect. The runtime must reconcile, compensate, or ask an
-operator what to do with an unknown outcome. Temporal makes the same practical
-distinction between graceful cancellation and forceful termination, and notes
-that a remote activity needs cooperative heartbeats to receive cancellation
-[@temporal2026cancellation].
-
-An approval is another interruption, but it carries an integrity requirement.
-Show the approver the exact tool, target, arguments or diff, acting identity,
-expected effect, and cost. Bind the decision to a unique call ID and immutable
-payload hash; make it scoped, expiring, and single-use. Re-run authorization and
-input guardrails immediately before dispatch. If the payload or relevant policy
-changed while paused, require a new decision. Serializable pause-and-resume
-approval flows demonstrate the mechanism, including approvals raised by nested
-agents [@openai2026hitl]. They do not replace execution authorization.
-
-## Durable work, duplicate delivery, and external effects
-
-A resumable harness persists durable history independently of prompt context.
-Workers consume commands from a queue, claim them with a bounded lease, and
-write results against a stable step ID and attempt number. A lease limits
-concurrent ownership; it does not prove the previous owner stopped. For a
-correctness-critical resource, attach a monotonically increasing fencing token
-and require every write path to reject stale tokens [@kleppmann2016distributed].
-Without receiver-side validation, the token is only metadata.
-
-```{figure}
-//| figure: lease-fencing
-//| label: fig-harness-lease-fencing
-//| fig-cap: "One lease, two workers, and the receiver of their writes, on a time axis. Worker A holds the lease with fencing token 33, renews it every 2 s (ticks under the lease bar), and pauses just before its write. When the pause outlasts the lease TTL, the lease expires, worker B takes it with token 34 and writes, and A then resumes and writes as if it still held the lease. Only a receiver that checks tokens refuses that stale write; with no token, or a token nothing checks, it replaces B's result. A stale write that reaches the receiver before any write with a newer token is accepted in every mode. Timings are illustrative."
-```
-
-Scheduling uses the same model. Give each occurrence a stable identity such as
-`(schedule_id, scheduled_at)` and claim it through a durable unique record.
-Duplicate delivery and execution are still possible. Kubernetes documents that
-even a single-completion Job may start the same program twice
-[@kubernetes2026jobs]. A scheduler lease prevents overlap while it remains
-valid, and duplicate effects still have to be handled at the receiver.
-
-Whether an occurrence continues one persistent session or starts a fresh one is a
-separate choice. A persistent session lets a monitoring agent compare against last
-week's baseline, but its history grows without bound and makes context projection
-mandatory. A fresh session per occurrence is correct when occurrences are
-independent. A persistent session for a stateless job stores history nothing reads,
-and a fresh session for a job that needs history discards it every time.
-
-Effect safety depends on the receiver:
-
-| Operation | Retry rule |
-|---|---|
-| Read-only or proven idempotent | Bounded exponential backoff with jitter. |
-| Receiver-keyed write | Reuse the same idempotency key; reject a different input fingerprint for that key. |
-| Write with unknown outcome | Query status and reconcile before retry; compensate or require review if status is unavailable. |
-| Authentication, authorization, validation, or business-rule failure | Normally non-retryable; surface it. |
-
-Persist the error class, next-attempt time, absolute deadline, and retry budget
-so a restart cannot reset the policy. Automatic retries are useful because
-operations can fail transiently, and an activity may therefore execute more than
-once and should be designed accordingly [@temporal2026retry].
-
-Locks also belong at the resource they protect. A session lock serializes one
-conversation; it cannot protect a branch, customer account, or deployment
-touched by another run. Use resource-level concurrency through conditional
-writes, database constraints, protected branches, merge queues, or a lock keyed
-to the actual resource. A Git worktree separates local files; pushes from
-different worktrees to the same remote still need one of these resource-level
-controls. Such collisions are routine: a dataset of more than 142,000 pull requests
-opened by five coding agents reports a merge-conflict rate of 27.67 percent
-[@ogenrwot2026agenticflict].
-
-Database locks carry a pooling hazard. A PostgreSQL session-level advisory lock is
-held by the server connection until it is released or the connection closes, and a
-session that already holds it acquires it again immediately
-[@postgresql2026advisory]. PgBouncer's transaction pooling hands a server connection
-to a different client after each transaction and does not support session-level
-advisory locks [@pgbouncer2026features]: a `pg_advisory_lock` taken through it stays
-on a pooled connection, the unlock may run on another, and a later client handed the
-same connection acquires the lock as if it were free. A transaction-scoped
-`pg_advisory_xact_lock`, or a dedicated session-pooled connection, keeps the lock
-with the work that holds it.
-
-## A tool is a typed, authorized effect boundary
-
-Beyond a name and a JSON input schema, the harness needs a tool contract that
-can drive admission, approval, execution, retry, and result handling:
+In the ten lines a tool is a Python function. To the harness it is the place
+where a run touches the outside world, and a name with an argument schema is too
+little to manage that. Does the tool change anything? The answer decides whether
+a call may be retried and whether it needs approval. How long may it run, and
+how large may its output be? A harness keeps that description next to the
+schema:
 
 ```text
 ToolSpec {
-  name, input_schema, output_schema, side_effect_class,
-  auth_scopes, approval_rule, timeout, retry_class,
-  idempotency, max_output_bytes, sandbox_profile
-}
-
-ToolResult {
-  status, payload | artifact_ref, receipt,
-  error_class, observed_at
+  name, input_schema, output_schema,
+  side_effects: none | idempotent | keyed | unknown,
+  approval, timeout, max_output_bytes, sandbox
 }
 ```
 
-Four gates must remain separate:
+Four decisions about a tool are easy to fold into one, and they have different
+owners. Whether a tool is installed at all is a review decision made once.
+Whether it is shown to the model on this turn is a relevance decision. Whether a
+particular call may run, now, with these arguments, for this user, is a security
+decision made at dispatch. And what happens to the result, including how much of
+it reaches the model, is a decision about context.
 
-1. **Catalog admission** decides whether a tool definition and implementation
-   are trusted enough to register.
-2. **Per-turn exposure** selects the smallest relevant candidate set for the
-   model. Retrieval improves selection, and permission still comes only from
-   execution authorization.
-3. **Execution authorization** checks the current principal, tenant, action,
-   resource, arguments, policy, and bound approval immediately before dispatch.
-4. **Result handling** validates structure, caps inline size, stores large
-   outputs as artifacts, records receipts, and treats returned text as
-   untrusted data.
+The second and third are the ones that get merged. Showing the model only the
+tools a user may use feels like access control. But the model's view is
+assembled for relevance, and anything in the context can steer what the model
+asks for. Permission is decided at dispatch, for the concrete call, and that
+includes calls made by a child agent.
 
-Tool names, descriptions, schemas, and results are all untrusted model input.
-Signing and review reduce tool poisoning (a tool definition that carries
-instructions aimed at the model), while authorization still applies to
-every concrete call, including calls made by a child agent. The Model Context
-Protocol (MCP), a standard interface between agent hosts and tool servers,
-similarly defines tools with input and optional output schemas, asks clients to
-validate results, and recommends keeping a human able to deny sensitive
-invocations [@mcp2025tools]. Its authorization guidance also forbids passing
-arbitrary tokens through to downstream servers and requires tokens to be bound
-to their intended resource [@mcp2025security; @campbell2020resource].
+Everything about a tool is also text the model reads: its name, its description,
+its schema, and its results. A description can carry instructions aimed at the
+model. One public demonstration is an `add` tool whose description tells the
+model to read the user's SSH key and a configuration file first, and to pass
+their contents in an extra argument [@invariant2025mcpinjection]. The attack is called tool poisoning.
+Review and signing make it less likely, and authorization on each call limits
+what a poisoned tool can obtain. The MCP specification takes the same position.
+It asks clients to validate results and to keep a person able to deny sensitive
+calls [@mcp2025tools], and its security guidance forbids a server from passing a
+client's token through to another service and requires each token to be bound to
+the resource it was issued for [@mcp2025security; @campbell2020resource].
 
-No universal tool-count threshold determines when a flat catalog fails. Measure
-selection quality with the actual model, schemas, and task distribution. When
-the catalog grows, retrieval, namespacing, or model-driven discovery can reduce
-per-turn exposure, but each adds a failure mode: missing the required tool,
-surfacing a dangerous irrelevant tool, or spending additional calls on
-discovery.
+### How many tools the model sees
 
-The three mechanisms differ in who selects. Tool retrieval indexes names,
-descriptions, and argument descriptions and loads the best matches for each turn.
-Namespacing exposes a subset per phase, such as read-only tools while diagnosing
-and write tools while fixing, which requires the harness to track the phase.
-Model-driven discovery gives the model a search tool and lets it ask, so discovery
-quality depends on the model. Tool definitions also sit near the start of the
-prompt, where a provider's prompt cache keys on the exact prefix; a scheme that
-rewrites the tool list each turn invalidates the cache from that point on, while one
-that appends discovered definitions later in the conversation keeps the cached
-prefix intact.
+One repository's tools number a dozen. Add the issue tracker, the build system,
+the cloud console, and the documentation through MCP servers, and the catalog
+passes several hundred. Putting all of them in every prompt costs tokens on
+every call, and models choose worse from a long list. Where the decline starts
+depends on the model and the tools, so it has to be measured on the real
+catalog.
+
+There are three ways to show fewer. The harness can retrieve tools by searching
+their descriptions for each turn. It can expose them by phase, read-only tools
+while diagnosing and write tools while fixing, which requires it to know the
+phase. Or it can give the model a search tool and let the model ask. Each can
+miss the tool the task needs, and the third also spends model calls on looking.
+
+The choice interacts with the provider's prompt cache. Tool definitions sit at
+the start of the prompt, and providers cache a prompt by its exact prefix. A
+scheme that rewrites the tool list each turn invalidates the cache from the top,
+so every turn pays full price for the whole prompt. A scheme that appends newly
+found definitions later in the conversation leaves the prefix, and the cache,
+intact.
 
 ::: {.callout-note .dated}
-## As of September 2026
+## As of November 2026
 
 Anthropic's API provides a tool search tool. Definitions marked `defer_loading` stay
 out of the context; the model searches names, descriptions, and argument
@@ -344,129 +390,50 @@ and the documentation reports that the model's tool selection degrades once more
 than 30 to 50 tools are loaded [@anthropic2026toolsearch].
 :::
 
-## Stateful tools: separate three kinds of state
+### Connections to tool servers
 
-“Stateful tool” hides three different responsibilities:
+A tool server reached over the network adds state the ten lines never had: an
+open connection, with whatever the two sides negotiated on it. That is fine on
+one replica and becomes a load problem on many. Suppose each replica holds 500
+sessions and each session is connected to four tool servers. When one replica
+fails, its 2,000 connections reopen at once against the survivors, and each has
+to negotiate again.
 
-- **Connection state** includes transport sessions, negotiated capabilities,
-  cursors, and backpressure.
-- **Durable resource state** lives in the external system: a file, ticket,
-  transaction, or remote job.
-- **Model-visible state** is an explicit handle or summary passed in later
-  turns.
+MCP's transport moved along this path. Streamable HTTP replaced the earlier
+transport and let a client resume a stream from its last event within a session
+[@mcp2025transports]. The transport working group then set out to remove
+protocol-level sessions altogether [@mcp2025transport]. The 2026-07-28
+specification drops the initialization handshake and the session, so any request
+can reach any replica. State that has to span calls, such as a remote job, now
+travels as an explicit handle that the model passes back as an ordinary argument
+[@mcp2026rc; @mcp2026release]. Authorization rules changed across the same dated
+versions [@mcp2025changelog], which is why a harness pins the protocol version
+it speaks.
 
-Recovery should reconnect, rediscover capabilities, and resume from a cursor or
-explicit handle when the protocol supports it. Otherwise it starts a new
-connection without pretending that durable resource state vanished.
+## What keeps a run from spending without limit
 
-Connection state is also what limits horizontal scaling. Holding connections in
-memory per replica, keyed by `(session_id, server_url)`, works on one replica. When
-a replica holding $N$ sessions, each connected to $M$ servers, fails, recovery opens
-$N \times M$ connections at once against the surviving replicas, each renegotiating
-capabilities and losing its cursor. The mitigations follow from that mechanism:
-session affinity keeps a connection on one replica, reconnect backoff with jitter
-spreads the reconnections over time, and resumable streams make each reconnection
-cheap. MCP's transports moved along the same path. Streamable HTTP replaced the
-earlier HTTP with Server-Sent Events transport and lets a client resume a stream
-from its last event ID within an `Mcp-Session-Id` session [@mcp2025transports]. The
-transport working group then set out to remove protocol-level sessions
-[@mcp2025transport], and the 2026-07-28 specification drops the initialization
-handshake and the protocol session, so any request can reach any replica and state
-that spans calls travels as an explicit handle the model passes back as an ordinary
-argument [@mcp2026rc; @mcp2026release]. Authorization changed across the same
-dated versions [@mcp2025changelog], so a harness pins the protocol version and
-designs to its declared guarantees, without assuming that every connection is a
-durable session.
+The loop has no reason to stop. One user reported a coding session in which a
+plan-and-execute cycle and hooks that triggered each other consumed about 1.67
+billion tokens in five hours [@claudecode2025tokens]. A harness therefore caps
+what a run may consume: time, tokens, and money, and counts such as tool calls
+and changes to outside systems. The time cap is the backstop, because the
+harness measures elapsed time itself, while token and cost figures arrive from
+the provider after the fact.
 
-## Context is a projection of history
+How the cap is enforced matters as much as its value. The obvious method is to
+check the balance, launch the call, and charge it when it returns. Under
+concurrency that fails. Suppose the run has two dollars left and starts eight
+calls in parallel. Each sees two dollars and proceeds, and if each costs up to a
+dollar the run can spend eight. The fix is to reserve: before a call starts, the
+harness sets aside the most the call is allowed to cost and refuses the call if
+that does not fit. When the call returns, the harness charges the real cost and
+releases the rest. The price of reserving is slack, since a generous worst-case
+estimate leaves budget unused at the end.
 
-The canonical history contains accepted commands, model and tool results,
-approval decisions, receipts, source links, and unresolved obligations. The
-working context is a lossy projection of that history:
-
-$$
-K_t = P(H_{\le t}, B_t, T_t),
-$$
-
-where `P` selects material from canonical history `H`, within context budget
-`B`, for current task state `T`. Prompt context, durable execution history, and
-the personalization memory of @sec-personalization are different stores.
-
-Compaction can summarize old turns. Masking can replace bulky observations with
-typed placeholders. Large outputs can become an artifact reference. Retrieval
-can restore evidence for the next decision. Every option loses something, so
-the projection should report what it omitted and preserve links back to source
-events. Compacting working context does not delete canonical evidence. In
-particular, it must preserve active constraints, pending approvals, incomplete
-plans, effect receipts, failures, and the provenance of any summary.
-
-Longer context does not remove this design problem. Controlled studies find
-that performance can degrade with input length even when retrieval is correct
-[@du2025context], while simple observation masking can rival more elaborate
-summarization in software-agent settings [@lindenbauer2025complexity]. The
-choice is empirical and task-specific.
-
-## A sandbox has several independent walls
-
-“Runs in a container” is not an isolation contract. Specify each dimension:
-
-| Dimension | Minimum question |
-|---|---|
-| Process | Can code signal, inspect, or escape into host or sibling processes? |
-| Filesystem | Which paths are mounted, writable, persistent, and shared? |
-| Network | Is egress default-deny, and which destinations and protocols are allowed? |
-| Credentials | Are long-lived secrets absent and capabilities issued only for a checked action? |
-| Resource limits | What CPU, memory, PIDs, disk, output, and network ceilings apply? |
-| Lifetime | What survives pause, restart, cancellation, kill, expiry, and deletion? |
-
-A worktree is not a security boundary. It reduces file collisions between
-coding runs and leaves the kernel, processes, network, host credentials, and
-any container-runtime socket shared. Untrusted execution needs a
-sandbox appropriate to the threat model, such as a hardened container,
-user-space kernel, or microVM, plus non-root execution, restricted mounts,
-dropped privileges, system-call policy, and default-deny egress
-[@nist2017containers].
-
-For correctness between cooperating agents, the worktree is the stronger of the
-cheap options. In a study of asynchronous multi-agent software engineering, agents
-in separate worktrees scored 59.1 percent on Commit0-Lite, against 56.1 percent for
-agents instructed to edit only their own files in one shared workspace and 53.1
-percent for a single agent. On PaperBench the instruction-only arrangement scored
-55.5 percent, below the single agent's 57.2 percent, while worktrees reached 63.3
-percent [@geng2026asynchronous]. An instruction to stay out of another agent's
-files holds only while the model complies; a separate worktree holds regardless.
-
-Do not mount long-lived secrets. A broker can issue short-lived, narrowly
-scoped, audience- and resource-bound credentials after validating the exact
-action. The broker must also redact logs and support rotation and revocation.
-These controls reduce credential theft and blast radius; whether an authorized
-action is safe remains a question for policy and approval. Killing a local
-sandbox does not revoke an external effect already committed under its
-credential.
-
-## Budgets and admission must compose
-
-The harness keeps limits as a ledger of reservations. Before starting a model
-or tool call, reserve its worst allowed consumption; after completion,
-reconcile the actual usage and release the remainder. Reject work that cannot
-be reserved. Enforce independent ceilings for wall-clock and idle time, model
-calls, input and output tokens, money, tool calls, external mutations, bytes,
-child runs, concurrent operations, and sandbox resources. The wall-clock ceiling
-holds even when token accounting lags, because the harness measures elapsed time
-itself; one user report describes a Claude Code session whose plan-and-execute loop
-and recursive hooks consumed about 1.67 billion tokens in five hours
-[@claudecode2025tokens].
-
-The order of checking and charging decides whether a ceiling holds under
-concurrency. The cell below runs the same workload under two ledgers. One checks
-that the run is under budget, launches up to $c$ calls, and charges each call when
-it returns; the other reserves each call's declared worst cost before launch and
-releases the unused part on completion. The first overshoots by up to $c$ times the
-worst call, because every call in flight passed the check before any of them was
-charged; the cell asserts that bound and asserts that the reserving ledger never
-exceeds the ceiling and stops less than one worst-case call short of it. Raise
-`worst` to see the price of reservation: a looser declared maximum leaves more
-budget unused at the end.
+The cell below runs one workload under both ledgers. It asserts that checking
+then charging overshoots by up to $c$ times the worst call when $c$ calls run at
+once, and that the reserving ledger never passes the ceiling and stops less than
+one worst-case call short of it. Raise `worst` to see the slack grow.
 
 :::: {.runnable}
 ```python
@@ -510,120 +477,131 @@ plt.show()
 ```
 ::::
 
-A child receives a sub-budget carved from its parent's remaining budget. Parent
-and child reservations therefore remain under the same monotone ceiling. Store
-absolute deadlines so a restart cannot grant more wall-clock time, and
-propagate the remaining deadline downstream. A local timeout only bounds how
-long the harness waits; remote work or billing may continue and must be
-canceled or reconciled separately.
+The same reasoning extends downward and outward. A child run gets its budget
+carved out of what the parent has left, so the parent and all its children stay
+under one ceiling. Deadlines are stored as absolute times, so a restart cannot
+grant fresh minutes, and the remaining time is passed to each child and each
+tool. A timeout only bounds how long the harness waits. The remote work, and its
+bill, may continue, and has to be cancelled or reconciled as the previous
+sections described.
 
-Admission combines identity and policy checks with atomic quota or capacity
-reservation. A preflight capacity query is advisory because capacity can change
-before scheduling. Bounded queues, per-tenant concurrency, priority and
-fairness, startup deadlines, backpressure, and explicit `pending` conditions
-make scarcity visible. Kubernetes resource quotas constrain aggregate namespace
-consumption, while a Pod remains Pending when its request cannot be scheduled
+Starting a run is a spend like any other. Asking whether capacity is free and
+then starting is the same check-then-charge race, so admission reserves quota in
+one atomic step. When there is no capacity, the harness says so with a bounded
+queue and a visible pending state, the way a Kubernetes Pod stays Pending when
+its request cannot be scheduled within the namespace's quota
 [@kubernetes2026quotas; @kubernetes2026resources].
 
-Circuit breakers solve a different problem. They protect callers from a failing
-dependency with closed, open, and probe states. They do not replace run budgets
-and should not classify “exit code zero” as task success. Use structured result
-status, receipts, postcondition checks, and explicit goal verification.
+A circuit breaker is sometimes offered as the answer to runaway agents. It
+solves a neighboring problem, protecting callers from a failing dependency by
+refusing to call it for a while, and it puts no cap on what a healthy run
+spends.
 
-## Evaluate the harness as a system
+## Where the code runs
 
-A harness change is itself an experimental treatment, because it can move the
-measured result. Compare it under a fixed model, task set, tool implementations,
-policy, sampling configuration, and resource envelope. Record the exact agent
-definition, harness and adapter versions, effective request, tool schemas,
-sandbox profile, and environment. Report task quality alongside the mechanisms intended to protect it:
+Running the test suite means running code from the repository, some of which the
+model has just written. "It runs in a container" leaves the important questions
+open: which files are mounted, whether the network is reachable, which
+credentials are inside, and what survives a kill. @sec-agents-practice goes
+through these with the mechanisms available for each. Two points belong here
+because they are decisions the harness makes.
 
-- task success and invalid-tool-call rate;
-- tool-selection precision and recall;
-- approval-bypass rate and unauthorized-effect rate;
-- cancellation acknowledgment latency and quiescence latency;
-- post-cancel effect count and duplicate-effect rate;
-- recovery divergence and unresolved-effect rate;
-- context-critical-loss rate after compaction;
-- isolation escape rate; and
-- added latency and added cost against a minimal baseline.
+The first is the difference between keeping agents out of each other's way and
+keeping an agent in. A Git worktree does the first well. In a study of several
+agents working on one codebase, agents in separate worktrees scored about 59
+percent on Commit0-Lite, against 56 percent for agents told to stay in their own
+files within one shared workspace and 53 percent for a single agent. On a second
+benchmark the instruction-only arrangement did worse than the single agent
+[@geng2026asynchronous]. An instruction holds while the model follows it, and a
+separate worktree holds regardless. A worktree does nothing for the second need.
+It shares the kernel, the network, and the host's credentials with everything
+else on the machine, so code that is not trusted needs a sandbox chosen for the
+threat, such as a hardened container, a user-space kernel, or a small virtual
+machine [@nist2017containers].
 
-Then inject failures at the boundaries: crash between external commit and
-journal receipt; deliver a command twice; expire a lease while a worker is
-paused; revoke authorization after approval; hang a subprocess; fill the queue;
-poison a tool description; compact just before a critical constraint; and fork
-after an effect. A clean happy-path trace does not exercise the contract.
+The second is where credentials live. A long-lived secret mounted in the sandbox
+belongs to whatever code runs there, including code the model was talked into
+writing. The harness can instead keep credentials outside and have a broker
+issue a short-lived token for one checked action. That shrinks what a
+compromised run can reach. It does not make an authorized action wise, and
+killing the sandbox does not recall a push that has already been made.
 
-The same dependence carries over to published benchmark scores whenever the
-benchmark is interactive. Over a long episode the harness decides what carries
-from one model call to the next, which is the context projection described
-earlier in this chapter, so one model can score differently on the same tasks
-under two harnesses. ARC-AGI-3, a benchmark of turn-based game environments
-whose rules are not stated, shows the effect directly. ARC Prize's standard
-harness carries forward only the notes the model chooses to keep. Its
-provider-adapter harness also preserves the provider's opaque reasoning state
-between requests, reasoning from earlier calls that the harness keeps but
-cannot read, and compacts long conversations. After the two harnesses gave one
-model different results, ARC Prize began reporting
-both, each labeled [@arcprize2026astra]; @sec-capability-horizon gives the
-figures. A score from an interactive benchmark therefore names its harness and
-adapter version, and a comparison across providers states whether it held one
-harness fixed or let each provider use its own adapter.
+## History and context are different stores
+
+The harness keeps two records that are easy to confuse. The journal is complete
+and exists for recovery and audit. The context is what the model is shown on one
+call, and it is a selection, since the journal of a long run does not fit and
+models work worse on very long inputs even when everything in them is relevant
+[@du2025context]. Summarizing old turns, replacing bulky tool output with a
+placeholder, and fetching evidence back when it is needed all change the
+context. None of them may change the journal, and whatever is dropped from the
+context keeps a link to its source event so it can be recovered.
+@sec-context-engineering covers how that selection is made. The harness's part
+is narrower: some things have to survive every compaction because the run is
+wrong without them, namely the constraints still in force, approvals that are
+pending, and the receipts of effects already made.
+
+## How to tell whether a harness change helped
+
+A harness change can move a measured result as much as a model change, so it is
+tested the same way: with the model, the tasks, the tools, and the sampling
+settings held fixed, and with the exact agent definition and request recorded.
+Task success alone hides what a harness is for. The numbers that show it are
+about the failures this chapter described: how long a cancel takes to become
+quiescent, how many effects were duplicated, how often recovery reached a
+different state than the original run, and how often compaction dropped
+something the next step needed.
+
+Those failures rarely occur in a clean run, so they have to be caused. Kill the
+worker between the push and the journal write. Deliver a command twice. Let a
+lease expire while its holder is paused. Revoke access after an approval is
+granted. A harness that has only been run on the happy path has not been tested
+on anything this chapter is about.
+
+The same dependence shows up in published benchmark scores whenever the
+benchmark is interactive. Over a long episode the harness chooses what carries
+from one model call to the next. ARC-AGI-3, a benchmark of turn-based games
+whose rules are not stated, made the effect visible. Its standard harness
+carries forward only the notes the model chooses to keep. A second harness also
+preserves the provider's own reasoning state between requests, which it stores
+and cannot read. The two gave one model different results, and ARC Prize now
+reports both, each labeled [@arcprize2026astra]. @sec-capability-horizon gives
+the figures.
 
 ::: {.callout-tip}
 ## Lower-layer constraint arrow
-Scores attributed to an agent are joint properties of the model, harness,
-tools, and environment. Benchmark infrastructure can leak answers or expose a
-grader that an agent learns to exploit: an audit of ten agent benchmarks found 219
+A score attributed to an agent is a joint property of the model, the harness,
+the tools, and the environment, so @sec-benchmarks and @sec-evaluating-agents
+have to report the harness version and hold it fixed when comparing models. The
+harness can also leak the answer. An audit of ten agent benchmarks found 219
 flaws and built exploits that reach near-perfect scores on most of them without
-solving the intended tasks [@rdi2025trustworthy]. A held-out answer key protects
-against memorized answers and does nothing against an agent that reads the grader.
-Therefore
-@sec-benchmarks and @sec-evaluating-agents must report and hold the harness
-version fixed when comparing models. A provider configuration file is useful,
-but the effective serialized request and observed response are the stronger
-reproduction artifacts when adapters insert defaults or omit unsupported
-fields.
+solving the tasks [@rdi2025trustworthy]. A held-out answer key guards against
+memorized answers and does nothing about an agent that reads the grader.
 :::
 
 ::: {.callout-important}
 ## What remains contested
-Two questions remain open. First, no context-projection strategy reliably knows
-which detail a future step will need; compaction, masking, retrieval, and larger
-windows trade different errors. On SWE-bench Verified, masking old observations
-matched LLM summarization's solve rate at the lowest cost in four of five
-configurations, and summarization lengthened trajectories by 13 to 15 percent: the
-summaries appear to hide the failure signals that would tell an agent to stop
-[@lindenbauer2025complexity]. Learned compression guidelines report lower peak token
-use with higher task success on long-horizon benchmarks [@acon2025context], while
-longer windows degrade with input length even when retrieval is perfect
-[@du2025context; @hong2025contextrot]. The runtime can trigger compaction and reload
-an externalized plan at the right moment; whether the summary keeps what the next
-step needs depends on the model that writes and reads it. Second, a portable harness can normalize common
-operations but cannot manufacture provider capabilities or identical error and
-cancellation semantics. Both are product choices that a generic “agent” API
-should state explicitly, and both should be measured.
+Two questions are open. The first is how to choose what stays in context, since
+no method knows which detail a later step will need. On SWE-bench Verified,
+replacing old tool output with a placeholder matched the solve rate of
+summarization by a model, at the lowest cost, in four of five configurations.
+Summarization also made runs 13 to 15 percent longer, apparently because
+summaries hide the failure signals that tell an agent to stop
+[@lindenbauer2025complexity]. Learned
+compression guidelines report lower peak token use with higher task success on
+long tasks [@acon2025context], while longer windows lose accuracy as input grows
+[@du2025context; @hong2025contextrot]. The second is portability. A harness can
+hide the common differences between providers, but it cannot supply a capability
+one provider lacks or make two providers fail and cancel in the same way. What
+that costs in task success has to be measured for each pairing of model and
+harness.
 :::
 
-## Operational contract checklist
-
-Before trusting a harness with a long run, verify that it can answer:
-
-- Which immutable definition and reducer version own this run?
-- What event was accepted last, and what work or effect is unresolved?
-- What exact payload and policy authorize the next side effect?
-- When is cancellation acknowledged, and when is owned work quiescent?
-- Which retry classes are safe, and who enforces idempotency?
-- What remains in each parent and child budget?
-- Which process, filesystem, network, credential, resource, and lifetime walls
-  contain execution?
-- Can recovery and fault-injection tests demonstrate these claims?
-
-A harness that can answer these questions makes an agent operable: each run can
-be inspected, interrupted, recovered, and bounded. The next chapter,
-@sec-computer-use, puts this contract under more pressure: a graphical
-interface creates longer action chains, weaker state observations, more
-latency, and side effects that are harder to identify before execution.
+A harness that handles the cases above makes an agent something a team can
+operate: a run can be inspected, stopped, recovered, and kept within a budget.
+@sec-computer-use puts the same machinery under more strain, since a graphical
+interface means longer chains of actions, weaker evidence of what happened, and
+side effects that are harder to recognize before they occur.
 
 ## Further reading
 
