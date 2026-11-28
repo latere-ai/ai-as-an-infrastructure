@@ -10,6 +10,47 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Added
+
+- **State of the Field, November 2026.** A new page records where models,
+  methods, measurement, mathematics, serving, compute, power, safety, and law
+  stood on 28 November 2026. It covers the two months since the September page,
+  which is unchanged, and each section opens with what changed since then.
+
+### Changed
+
+- **Dated evidence is current to 28 November 2026.** The "As of" blocks in 46
+  chapters were rechecked against their sources in both languages: model
+  lineups and prices, benchmark and time-horizon results, the mathematics
+  claims released as Lean code, serving engines and price tiers, accelerators,
+  export rules and power, safety ratings and evaluation incidents, law, and
+  market and adoption figures. A block reads "As of November 2026" only where
+  its claims were checked again, and a sentence whose source could not be
+  reached stays under its September date (12 blocks in 10 chapters). Every
+  changed fact was read at its source a second time by a separate checker.
+- **The Harness is rewritten** in English and Chinese around one running task,
+  with the reasons for each mechanism and the history behind it.
+- **The model tables and routing example in Choosing a Model name current
+  models,** the benchmark headroom figure uses November leaderboard data, and
+  twelve source summaries on the References page are up to date.
+- **`CONVENTIONS.md` is rewritten.** It now says what a chapter does, which
+  patterns to cut, and how dated evidence is kept. `tools/prose-metrics.py`
+  compares chapters on those patterns.
+- The preface no longer carries the note about the author's own products as
+  worked examples, because no chapter uses them.
+- The Chinese edition uses one term for fencing token in the chapters and the
+  two figures that had three.
+
+### Fixed
+
+- Compute Markets and Unit Economics said the newest price-trend analysis from
+  Epoch AI dated from March 2025; one from 22 September 2026 is now reported.
+- Choosing a Model called DeepSeek's V4-Pro a preview; it has been generally
+  available since 13 August 2026.
+- The Harness attributed a 27.67 percent merge-conflict rate to more than
+  142,000 agent pull requests; the rate is for the 107,000 that could be
+  replayed.
+
 ## v0.10.12 - 2026-11-15
 
 ### Changed
