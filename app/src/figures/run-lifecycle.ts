@@ -195,7 +195,7 @@ const labels = {
     eCancel: "取消",
     panel: "持久运行记录",
     kState: "状态",
-    kGen: "代次（隔离令牌）",
+    kGen: "代次（防护令牌）",
     kWorkers: "成员",
     kStep: "最近进度",
     kCkpt: "最新已提交检查点",
