@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.1 - 2026-11-28
+
 ### Changed
 
 - **Agents, Frameworks, and Sandboxes is rewritten** in English and Chinese as
