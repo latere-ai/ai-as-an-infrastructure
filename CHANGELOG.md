@@ -10,6 +10,12 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Fixed
+
+- **Bookmarks save and page views are counted again.** The server expected
+  capitalized field names in those two requests and rejected the lowercase
+  ones the reader sends, so every bookmark and every page view failed.
+
 ## v0.11.1 - 2026-11-28
 
 ### Changed

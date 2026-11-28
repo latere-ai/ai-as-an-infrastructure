@@ -14,6 +14,14 @@ import (
 	"github.com/latere-ai/ai-as-an-infrastructure/internal/store"
 )
 
+// pageReq names one page in a request body. The members are spelled out
+// because the decoder matches names exactly and the reader sends them in
+// lower case.
+type pageReq struct {
+	Lang string `json:"lang"`
+	Path string `json:"path"`
+}
+
 // registerAccount wires the per-user account routes onto the mux.
 func (h *Handler) registerAccount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/view", h.recordView)
@@ -44,7 +52,7 @@ func (h *Handler) myNotes(w http.ResponseWriter, r *http.Request) {
 // recordView counts a page view (public). The visitor is the logged-in sub, else
 // a persistent anonymous cookie, so unique visitors are deduplicated.
 func (h *Handler) recordView(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Lang, Path string }
+	var req pageReq
 	if !decode(w, r, &req) {
 		return
 	}
@@ -100,8 +108,11 @@ func (h *Handler) toggleBookmark(w http.ResponseWriter, r *http.Request) {
 	if u == nil {
 		return
 	}
-	var req struct{ Lang, Path string }
-	if !decode(w, r, &req) || !validLang(req.Lang) {
+	var req pageReq
+	if !decode(w, r, &req) {
+		return
+	}
+	if !validLang(req.Lang) {
 		writeErr(w, http.StatusBadRequest, "bad request")
 		return
 	}
@@ -155,7 +166,10 @@ func (h *Handler) createNote(w http.ResponseWriter, r *http.Request) {
 		Body   string        `json:"body"`
 		Anchor *store.Anchor `json:"anchor"`
 	}
-	if !decode(w, r, &req) || !validLang(req.Lang) {
+	if !decode(w, r, &req) {
+		return
+	}
+	if !validLang(req.Lang) {
 		writeErr(w, http.StatusBadRequest, "bad request")
 		return
 	}
