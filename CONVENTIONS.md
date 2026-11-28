@@ -1,168 +1,253 @@
 # Authoring Conventions
 
-This book follows a design-first philosophy. The goal of every chapter is that
-a reader finishes able to answer "why is it built this way?", not merely "what
-does the code do?".
+This book explains why AI systems are built the way they are. A chapter has
+done its job when a reader can say what problem a design solves, what was tried
+before it, and what it costs, and when reading it felt like being walked
+through a system by someone who built one. This file says how chapters are
+written so that both hold.
 
-## The section arc
+## The reader
 
-Each substantial section moves through the same arc:
+The book has one reader: a strong software engineer who is new to machine
+learning. They know systems, complexity, and distributed computing. They do not
+know what a loss, a policy, or an embedding matrix is. A chapter that assumes
+they do reads as steep, and a chapter that explains what a mutex is reads as
+slow. Every chapter is written for this reader, including the late ones.
 
-1. **Problem.** What essential problem does this component solve? What are
-   the real constraints: latency, cost, memory, scale, safety, correctness?
-2. **Design.** What core idea answers the problem? What is the principle or
-   theoretical foundation behind it?
-3. **Evolution.** How did the design get here? What earlier approaches came
-   first, and why were they superseded? Trace the lineage through papers,
-   proposals, and released systems.
-4. **Trade-offs.** What is sacrificed for what benefit? Where are the
-   boundaries and the known gaps?
-5. **Implementation.** Only when it clarifies the design: minimal
-   pseudocode, a config sketch, or operational reality.
+## What a chapter does
 
-In this book the arc carries the engineering-to-theory motion inside each
-chapter: the practice is established first, then the foundations that
-explain it.
+**It starts from something the reader already has.** A program they could
+write, a system they have operated, or the previous chapter's result. The
+chapter's subject enters when that starting point fails. The harness chapter
+opens with a ten-line agent loop and asks what happens when the worker
+running it dies.
 
-## The reader and the on-ramp
+**It follows one case.** Pick one concrete task or system and keep it for the
+whole chapter: one pull request, one support ticket, one training run. Each new
+mechanism arrives because the case breaks in a new way. A reader who can picture
+the case can check every claim against it. A chapter with no case can only be
+taken on trust.
 
-The book assumes one reader and holds that level steady: a strong software
-engineer who is new to machine learning. They know systems, complexity, and
-distributed computing, but not ML-specific vocabulary. This assumption is what
-keeps the difficulty even. A chapter that quietly assumes the reader already
-knows what loss, a policy, or an embedding matrix is reads as steep; a chapter
-that re-explains systems basics reads as slow. Write for this reader in every
-chapter, including the late ones.
+**Every rule comes with the failure it prevents.** "Attach a fencing token to
+each write" is half of a sentence. The other half is the worker that pauses for
+ten seconds, loses its lease, wakes up, and overwrites a newer result. If the
+failure cannot be named, the rule is probably not needed.
 
-Four rules follow from that, and they are the most common readability defects
-the book has had:
+**It tells the history where history explains the design.** Who met the problem
+first, what they built, why that was replaced. Name the system and the year and
+cite the primary source. A chapter with no dates and no named systems is a
+checklist, and a checklist does not explain why.
 
-1. **Introduce before use. A glossary link is not an introduction.** The first
-   time a chapter leans on a term a SWE-new-to-ML would not know, give it a
-   one-clause plain-language gloss in the prose itself. A linear reader does not
-   click `@gls-...` away mid-sentence, so a glossary entry does not discharge the
-   debt. The test: read the chapter top to bottom assuming zero outside
-   knowledge and no clicking; every term must be defined at or before its first
-   substantive use. This bites hardest on the *protagonist* term, the one the
-   chapter's payoff depends on (loss in scaling, the policy in RLHF, the
-   embedding matrix in tokenization): define that one first and plainly.
+**It says what a design costs.** Each mechanism trades something away: latency,
+money, generality, a guarantee. Say what, in the same paragraph as the benefit.
 
-2. **Openers orient, they do not roll-call.** The lead paragraph names the
-   problem and the through-line, not every mechanism the chapter will cover. A
-   reader cannot hold ten undefined nouns at once. Signpost the order (the
-   memory-scheduling chapter's "the mechanisms form a dependency chain ..." is
-   the model), then let each section introduce its own terms when it needs them.
+**It has one home for each idea.** An idea is explained in full in one chapter.
+Other chapters give it a sentence and a cross-reference. Before explaining
+idempotency keys, approval binding, version pinning, or release gates again,
+find the chapter that owns the idea and point to it.
 
-3. **Keep the gradient even. On-ramp before every cliff.** Roughly one new idea
-   per paragraph. Put an intuition or a concrete picture *before* a dense formula
-   or a compressed derivation, never after. Where a passage is optional depth
-   (an alternative derivation, a frontier aside), mark it as skippable so the
-   floor does not drop out without warning. The failure pattern is a gentle
-   paragraph followed immediately by a wall of stacked unknowns.
+**It stops when the argument is done.** No closing checklist that restates the
+sections and no paragraph announcing the next chapter beyond one sentence.
 
-4. **No paragraph out of nowhere.** Every paragraph connects to the one before
-   it. When the subject shifts, a forward-pointer or a scope-fence says why
-   ("this chapter handles learned rewards; checkable rewards are in @sec-..."),
-   so a switch reads as structure rather than a digression. If a chapter's
-   paragraphs could be reordered without a reader noticing, its joints are
-   under-specified.
+Five questions test whether a chapter is complete. They are a test, not a
+template for headings. What problem is this, and under which constraints? What
+is the idea that answers it? How did the field get here? What is given up? How
+is it implemented?
 
-One more, against the opposite failure: **do not over-repeat.** An example or a
-figure earns one representation, not three. Restating the same thesis four times
-or walking the same toy example as stepper, diagram, and code makes the gradient
-flat and the chapter feel padded. Say it once, well.
+## Writing that explains
 
-These apply to both language trees. The ZH twin mirrors the EN concept order, so
-an on-ramp added in EN is ported to ZH, not re-invented.
+These habits make technical prose easy to follow. Each is stated with its
+reason.
 
-## Code and citation
+- **One point per paragraph, with its reason.** A paragraph that states three
+  facts and explains none gives the reader nothing to hold on to. Words like
+  because, so, but, and for example are how a paragraph shows its reasoning. A
+  page without them is a list of assertions.
+- **Examples.** At least one per section, in the reader's situation: "suppose
+  the tests take six minutes and the worker is restarted in minute four".
+- **Headings that name the question or the thing.** "What does stop mean?" and
+  "Leases and fencing" tell the reader what the section holds. "Separate
+  evidence from the decision" is an instruction, and the reader does not yet
+  know why they should follow it.
+- **The field's own words.** Use the term engineers already use (event sourcing,
+  write-ahead log, canary) and define a new one only when no existing word fits.
+- **Few numbers in running prose.** About one per hundred words, rounded, on
+  one baseline. A paragraph of percentages belongs in a table or a dated block.
+  State a ratio in one form: "takes 30 percent less time" or "1.4 times as
+  fast", never "30 percent faster" for a cut in time.
+- **Introduce a term before using it.** A glossary link is not an introduction.
+  Give a one-clause plain gloss the first time a chapter leans on a term this
+  reader would not know, and define the chapter's central term first.
+- **An even gradient.** Roughly one new idea per paragraph, with the picture
+  before the formula. Mark optional depth as skippable.
 
-- Prefer pseudocode and minimal sketches. Show ten lines that convey the
-  idea, not a hundred that reproduce a file.
+## What to cut
+
+The patterns below produce text that sounds authoritative and teaches little.
+Each comes with an example.
+
+**A list where an explanation should be.** A sentence that names seven things
+has explained none of them.
+
+> A compatibility adapter should publish a feature matrix for tool calls,
+> structured output, streaming, cancellation, usage data, continuation
+> identifiers, and error semantics.
+
+Pick the one or two items the reader needs, say what goes wrong with them, and
+leave the rest out or put them in a real table. A list in running prose stays
+short, three or four items, and names things the reader already understands or
+the next sentences explain.
+
+**A rule with no reason.** Sentences that open with a command (Pin, Bind,
+Record, Do not) and move on.
+
+> Bind the decision to a unique call ID and immutable payload hash; make it
+> scoped, expiring, and single-use.
+
+Say what happens without it: the reviewer approves a three-file change, the
+agent amends the commit while the approval is pending, and an approval tied to
+the step now covers a change nobody read.
+
+**Defining by negation.** "X is not Y" tells the reader what to stop thinking
+and nothing about what to think.
+
+> "Runs in a container" is not an isolation contract. A worktree is not a
+> security boundary.
+
+Say what the thing is and what it protects against. One contrast per section is
+emphasis. Ten per chapter is a tic.
+
+**A formula that restates a sentence.** Math earns its place when something is
+computed from it or a bound follows from it.
+
+> Admit(a,u,j,r,t) = P(a) ∧ B(a,u,j,t) ∧ O(a,u,j,t) ∧ C(a,u,j,r,t) ∧ E(a,u,j,r,t)
+
+This says "all five conditions must hold" and adds five symbols to remember. A
+state written as an eight-letter tuple is the same mistake.
+
+**A table whose cells are lists.** A table is for lookup along two real
+dimensions. A two-column table with a label and a comma-separated list is a
+bulleted list drawn with borders.
+
+**A coined label.** "Rights-readiness", "effect boundary", "assembly contract".
+If the field has no such term, the reader has to learn a word that works only
+in this book. Describe the thing in plain words.
+
+**Recaps and signposts.** A closing section that turns each earlier heading
+into a checklist question. An opener that lists every section to come. "The
+next section shows". "As this chapter has shown".
+
+**The same pitch throughout.** Every sentence the same length and the same
+weight, none of them an example, a doubt, or a step back to say what just
+happened.
+
+**Filler.** Em dashes, "it should be emphasized that", "truly", "precisely",
+"a useful formalization is", a system that "decides to" do something.
+
+`tools/prose-metrics.py` counts several of these per chapter (sentences that
+open with a command, sentences with four or more commas, negations, numbers per
+hundred words, table rows). It is a way to see where a chapter stands next to
+the others. It is not a gate, and a chapter can score well and still explain
+nothing.
+
+## Durable text and dated evidence
+
+Most of a chapter should stay true for years. What will not, such as model
+names, prices, benchmark scores, product limits, and legal deadlines, lives in a
+dated block:
+
+```markdown
+::: {.callout-note .dated}
+## As of November 2026
+
+...
+:::
+```
+
+- Keep the explanation outside the block free of snapshot figures, so a monthly
+  refresh edits blocks and not arguments.
+- Change a block's month only when its claims were checked against their
+  sources that month. A relabel with no recheck is a false statement.
+- Each chapter's review date is in `app/src/data/review-dates.json`. Move it
+  when the chapter was reviewed, for both languages at once.
+- `field/YYYY-MM` is the State of the Field page for that month. A new edition
+  is a new page. Past editions are never revised.
+- A dated fact comes from a page somebody read in that review: the lab's own
+  release or pricing page, the regulator's text, the paper, the benchmark's own
+  leaderboard. Mark a company's statement about itself as a vendor claim and an
+  unreviewed paper as a preprint.
+
+## Sources and code
+
+- Prefer primary sources: papers, proposals, design documents, commit messages,
+  author posts. Each chapter closes with **Further reading**, first-hand
+  sources first, with full metadata.
+- Anchor a version-specific claim to a version, a commit, or a date.
 - Cite real source as `symbol, path` (for example `vllm.LLMEngine.step,
-  vllm/engine/llm_engine.py`) so a reader can check it directly.
-- Never paste full source functions or exhaustive struct definitions.
-- Anchor version-specific claims to a concrete version or commit.
-- Close each chapter with **Further reading**: first-hand sources first
-  (papers, proposals, design docs, commit messages, author posts) over
-  secondhand retellings, each with full metadata.
+  vllm/engine/llm_engine.py`) so a reader can check it.
+- Code is a sketch: ten lines that carry the idea. No full functions and no
+  exhaustive struct definitions.
+- A runnable cell implements the chapter's mechanism, draws the result, and
+  asserts it against a closed form or a second method. A cell that prints a
+  table the prose already gave is cut.
 
-## Math and diagrams
+## Math and figures
 
 - Math is LaTeX: inline `$...$` and display `$$...$$`.
-- Diagrams and charts are figure modules embedded with a `` ```{figure} ``
-  block (see `app/src/figures/README.md`): the build renders each one to
-  inline SVG, so it reads without script, and the browser adds its controls.
-  A structural diagram with nothing to vary can be Graphviz in a
-  `` ```{dot} `` block, also rendered at build time. The reader does not
-  render Mermaid, and the lint rejects a mermaid fence. Verify a figure at the
-  mobile column width, not just that its source parses.
+- A figure is a module embedded with a `` ```{figure} `` block (see
+  `app/src/figures/README.md`). The build renders it to inline SVG and the
+  browser adds controls. A structural diagram with nothing to vary can be
+  Graphviz in a `` ```{dot} `` block. The reader does not render Mermaid.
+- A figure answers the question its paragraph asks. One figure per mechanism,
+  and no figure that repeats a table.
 - A figure drawn from measured data takes it from a script under
-  `tools/figure-data/` that regenerates it, and says where the data come
-  from.
-- Every figure has a Chinese twin with the same inputs and the same meaning.
+  `tools/figure-data/` and says where the data come from.
+- Check a figure at phone width. Every figure has a Chinese twin with the same
+  inputs.
 
-## Tone
+## Two callouts
 
-- Warm and scholarly, walking alongside the reader. Preempt confusion:
-  "a reader may wonder why...".
-- No em dashes. Use commas, periods, or colons.
-- No filler openings ("it should be emphasized that"), no intensifiers
-  ("truly", "precisely"), no false agency ("the system decides to").
-- Complete, declarative sentences.
+- **What's contested** (`::: {.callout-important}`). Where the field has not
+  settled a question, state the positions and who holds them.
+- **Constraint arrow** (`::: {.callout-tip}`). Where a lower layer decides an
+  upper layer's choice, name both ends: the serving cost of a token justifies
+  training a smaller model for longer, and the harness moves an evaluation
+  score.
 
-## Cross-references and links
+The structure test expects both in every substantive chapter. Write them as
+arguments with evidence, at the place in the chapter where they apply.
 
-Use Pandoc-style labels for cross-references (`@sec-scaling-laws`) and relative
-links within the book tree. Keep section anchors stable across edits.
+Two ideas recur across the book without a callout: the three loops (training,
+inference, agentic) as one control structure, and the questions of capability,
+cost, and trust that a design has to answer.
 
-## Debate boxes and constraint arrows
+## Cross-references
 
-Two callouts carry the book's intellectual signature and belong in chapters
-that warrant them.
+Use labels (`@sec-scaling-laws`, `@fig-...`) and relative links inside the book.
+Keep `{#sec-...}` anchors stable, since other chapters and outside links point
+at them.
 
-- **What's contested** (`::: {.callout-important}`). Where the field is
-  genuinely unsettled, state the live debate with named positions rather
-  than papering over it. Scaling ratios, DPO-variant efficacy, whether RLVR
-  teaches new reasoning, whether sparse autoencoders are the right
-  interpretability primitive, and benchmark-versus-harness measurement are
-  the recurring ones.
-- **Constraint arrow** (`::: {.callout-tip}`). Where a lower layer dictates
-  an upper layer's choice, name it. The serving cost of a token justifies
-  over-training a smaller model; the key-value cache size motivates an
-  attention variant; the harness moves an evaluation score. These arrows are
-  the payoff of reading the stack in order.
+## Two languages
 
-Two motifs run through the prose without needing a callout: the **three
-loops** (training, inference, agentic) as one recurring control structure,
-and the **capability, efficiency, trust** lens that closes a chapter.
+The book has two trees, `en/` and `zh/`. A chapter has the same path and the
+same `{#sec-...}` label in both, and each tree is ordered by its `book.yml`.
+The tests compare the two for headings, anchors, citations, cross-references,
+display math, figures, code fences, and table rows, so an edit lands in both
+trees in one commit.
 
-## Language trees
+The Chinese chapter is written from the meaning, in the order a Chinese engineer
+would explain it. It is not a sentence-by-sentence translation.
 
-The book has two parallel language trees, `en/` and `zh/`. A chapter exists as
-the same path under both trees with the same `{#sec-...}` label, and each tree
-is ordered by its `book.yml` manifest. The zh side follows the project
-translation glossary: keep code, symbols, math, URLs, and author names
-byte-verbatim, use Chinese punctuation, and never carry over an em dash.
-
-Chinese prose should read native, not translated: professional, direct, and
-not over-explained. Preserve structure, code, formulas, diagrams, citations,
-runnable blocks, visualizations, `{#sec-...}` / `{#fig-...}` labels, and
-`@sec` / `@fig` / `[@cite]` references.
-
-- Avoid formulaic openings such as "this chapter explains..." and start each
-  chapter in its own way.
-- Use the established agent phrasing: a model is wrapped in an execution loop.
-- Break English-style stacked modifiers into shorter sentences.
-- Translate idiomatically rather than literally. For example, "didn't buy
-  anything" should become the Chinese equivalent of "gained nothing".
-- Vary sentence length. Do not make every sentence fully padded and complete.
-- Use parallel structures and "not X but Y" sparingly.
-- Do not over-explain. Make the point and move on.
-- Use plain accurate words, not coined clever terms.
-- Translate abstract headings by meaning. For example, "live tensions" should
-  become "open trade-offs", not a literal "living tension".
-- Use full-width Chinese punctuation in Chinese prose: ，。：；？！「」（）。
-  Keep punctuation inside code, formulas, URLs, and English titles unchanged.
-- Make cross-reference prose read naturally. Prefer "留到 @sec-X 再谈" or
-  "@sec-X 会进一步展开" over stiff constructions such as "归 @sec-X 去管".
+- Code, symbols, math, URLs, and author names stay byte for byte.
+- Full-width punctuation in Chinese prose: ，。：；？！「」（）. Punctuation
+  inside code, formulas, URLs, and English titles is unchanged. No em dash.
+- Follow the glossary for terms. An agent is a model wrapped in an execution
+  loop (模型套上执行循环).
+- No formulaic opening such as "本章介绍". Each chapter starts in its own way.
+- Break stacked modifiers into shorter sentences, and vary sentence length.
+- Use "不是……而是……" and parallel structures sparingly, for the same reason
+  the English avoids defining by negation.
+- Plain accurate words, not coined ones. Translate an abstract heading by its
+  meaning.
+- Cross-references read naturally: "留到 @sec-X 再谈", "@sec-X 会进一步展开".
+- Make the point and move on.
