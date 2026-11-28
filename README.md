@@ -132,12 +132,11 @@ ground is those cross-layer arrows, especially where silicon, electricity,
 geography, price, and operational contracts constrain what the model stack can
 become.
 
-Every section moves through Problem, Design, Evolution, Trade-offs, and
-Implementation, so a reader finishes able to answer "why is it built this
-way?". Live debates get a "what's contested" box rather than being papered
-over. Chapters on fast-moving topics keep their dated evidence in an "As of"
-section, and every chapter shows the date it was last reviewed under its
-title.
+A chapter starts from a problem, gives the design that answers it, says where
+the design came from and what it costs, and only then turns to practice. Open
+debates get a "what's contested" box. Chapters on fast-moving topics keep
+their dated evidence in an "As of" section, and every chapter shows the date
+it was last reviewed under its title.
 
 ## Citing
 

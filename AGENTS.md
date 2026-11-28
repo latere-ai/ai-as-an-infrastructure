@@ -20,13 +20,23 @@ every Go file carries the SPDX notice the license gate checks.
 
 ## Authoring philosophy
 
-Read [`CONVENTIONS.md`](CONVENTIONS.md) before writing. Every section runs
-Problem, Design, Evolution, Trade-offs, Implementation, and leaves the
-reader able to answer "why is it built this way?". Add a "what's contested"
-box where the field is unsettled and a "constraint arrow" where a lower
-layer dictates an upper one. Trace history through primary sources, keep
-code minimal and cite it as `symbol, path`, close each chapter with Further
-reading.
+Read [`CONVENTIONS.md`](CONVENTIONS.md) before writing. A chapter starts from
+something the reader already has, follows one concrete case, gives every rule
+the failure it prevents, tells the history where it explains the design, and
+leaves the reader able to say why the thing is built this way. Each idea has
+one home chapter; other chapters point to it. The file also names the
+patterns to cut: lists in place of explanation, rules without reasons,
+definitions by negation, formulas that restate a sentence, coined labels, and
+closing checklists. A chapter marks open debates in a "what's contested" box
+and marks a choice forced by the layer beneath it with a "constraint arrow".
+History comes from primary sources, code stays minimal and is cited as
+`symbol, path`, and each chapter closes with Further reading.
+
+Facts that age (model names, prices, scores, deadlines) live in dated
+"As of <Month Year>" blocks. Change a block's month only when its claims were
+checked against their sources that month, and move the chapter's date in
+`app/src/data/review-dates.json` with it. `field/YYYY-MM` is the monthly
+State of the Field page; a past edition is never revised.
 
 ## Build and verify
 
@@ -52,8 +62,11 @@ reading.
 ## Writing conventions
 
 - No em dashes. Use commas, periods, or colons. No filler, no intensifiers.
-- The zh side follows the project translation glossary: code, symbols, math,
-  URLs, and author names byte-verbatim.
+- The zh side is written from the meaning, not sentence by sentence, and
+  follows the project glossary: code, symbols, math, URLs, and author names
+  byte-verbatim.
+- `python3 tools/prose-metrics.py [part]` prints per-chapter counts of the
+  patterns CONVENTIONS.md names. It is a comparison aid, not a gate.
 
 ## Deploy
 
