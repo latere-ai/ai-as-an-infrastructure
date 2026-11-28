@@ -3,13 +3,13 @@
 // do not edit by hand.
 //
 // Source: https://metr.org/assets/benchmark_results_1_1.yaml
-// Retrieved 2026-09-24; sha256 aae31902b0519a4da73e16643915e5e8aca13cd3315c3aac893ce3d6dfe92ad9;
+// Retrieved 2026-11-28; sha256 aae31902b0519a4da73e16643915e5e8aca13cd3315c3aac893ce3d6dfe92ad9;
 // long_tasks_version 799cc9c4b4483a93fc3445623a49ea1bd74fdeb2.
 
 export const SOURCE = {
   benchmark: "METR-Horizon-v1.1",
   url: "https://metr.org/assets/benchmark_results_1_1.yaml",
-  retrieved: "2026-09-24",
+  retrieved: "2026-11-28",
 } as const;
 
 // The file's own fits, in days: all history (the stitched series) and models
