@@ -1,8 +1,28 @@
-import re, sys, pathlib, json
-root = pathlib.Path(sys.argv[1])
+"""Per-chapter prose counts for the English tree, as a way to compare chapters.
+
+Usage, from the repository root:
+
+    python3 tools/prose-metrics.py            # every chapter
+    python3 tools/prose-metrics.py practice   # one part
+
+Columns: W prose words; wps words per sentence; conn connectives (because, so
+that, however, for example ...) per 1,000 words; num numerals per 100 words;
+imp percent of sentences that open with a command; neg negations per 1,000
+words; semi semicolons per 1,000 words; short percent of sentences of nine
+words or fewer; enum percent of sentences with four or more commas; bul percent
+of lines that are list items; tbl table rows; heads headings.
+
+Code, display math, tables, and dated blocks are left out of the prose counts.
+The numbers show where a chapter stands next to the others. They do not say
+whether it explains anything; CONVENTIONS.md does.
+"""
+import re, sys, pathlib
+root = pathlib.Path('.')
+part = sys.argv[1] if len(sys.argv) > 1 else '*'
 def strip(text):
-    out=[]; lines=text.split('\n'); i=0; infence=False
-    for ln in lines:
+    text = re.sub(r'^:::+ \{\.callout-note \.dated\}\n.*?\n:::+$', '', text, flags=re.S | re.M)
+    out=[]; infence=False
+    for ln in text.split('\n'):
         if ln.startswith('```'):
             infence = not infence; continue
         if infence: continue
@@ -12,7 +32,7 @@ CONN = re.compile(r'\b(because|since|so that|therefore|thus|hence|however|for ex
 IMPER = re.compile(r'^(Do not|Don\'t|Use|Keep|Record|Pin|Store|Treat|Report|Measure|Make|Give|Show|Bind|Persist|Enforce|Reject|Require|Separate|Run|Set|Start|Choose|Prefer|Avoid|Never|Always|Check|Test|Log|Version|Track|Add|Put|Name|State|Define|Compare|Hold|Write|Read|Build|Assign|Limit|Cap|Validate|Verify|Ensure|Apply|Attach|Emit|Expose|Fail|Return|Route|Scope)\b')
 NEG = re.compile(r'\b(is not|are not|does not|do not|cannot|not a|not an|rather than|instead of|, not )\b', re.I)
 rows=[]
-for f in sorted((root/'en').glob('*/[0-9]*.qmd')):
+for f in sorted((root/'en').glob(part + '/[0-9]*.qmd')):
     L = strip(f.read_text())
     prose=[]; bullets=0; table=0; heads=0
     para=[]
@@ -46,4 +66,3 @@ for f in sorted((root/'en').glob('*/[0-9]*.qmd')):
 hdr=['f','W','wps','conn','num','imp','neg','semi','short','enum','bul','tbl','heads']
 print('\t'.join(hdr))
 for r in rows: print('\t'.join(str(r[h]) for h in hdr))
-json.dump(rows, open(sys.argv[2],'w'))
