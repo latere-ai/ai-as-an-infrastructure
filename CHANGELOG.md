@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.2 - 2026-11-28
+
 ### Fixed
 
 - **Bookmarks save and page views are counted again.** The server expected
