@@ -1,84 +1,62 @@
 # Diffusion and Flow Matching {#sec-diffusion}
 
-Part I followed models that assign probability by predicting the next token.
-Part II begins with another choice: define a simple corruption or transport path
-between data and a known reference distribution, then learn how to travel back
-to data. @gls-diffusion, the train-by-adding-noise and generate-by-denoising
-recipe, is a major model family for image, audio, and video generation.
-@gls-flow-matching instead trains a velocity field, a function that gives, for
-each point and time, the direction and speed at which a sample moves toward data.
-The two families overlap mathematically, but neither is a universal replacement
-for the other or for autoregression.
+A language model from Part I writes its reply one token at a time. Each call to
+the network adds one position, and the work of earlier calls stays in a cache.
+An image generator works on the whole picture at once. It starts from a grid of
+random numbers the size of the output, and each call to the network revises
+every position, so the calls follow one another as the steps of a sampler, the
+loop that turns noise into an output. @gls-diffusion and @gls-flow-matching
+models generate this way. @sec-nar-lm compares the two orders of generation for
+text.
 
-The families differ from autoregression in where sequential dependence lives.
-An autoregressive model waits for the previous output position. A diffusion or
-flow sampler, the loop that turns reference noise into an output, can update all
-positions in its current state together, but it repeats a full network
-evaluation over several noise levels or solver steps. Each evaluation still pays
-for the representation's size and the model's architecture. Fewer sampling
-steps count as an improvement only when quality and per-step cost are measured
-alongside the step count.
+Follow one generator through the chapter. A team serves a text-to-image model
+that makes 1,024-pixel square images. An autoencoder, a pair of networks trained
+to compress an image and to restore it, maps each image to a 128-by-128 grid
+called the latent. The network reads that grid in two-by-two patches, so each
+call processes 4,096 positions. The sampler runs 50 steps and calls the network
+twice in each, with the prompt and without it, because @gls-cfg combines the two
+predictions to follow the prompt more closely [@ho2022cfg], as @sec-multimodal
+explains. Run in sequence or as one batch, the two are full passes over 4,096
+positions each, so they count as two calls: 100 per image. Suppose a call takes
+40 ms on the team's GPU. An image takes four seconds, and the product needs it
+in under one, which allows fewer than 25 calls. Where do the hundred calls come from,
+which of them can go, and what does removing them cost?
 
-## Choose a factorization
+## Why an image takes many steps
 
-For an ordered representation $x=(x_1,\ldots,x_n)$, where $x$ denotes the
-complete output, autoregression writes
+A generative adversarial network (GAN), introduced by Goodfellow and colleagues
+in 2014, makes a sample in one forward pass of a generator trained against a
+discriminator, a second network that learns to tell generated samples from real
+ones [@goodfellow2014gan]. When Dhariwal and Nichol showed in 2021 that
+diffusion models could produce better images, they said why GANs were being
+left behind: they captured less of the data's diversity than likelihood-based
+models and were often difficult to train, collapsing without carefully chosen
+settings [@dhariwal2021]. Diversity differs because a likelihood loss is charged
+for every real example the model makes improbable, while a discriminator objects
+only to samples that look fake. The switch cost speed, since every denoising
+step is another forward pass [@dhariwal2021]. The team's hundred calls are that
+cost.
 
-$$
-p(x)=\prod_{i=1}^{n}p(x_i\mid x_{<i}).
-$$
+The steps come from the construction. Sohl-Dickstein and colleagues proposed in
+2015 to destroy the structure of data slowly, by adding a little noise many
+times, and to train a network to undo one step at a time [@sohldickstein2015].
+When a step adds only a little Gaussian noise, the step that reverses it is also
+Gaussian, so the network only has to estimate its mean and covariance. A large
+step has no reversal that simple, and their image models used 1,000 steps. The
+idea was inspired by non-equilibrium statistical physics, but what carried over
+is the mathematics of a gradual corruption and its reversal, with no physical
+process inside the model (@sec-borrowed-ideas).
 
-Here, $x_i$ is output position $i$, $x_{<i}$ is every earlier position, and
-$p$ is the modeled probability distribution. This factorization gives text a
-natural streaming interface and lets an end-of-sequence symbol choose the output
-length. Images and audio can also be serialized into tokens, but no single
-serialization is always the best inductive bias for their spatial or temporal
-structure. An inductive bias is the structural assumption a model builds in
-about its data.
+## Adding noise and learning to remove it
 
-Diffusion and flow models choose a state shape first, then revise that state as
-a whole. That makes editing, infilling, and global coordination natural, but
-usually requires a fixed or separately predicted shape. The two differ in how
-they run:
-
-| Property | Autoregressive model | Diffusion or flow model |
-|---|---|---|
-| Serial axis | output positions | denoising or solver steps |
-| Work per serial step | usually one new token with cached history | one full-state network evaluation |
-| Length | emitted until a stop condition | chosen before or outside the path |
-| Revision | earlier outputs are normally fixed | all current positions may change |
-| Common strengths | streaming, variable length, token likelihood | fixed-shape generation, editing, infilling |
-
-These are tendencies. Blockwise and speculative methods mix them, while
-compressed latent representations change what one “position” costs.
-
-## Build the discrete diffusion process
-
-Diffusion probabilistic models were introduced by Sohl-Dickstein et al. in 2015
-as a learned reversal of a gradual noising process inspired by nonequilibrium
-thermodynamics [@sohldickstein2015]. The widely used @gls-ddpm, Ho et al.'s 2020
-denoising-diffusion formulation, chooses a prescribed Gaussian Markov chain
-[@ho2020ddpm]:
-
-$$
-q(x_t\mid x_{t-1})
-=\mathcal N\!\left(x_t;\sqrt{\alpha_t}\,x_{t-1},\beta_t\mathbf I\right),
-\qquad
-\alpha_t=1-\beta_t,
-\qquad
-\bar\alpha_t=\prod_{s=1}^{t}\alpha_s.
-$$
-
-Here, $x_0$ is a data sample; $x_t$ is its corrupted state at step
-$t\in\{1,\ldots,T\}$; $q$ is the fixed forward process; $\beta_t\in(0,1)$ is
-the variance added at step $t$; $\alpha_t$ is the retained fraction for that
-step; $\bar\alpha_t$ is the cumulative retained fraction; $\mathbf I$ is the
-identity covariance; and $\mathcal N(x;m,C)$ is a Gaussian density over $x$
-with mean $m$ and covariance $C$. The sequence of $\beta_t$ values is the noise
-schedule. It has hyperparameters, but no learned parameters.
-
-Gaussian composition makes the marginal at any step available without running
-the intervening chain:
+@gls-ddpm, the formulation Ho, Jain, and Abbeel published in 2020, is where most
+image systems start [@ho2020ddpm]. Write $x_0$ for a clean sample (for the team,
+one latent grid) and $x_t$ for it after $t$ noising steps. Step $t$ scales the
+state by $\sqrt{1-\beta_t}$ and adds Gaussian noise of variance $\beta_t$. The
+$\beta_t$ values form the noise schedule, and Ho et al. used $T=1{,}000$ steps
+with $\beta_t$ rising linearly from $10^{-4}$ to $0.02$. Because a sum of
+Gaussian draws is Gaussian, any step can be reached from the clean sample in one
+jump:
 
 $$
 q(x_t\mid x_0)
@@ -86,37 +64,16 @@ q(x_t\mid x_0)
 (1-\bar\alpha_t)\mathbf I\right),
 \qquad
 x_t=\sqrt{\bar\alpha_t}\,x_0
-+\sqrt{1-\bar\alpha_t}\,\epsilon,
-\quad \epsilon\sim\mathcal N(0,\mathbf I).
++\sqrt{1-\bar\alpha_t}\,\epsilon.
 $$
 
-Here, $\epsilon$ is fresh standard Gaussian noise. If $\bar\alpha_T$ is close
-to zero, the terminal marginal $q(x_T)$ is approximately standard normal. It is
-not exactly standard normal for an arbitrary finite schedule.
+$\bar\alpha_t$, the product of $1-\beta_s$ over the first $t$ steps, is the
+share of the signal's variance still present, and $\epsilon$ is standard
+Gaussian noise. By step 1,000 almost no signal is left.
 
-Generation needs a learned reverse transition,
-
-$$
-p_\theta(x_{t-1}\mid x_t)
-=\mathcal N\!\left(x_{t-1};\mu_\theta(x_t,t),
-\Sigma_\theta(x_t,t)\right),
-$$
-
-where $p_\theta$ is the model with parameters $\theta$,
-$\mu_\theta$ is its reverse mean, and $\Sigma_\theta$ is a fixed or learned
-reverse covariance. In the common noise-prediction parameterization, the mean is
-
-$$
-\mu_\theta(x_t,t)
-=\frac{1}{\sqrt{\alpha_t}}
-\left(x_t-\frac{\beta_t}{\sqrt{1-\bar\alpha_t}}
-\epsilon_\theta(x_t,t)\right).
-$$
-
-Here, $\epsilon_\theta(x_t,t)$ estimates the noise component in $x_t$. Ho et
-al. derive a variational objective, an upper bound on the negative data
-log-likelihood, and then use a practical reweighted version that drops its
-timestep-dependent coefficients:
+The jump turns training into regression. Draw a sample, a step $t$, and noise
+$\epsilon$, build $x_t$, and ask the network $\epsilon_\theta$ which noise was
+added:
 
 $$
 \mathcal L_{\mathrm{simple}}
@@ -129,27 +86,34 @@ $$
 \right].
 $$
 
-In this expectation, $x_0$ comes from the data, $t$ is sampled from the
-training steps, and $\epsilon$ is standard Gaussian noise. Minimizing this loss
-fits the mean needed for the reverse transition; the reverse variance remains a
-separate design choice.
+Ho et al. derived a bound on the likelihood, then trained on this squared error,
+which drops the bound's step-dependent weights. That gives less weight to the
+nearly clean steps, which are easy, and they found the samples improved.
 
-The runnable below removes the neural approximation so the reversal itself can
-be checked. Its data are a two-dimensional mixture of three Gaussian
-components, for which the minimizer of the loss above,
-$\mathbb E[\epsilon\mid x_t]$, has a closed form at every step, so the
-network's best possible answer stands in for $\epsilon_\theta$. From the same
-standard-normal noise it runs the 1,000 reverse steps of the linear schedule
-twice: once adding noise with the posterior variance
-$\tilde\beta_t=\beta_t(1-\bar\alpha_{t-1})/(1-\bar\alpha_t)$, and once with the
-same means and no noise. The animation shows 250 of the 1,500 samples in 30
-frames, spaced more densely near $t=0$, where the samples take their shape. The cell asserts that the noisy chain recovers the component weights
-and the within-component variance, and that the mean-only chain puts every
-sample on one point. The reverse mean alone is not a sampler: the
-deterministic samplers of @fig-diffusion-sampling-paths follow the
-probability-flow ODE introduced below, whose drift carries half the score
-term. Change the weights `w` or the variance `s2`, and the noisy chain follows
-the new data.
+Generation runs the chain backward. At each step the predicted noise gives the
+center of the reverse Gaussian,
+
+$$
+\mu_\theta(x_t,t)
+=\frac{1}{\sqrt{\alpha_t}}
+\left(x_t-\frac{\beta_t}{\sqrt{1-\bar\alpha_t}}
+\epsilon_\theta(x_t,t)\right),
+$$
+
+with $\alpha_t=1-\beta_t$, and the sampler adds fresh noise of variance
+$\tilde\beta_t=\beta_t(1-\bar\alpha_{t-1})/(1-\bar\alpha_t)$ except at the last
+step. Each step is one evaluation of the network. For the team, with guidance,
+the chain as trained would take 2,000 calls and 80 seconds.
+
+The cell below checks this chain on two-dimensional points drawn from three
+Gaussian clusters. For such data the best possible noise predictor,
+$\mathbb E[\epsilon\mid x_t]$, has a closed form, so it stands in for a trained
+network. From the same noise the cell runs the 1,000 steps twice, once adding
+noise of variance $\tilde\beta_t$ and once with the centers only. It asserts
+that the first run recovers the clusters' weights and spread, and that the
+second puts all 1,500 samples on one point. Change `s2` and the noisy chain
+follows. Make the weights nearly equal and the centers-only chain ends on a few
+points near the cluster centers instead, which fails the last assertion.
 
 :::: {.runnable}
 ```python
@@ -216,71 +180,35 @@ anim = FuncAnimation(fig, show, frames=len(frames), interval=120)
 ```
 ::::
 
-## Keep schedules and prediction targets distinct
+## What one call costs
 
-The noise schedule determines which signal-to-noise ratios receive training and
-sampling effort. Nichol and Dhariwal found the original linear schedule
-suboptimal for their $32\times32$ and $64\times64$ experiments because its late
-steps were already almost pure noise. Their cosine schedule, where cumulative
-signal follows a normalized squared cosine, is
-[@nichol2021improvedddpm]
+The 4,096 positions come from two choices that keep each call affordable. On
+pixels, each call would process about a million positions. Latent diffusion,
+Rombach and colleagues' design of 2022 behind Stable Diffusion, trains the
+autoencoder first and runs the whole noising and denoising chain in its
+compressed grid, which cut the cost of both training and sampling
+[@rombach2022ldm]. The decoder runs once, after the last step. The price is a
+ceiling on quality. Detail the autoencoder cannot reconstruct is gone before
+the first step, and no sampler brings it back, so its reconstruction error is
+measured apart from the generator's.
 
-$$
-f(t)=\cos^2\!\left(
-\frac{t/T+s}{1+s}\frac{\pi}{2}
-\right),
-\qquad
-\bar\alpha_t=\frac{f(t)}{f(0)},
-\qquad s=0.008.
-$$
+The second choice is the network. Early latent models used a U-Net, a
+convolutional network that works at several resolutions. A @gls-dit, Peebles
+and Xie's design, runs a transformer over patches of the latent, one position
+per patch [@peebles2022dit]. In their ImageNet experiments, more compute per
+call gave lower FID, whether it came from depth, width, or smaller patches. FID
+is a distance between generated and real images in a pretrained network's
+features. Patch size is thus a dial between quality and cost. One-by-one patches would give the team 16,384 positions, and attention's
+work grows with the square of the count (@sec-transformer-architecture).
 
-Here, $T$ is the number of noising steps, $t$ is the step index, $s$ is the
-paper's small offset, and $f(0)$ normalizes the cumulative signal fraction to
-one. This is one documented schedule, not a universal best setting.
+## Scores and the probability-flow ODE
 
-The network target is another choice. Let
-
-$$
-a_t=\sqrt{\bar\alpha_t},
-\qquad
-\sigma_t=\sqrt{1-\bar\alpha_t},
-\qquad
-x_t=a_t x_0+\sigma_t\epsilon.
-$$
-
-Here, $a_t$ is the signal coefficient and $\sigma_t$ is the noise coefficient.
-The model can predict $\epsilon$, $x_0$, or the variance-preserving target
-
-$$
-v_t=a_t\epsilon-\sigma_t x_0,
-\qquad
-x_0=a_t x_t-\sigma_t v_t,
-\qquad
-\epsilon=\sigma_t x_t+a_t v_t.
-$$
-
-Here, $v_t$ contains the same denoising information for this specified path.
-Recovering $x_0$ from an $\epsilon$ prediction divides by $a_t$ and becomes
-ill-conditioned at high noise. Recovering $\epsilon$ from an $x_0$ prediction
-divides by $\sigma_t$ and becomes ill-conditioned at low noise. The conversions
-from $v_t$ keep bounded coefficients, which made it useful in progressive
-distillation, a method that repeatedly halves the number of sampling steps and
-is described below [@salimans2022progressive]. This $v_t$ is tied to the angular
-parameterization of a variance-preserving diffusion path. It is not, without a
-time conversion, the flow-matching velocity introduced later.
-
-## Connect denoising to scores, SDEs, and ODEs
-
-A score is a spatial derivative of log density. At noise level $t$, define
-
-$$
-s_t(x)=\nabla_x\log p_t(x).
-$$
-
-Here, $p_t$ is the marginal density of the noisy data, $x$ is a point in its
-state space, $\log$ is the natural logarithm, and $\nabla_x$ differentiates
-with respect to $x$. Noise prediction and score prediction coincide only at the
-population optimum:
+A network that predicts the added noise also says where the data lies, since
+removing noise means moving against it. That direction is the @gls-score,
+$s_t(x)=\nabla_x\log p_t(x)$. It points where $p_t$, the density of samples
+noised to step $t$, rises fastest. With $\sigma_t=\sqrt{1-\bar\alpha_t}$ as
+the noise's scale, the best possible predictor and the score agree, and a
+trained one approximates both:
 
 $$
 \epsilon^*(x_t,t)=\mathbb E[\epsilon\mid x_t],
@@ -288,233 +216,206 @@ $$
 s_t(x_t)=-\frac{\epsilon^*(x_t,t)}{\sigma_t}.
 $$
 
-Here, $\epsilon^*$ is the conditional mean of the injected noise and
-$\sigma_t=\sqrt{1-\bar\alpha_t}$. A trained network approximates this relation;
-an arbitrary $\epsilon_\theta$ is not the exact score. This denoising-score
-connection predates DDPM [@vincent2011dsm] and underlies noise-conditional score
-networks sampled with annealed Langevin dynamics, which repeatedly steps along
-the score and adds noise while lowering the noise level [@song2019ncsn].
+The link predates DDPM: Vincent showed in 2011 that learning to remove
+Gaussian noise estimates the score [@vincent2011dsm], and Song and Ermon in 2019
+sampled with score networks trained at many noise levels [@song2019ncsn].
 
-Continuous time puts the common constructions in one stochastic framework. A
-forward @gls-sde can be written as
-
-$$
-dx=f(x,t)\,dt+g(t)\,dW_t.
-$$
-
-Here, $f(x,t)$ is the drift, $g(t)$ is a scalar diffusion coefficient, $dt$ is
-an infinitesimal time increment, and $W_t$ is standard Brownian motion. Under
-the conditions used by Song et al., the reverse-time process is
-[@anderson1982reverse; @song2020sde]
-
-$$
-dx=\left[f(x,t)-g(t)^2\nabla_x\log p_t(x)\right]dt
-+g(t)\,d\bar W_t,
-\qquad dt<0.
-$$
-
-Here, $\bar W_t$ is Brownian motion when time is integrated from noise back to
-data. The DDPM perturbation converges to a variance-preserving SDE, while the
-perturbation used by score matching with Langevin dynamics converges to a
-variance-exploding SDE. Generic score matching is a training principle, not
-itself one of those discretizations.
-
-The same exact score defines a deterministic probability-flow @gls-ode:
+Song and colleagues joined these lines in continuous time [@song2020sde]. As
+the steps shrink, DDPM's noising becomes a @gls-sde,
+$dx=f(x,t)\,dt+g(t)\,dW_t$: a drift $f$ shrinks the signal while Gaussian
+increments $dW_t$, scaled by $g(t)$, add noise. Anderson showed in 1982 that
+such a process runs backward in time as another SDE, whose drift
+$f-g^2\nabla_x\log p_t$ contains the score [@anderson1982reverse]. Song and
+colleagues also found a deterministic process, the probability-flow @gls-ode,
+with the same distribution of samples at every time:
 
 $$
 \frac{dx}{dt}=f(x,t)-\frac{1}{2}g(t)^2\nabla_x\log p_t(x).
 $$
 
-Here, the symbols retain their SDE meanings. The ODE and SDE share the same
-one-time marginal densities under the exact score and regularity assumptions;
-they do not share individual stochastic paths or transition laws. A learned
-score makes the equivalence approximate.
+It keeps half of the score term and drops the noise. The centers-only chain in
+the cell kept all of the score term and no noise, which is why it collapsed.
+With the exact score, the ODE's samples match the noisy chain's in
+distribution, and with a learned one, approximately. This is what the team
+needs: a smooth deterministic path can be handed to a numerical solver, which
+takes as few steps as the path's shape allows.
 
-::: {.callout-note}
-## Where the physics stops
+## Samplers and network calls
 
-The 2015 construction was inspired by nonequilibrium thermodynamics. The modern
-recipe also depends on denoising score matching, reverse-time stochastic
-processes, numerical ODE solvers, and learned neural parameterizations. The
-physics is part of the lineage, not a complete derivation of every later method.
-@sec-borrowed-ideas examines that boundary.
-:::
+A solver asks the network for $dx/dt$ at a point, and each request is one
+network function evaluation (NFE). For the guided team, one evaluation is two
+calls. Euler's method makes one evaluation per step and moves straight along
+the direction it gets. Heun's method makes a second at Euler's proposed endpoint
+and moves along the average of the two. Its steps cost twice as much, but
+halving Heun's step size divides its error by four, where Euler's error only
+halves.
 
-## Separate the model from the sampler
+Solvers took diffusion from 1,000 evaluations to tens without retraining.
+DDIM sampled a DDPM-trained model along a deterministic path, which in the limit
+of small steps is the probability-flow ODE, and its authors measured 10 to 50
+times less wall-clock sampling time [@song2020ddim]. DPM-Solver built
+higher-order steps for that ODE and reported good samples in 10 to 20
+evaluations [@lu2022dpmsolver]. Under strong guidance such solvers became
+unstable, and DPM-Solver's successor, DPM-Solver++, needed 15 to 20 guided steps
+[@lu2022dpmsolverpp]. EDM, which separated the sampler from the rest of the design, reported its CIFAR-10 results at 35 evaluations
+[@karras2022edm]. Each count holds for the model and setting it was measured on.
+For the team, 15 to 20 guided steps are 30 to 40 calls, 1.2 to 1.6 seconds,
+still over the target.
 
-Specifying a deployed diffusion system takes at least six choices, each recorded
-separately:
+The cell below asks how far a better solver can go. It integrates an ODE whose
+velocity field is known exactly, the flow-matching field defined later, here for
+three clusters, with time running from noise at 0 to data at 1, so its `x0` is the
+noise. A 1,000-step Heun run is the reference. It runs Euler and Heun at 1 to
+128 steps, asserts each solver's order of accuracy, and marks 4 and 50
+evaluations. Heun at 16 evaluations lands closer than Euler at 50, and at 4 the
+two coincide, far from the answer. The counts are a toy's, but the shape carries
+over: at about four evaluations a better solver stops helping, so a four-step
+model has to be trained for it. With `sig = 0.15`, Euler wins at four, because
+Heun's four evaluations buy only two steps.
 
-| Layer | Examples | What it changes |
-|---|---|---|
-| Representation | pixels, waveform, autoencoder latent tensor | state size and information bottleneck |
-| Backbone | U-Net, transformer | cost and receptive field per evaluation |
-| Training target | $\epsilon$, $x_0$, diffusion $v$, score | numerical conditioning and loss weighting |
-| Conditioning | class label, text cross-attention, guidance | which conditional distribution is sampled |
-| Path and schedule | $\beta_t$, $\bar\alpha_t$, continuous $\sigma$ | where training and sampling effort is spent |
-| Sampler | ancestral, DDIM, ODE/SDE solver, distilled model | network evaluations, stochasticity, and error |
+:::: {.runnable}
+```python
+import numpy as np
+import matplotlib.pyplot as plt
 
-Latent diffusion reduces the denoiser's state from pixels to a lower-resolution
-spatial tensor produced by a pretrained autoencoder, an encoder-decoder network
-pair trained to compress an input and reconstruct it; the encoder and final
-decoder sit outside the denoising chain. Cross-attention can inject text, boxes,
-or other conditions [@rombach2022ldm]. A latent bottleneck saves compute but can
-also discard detail, so the autoencoder reconstruction error belongs in the
-evaluation contract.
+tokens = (1024 // (8 * 2)) ** 2            # 1024-pixel square, 8x latent, 2x2 latent patches
+branches = 2                               # conditional and unconditional guidance passes
+mu = np.array([[-2.0, 0.0], [2.0, 1.0], [0.0, -2.5]])     # a 2-D stand-in for the data
+w, sig = np.array([0.5, 0.3, 0.2]), 0.35
 
-The backbone is independent of that representation choice. A U-Net uses
-multi-resolution convolutional blocks. @gls-dit replaces it with a transformer
-over latent patches. In the paper's class-conditional ImageNet experiments,
-increasing forward-pass compute through depth, width, or more patches correlated
-with lower FID, a distance between feature statistics of generated and real
-images [@peebles2022dit]. That is controlled evidence within one model family,
-not a universal scaling law.
+def velocity(x, t):
+    """Exact flow-matching field for x_t = (1 - t) x_0 + t x_1, x_0 ~ N(0, I)."""
+    var = (1 - t) ** 2 + (t * sig) ** 2
+    d = x[:, None, :] - t * mu
+    logr = np.log(w) - (d ** 2).sum(-1) / (2 * var)
+    r = np.exp(logr - logr.max(1, keepdims=True))
+    r /= r.sum(1, keepdims=True)           # posterior over mixture components
+    return (r[..., None] * (mu + (t * sig**2 - (1 - t)) / var * d)).sum(1)
 
-Conditioning also changes inference cost. @gls-cfg trains a single model with
-the condition sometimes replaced by a null input, then combines two predictions
-at sampling [@ho2022cfg]:
+def sample(x, steps, heun):
+    h = 1.0 / steps
+    for i in range(steps):
+        k1 = velocity(x, i * h)
+        x = x + h / 2 * (k1 + velocity(x + h * k1, (i + 1) * h)) if heun else x + h * k1
+    return x
 
-$$
-\hat\epsilon_{\mathrm{cfg}}(x_t,c)
-=\epsilon_\theta(x_t,\varnothing)
-+w\left[
-\epsilon_\theta(x_t,c)-\epsilon_\theta(x_t,\varnothing)
-\right].
-$$
+x0 = np.random.default_rng(0).normal(size=(1000, 2))
+exact = sample(x0, 1000, heun=True)        # reference endpoint of the same ODE
+steps = np.array([1, 2, 4, 8, 16, 32, 64, 128])
+plt.figure(figsize=(5.6, 4.2))
+for k, (heun, name) in enumerate([(False, "Euler, 1 evaluation per step"),
+                                   (True, "Heun, 2 evaluations per step")]):
+    nfe = steps * (2 if heun else 1)
+    err = [np.linalg.norm(sample(x0, s, heun) - exact, axis=1).mean() for s in steps]
+    order = -np.polyfit(np.log(nfe[-4:]), np.log(err[-4:]), 1)[0]
+    assert abs(order - (2 if heun else 1)) < 0.3   # the solver's order of accuracy
+    plt.loglog(nfe, err, "o-", ms=3, color=f"C{k}", label=f"{name}: order {order:.2f}")
+for n in (4, 50):
+    plt.axvline(n, color="gray", ls=":", lw=1)
+    plt.text(n, 0.97, f" {n * tokens * branches:,}\n token-passes", fontsize=8, va="top",
+             transform=plt.gca().get_xaxis_transform())
+plt.xlabel("denoiser evaluations per sample")
+plt.ylabel("mean distance to the exact endpoint")
+plt.title("At 4 evaluations, a higher-order solver no longer helps")
+plt.legend(fontsize=9, loc="lower left")
+print(f"latent tokens per evaluation: {tokens}, branches: {branches}")
+```
+::::
 
-Here, $c$ is the condition; $\varnothing$ is the null condition used during
-dropout training; $\epsilon_\theta(x_t,c)$ and
-$\epsilon_\theta(x_t,\varnothing)$ are the conditional and unconditional noise
-predictions; and $w$ is guidance strength. With this convention, $w=1$ returns
-the ordinary conditional prediction and larger values extrapolate away from the
-unconditional result. The method removes a separate classifier, but normally
-requires both network predictions per sampling step, whether run separately or
-batched together.
+## What the network predicts
 
-Sampler step count and network-function evaluations (NFE) are not synonyms. A
-first-order step may use one denoiser call; a second-order method may use two.
-DDIM defines non-Markovian forward processes with the same DDPM training
-objective, and its deterministic setting produced 10 to 50 times lower
-wall-clock sampling time in the paper's experiments [@song2020ddim]. In the
-continuous limit and with an optimal predictor, its ODE matches a
-probability-flow ODE after reparameterization. A coarse finite DDIM update is
-not simply Euler's method on the usual time coordinate. DPM-Solver instead
-constructs high-order updates in a log signal-to-noise coordinate and reports
-strong samples in roughly 10 to 20 NFE for its tested models
-[@lu2022dpmsolver]. Neither number transfers automatically to another model,
-resolution, or guidance setting.
-
-EDM made this separation explicit for a broad class of Gaussian diffusion
-models [@karras2022edm]. It combines input, output, skip, and noise
-preconditioning, noise-level-dependent scalings around the network, with a
-chosen training distribution over continuous noise levels. Its power-law
-sampling grid is
-
-$$
-\sigma_i=\left(
-\sigma_{\max}^{1/\rho}
-+\frac{i}{N-1}
-\left[\sigma_{\min}^{1/\rho}-\sigma_{\max}^{1/\rho}\right]
-\right)^\rho,
-\qquad i=0,\ldots,N-1.
-$$
-
-Here, $\sigma_i$ is noise level $i$; $\sigma_{\max}$ and $\sigma_{\min}$ are
-the finite endpoints; $N$ is the number of nonzero levels; and $\rho$ controls
-where the grid is dense. The paper used $\rho=7$ in reported settings and then
-added a final $\sigma_N=0$ step. These are paper-specific settings. EDM's
-reported 35-NFE result likewise belongs to its stated benchmark configuration.
-
-## Flow matching learns transport directly
-
-Flow matching starts from a continuous normalizing flow rather than a reverse
-Markov chain. A continuous normalizing flow is a generative model that turns a
-simple reference distribution into the data distribution by integrating an ODE
-whose velocity field is learned. Let the ODE move samples as
+A four-step sampler asks what the 1,000-step chain never did: from nearly pure
+noise, where is the data? How accurately the network answers depends on its
+training target. With $a_t=\sqrt{\bar\alpha_t}$,
+$x_t=a_t x_0+\sigma_t\epsilon$. A network that predicts $\epsilon$ yields the
+clean sample as $(x_t-\sigma_t\epsilon_\theta)/a_t$, and $a_t$ nears zero at the
+noisy end, so a small error in the noise becomes a large one in the image
+exactly where a few-step sampler starts. Predicting $x_0$ has the mirror problem
+near the data, where recovering $\epsilon$ divides by $\sigma_t$. Salimans and
+Ho proposed a blend whose conversions have coefficients no larger than one at
+every noise level,
 
 $$
-\frac{dx}{dt}=v_t(x),
+v_t=a_t\epsilon-\sigma_t x_0,
+\qquad
+x_0=a_t x_t-\sigma_t v_t,
+\qquad
+\epsilon=\sigma_t x_t+a_t v_t,
 $$
 
-where $t\in[0,1]$ is path time, $x$ is the current state, and $v_t(x)$ is a
-time-dependent velocity field. A sufficiently regular density path $p_t(x)$ is
-transported by this field when it satisfies the continuity equation
+which they needed for progressive distillation [@salimans2022progressive]. This
+$v_t$ is measured in the diffusion path's own time, and matches the flow-matching
+velocity below only after a change of time variable.
 
-$$
-\partial_t p_t(x)+\nabla_x\!\cdot\!\left(p_t(x)v_t(x)\right)=0.
-$$
+The schedule decides which noise levels get training effort. Nichol and Dhariwal
+found the linear schedule's late steps already almost pure noise in their 32-
+and 64-pixel experiments and used a squared-cosine shape instead
+[@nichol2021improvedddpm], the one behind the diffusion paths of
+@fig-diffusion-sampling-paths. Stable Diffusion 3 sampled intermediate noise
+levels more often in training, because there the prediction is hardest, while
+at either end the best answer is the mean of one distribution [@esser2024sd3].
+These choices remove no calls. They decide whether the network is accurate where
+few-step sampling asks.
 
-Here, $\partial_t$ is the time derivative and $\nabla_x\cdot$ is divergence in
-state space. The equation conserves probability mass, but it does not select a
-unique velocity field by itself.
+## Flow matching
 
-Marginal flow matching would regress against the velocity of $p_t$, which is
-usually unavailable. Conditional flow matching (CFM) chooses tractable
-conditional paths instead [@lipman2022fm]:
+Diffusion reaches its ODE indirectly, through a noise predictor read as a
+score. Flow matching trains the ODE's velocity directly. Its ancestor, the
+continuous normalizing flow of Chen and colleagues in 2018, also carried noise
+to data along an ODE whose velocity is a network. It was trained by maximum
+likelihood, which runs an ODE solver for every training example
+[@chen2018neuralode]. Flow matching, from Lipman and colleagues in 2022, trains
+on single points of paths fixed in advance with no solver in the loop, and
+diffusion's paths are among those it allows [@lipman2022fm].
+
+Flow-matching papers count time the other way, and from here so does this
+chapter. Time $t$ runs from 0 at the noise to 1 at the data, $x_0$ is a
+standard Gaussian sample, and $x_1$ is a data sample. In the simplest choice,
+independently drawn pairs are joined by straight lines $x_t=(1-t)x_0+t\,x_1$,
+along which a point moves at the constant velocity $x_1-x_0$, and the network
+$v_\theta$ learns that velocity:
 
 $$
 \mathcal L_{\mathrm{CFM}}(\theta)
-=\mathbb E_{t,z,x}
-\left[
-\left\|v_\theta(x,t)-u_t(x\mid z)\right\|_2^2
-\right],
+=\mathbb E_{t,x_0,x_1}
+\left\|v_\theta\big((1-t)x_0+t\,x_1,\,t\big)-(x_1-x_0)\right\|_2^2.
 $$
 
-where $t\sim\mathcal U[0,1]$; $z$ identifies the sampled conditioning data for
-one path; $x\sim p_t(\cdot\mid z)$ is a point on that conditional path;
-$u_t(x\mid z)$ is its analytic conditional velocity; and $v_\theta$ is the
-learned marginal velocity. Under the paper's regularity and integrability
-conditions, the CFM and inaccessible marginal objectives have the same gradient
-with respect to $\theta$; their scalar losses need not be identical.
+Lipman et al. call this conditional flow matching, because each target belongs
+to one pair, and show that it has the same gradient as regressing on the
+velocity field of the whole distribution, which cannot be computed.
 
-A simple paired linear path makes the training target concrete:
-
-$$
-x_0\sim p_0,
-\qquad
-x_1\sim p_{\mathrm{data}},
-\qquad
-x_t=(1-t)x_0+t x_1,
-\qquad
-u_t=x_1-x_0.
-$$
-
-Here, $p_0$ is the reference distribution, usually Gaussian;
-$p_{\mathrm{data}}$ is the data distribution; and $(x_0,x_1)$ comes from a
-declared coupling, the joint distribution that pairs reference samples with
-data samples while keeping both marginals fixed. The coupling is often
-independent sampling unless another one is constructed. The target $x_1-x_0$
-is constant for one pair. The population regressor is instead
+The lines are straight, and the paths of the trained model are not. A point $x$
+at time $t$ lies on lines heading to different data, and the regression predicts
+their average:
 
 $$
 v^*(x,t)=\mathbb E[x_1-x_0\mid x_t=x].
 $$
 
-Here, $v^*$ averages all pairwise targets that can pass through state $x$ at
-time $t$. Its marginal trajectories can therefore curve even when every
-conditional interpolation is straight. Flow-matching training is
-simulation-free because these training points and targets require no ODE solve;
-sampling still integrates the learned ODE.
+Suppose the data are two clusters, left and right. Early on, a point near the
+middle lies on lines going both ways, so $v^*$ is small and the sample barely
+moves. Later, the lines through it head mostly to one side, and it turns that way. A few large Euler steps cut across that bend: the first follows the average
+and leaves the sample between the clusters. Taking the solver out of training
+did not take it out of sampling, and the calls it needs depend on how much the
+paths curve.
 
-Lipman et al. study conditional Gaussian optimal-transport paths. Optimal
-transport is the problem of moving one distribution onto another at the least
-total cost, and in this usage the optimality applies to each conditional path.
-That per-path optimality does not make independent noise-data pairs the
-globally optimal coupling between the two marginal distributions. Coupling
-choice, path choice, and solver choice are separate.
+## Straightening the paths
 
-## Straighten or collapse the sampling path
+@gls-rectified-flow, from Liu and colleagues, trains on the same lines and adds
+a step called reflow [@liu2022rectified]. Reflow runs the trained flow from many
+noise samples $x_0$ to their endpoints $T(x_0)$ and trains again on the pairs
+$(x_0,T(x_0))$. Pairs made by a flow do not cross the way independent pairs do,
+so the regression has less to average and the paths come out straighter. The
+paper proves that reflow never increases any convex transport cost, a measure
+of how far the pairs move. One Euler step is exact on a straight path, and a
+nearly straight one tolerates a few large steps. The costs are a second training
+run, the samples to build its pairs, and straightness that is only approximate.
 
-@gls-rectified-flow uses the linear paired target above and can apply reflow:
-integrate the learned model, pair each reference sample with its generated
-endpoint, and train again on those new pairs [@liu2022rectified]. Reflow tends to
-straighten the model-induced coupling and the paper proves non-increasing convex
-transport costs. It does not guarantee the globally optimal data coupling. One
-Euler step is exact only for an exactly constant learned trajectory; empirical
-straightness makes coarse integration useful, though still approximate. In
-@fig-diffusion-sampling-paths the fields are exact for a two-dimensional
-Gaussian mixture, so Euler paths with few steps can be compared with the exact
-ODE paths they approximate.
+@fig-diffusion-sampling-paths computes the chapter's three fields exactly on
+two-dimensional mixtures. At four steps the diffusion ODE and flow matching with
+independent pairs leave samples between the clusters or short of them, while
+the reflowed paths are exact.
 
 ```{figure}
 //| figure: sampling-paths
@@ -525,163 +426,125 @@ steps: 4
 target: ring
 ```
 
-Stochastic interpolants expose a broader shared construction
-[@albergo2022interpolants; @albergo2023interpolants]:
-
-$$
-X_t=I(t,X_0,X_1)+\gamma(t)Z.
-$$
-
-Here, $I$ is a chosen interpolation satisfying the endpoint conditions;
-$X_0$ and $X_1$ are endpoint random variables; $Z$ is independent standard
-Gaussian noise; and $\gamma(t)$ controls extra stochasticity and vanishes at the
-endpoints. Under suitable regularity, one interpolant supports a deterministic
-ODE and families of SDEs. The SDE construction additionally needs a score and a
-chosen diffusion coefficient, so “unified” does not mean that every algorithm
-is interchangeable.
-
-There are three distinct routes to fewer evaluations:
-
-| Route | What changes | Representative methods |
-|---|---|---|
-| Better integration | keep the trained model; reduce numerical error per NFE | DDIM, DPM-Solver, EDM Heun sampler |
-| Teacher distillation | train a new student against a multi-step model | progressive distillation, LCM, DMD, ADD |
-| Direct few-step objective | train a model whose consistency or interval target supports large jumps | consistency training, MeanFlow |
-
-Progressive distillation repeatedly trains one student step to reproduce two
-deterministic teacher steps [@salimans2022progressive]. Latent Consistency Models
-apply consistency distillation to a classifier-free-guided latent diffusion
-probability-flow ODE and target two to four steps [@luo2023lcm]. Distribution
-Matching Distillation uses approximate distribution matching plus a regression
-term [@yin2024dmd], while Adversarial Diffusion Distillation combines teacher
-score distillation with an adversarial loss, the penalty from a discriminator
-network trained to tell generated samples from real ones, for one to four steps
-[@sauer2023add]. Their objectives and failure modes are not interchangeable.
-
-Consistency models learn a function that maps any point on one
-probability-flow ODE trajectory to the same data-side boundary, with an identity
-condition at that boundary. They support one-step generation by design and can
-also use several steps to trade compute for quality; training may distill a
-pretrained diffusion model or use standalone consistency training
-[@song2023consistency]. MeanFlow is a later teacher-free route that learns an
-interval-average velocity from a relation to the instantaneous flow field
-[@geng2025meanflow]. It is not the claim that average and instantaneous
-velocities are equal.
-
-```{dot}
-//| label: fig-diffusion-lineage
-//| fig-cap: "A relation map, not a strict publication genealogy. DDPM and noise-conditional scores meet in the SDE framework; its probability-flow ODE supports deterministic solvers and consistency methods. Flow matching can use diffusion or linear conditional paths, while rectified flow is a related linear-path formulation. A solid edge points from a construction to a method built on it; a dashed edge marks a shared choice of path."
-digraph relations {
-  rankdir=TB;
-  ranksep=0.45;
-  nodesep=0.30;
-  bgcolor="transparent";
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
-
-  ddpm [label="DDPM\ndenoising"];
-  ncsn [label="NCSN\nscore learning"];
-  sde [label="Score SDE\nreverse SDE + PF-ODE"];
-  solver [label="DDIM / DPM-Solver / EDM\ndeterministic sampling"];
-  cm [label="Consistency models\none or few steps"];
-  fm [label="Conditional flow matching\nlearned velocity"];
-  linear [label="Linear conditional paths\npaired velocity targets"];
-  rf [label="Rectified flow\nreflow straightening"];
-
-  ddpm -> ncsn [style=invis, weight=10];
-  ddpm -> sde;
-  ncsn -> sde;
-  sde -> solver;
-  solver -> cm [style=invis, weight=10];
-  sde -> cm;
-  cm -> fm [style=invis, weight=10];
-  sde -> fm [style=dashed];
-  fm -> linear [style=dashed];
-  linear -> rf [style=dashed];
-}
-```
-
-## Evaluate the whole generation contract
-
-Training loss alone cannot compare two deployed generators. A useful evaluation
-holds the prompt or class distribution, output resolution, sample count, and
-random-seed policy fixed, then reports:
-
-- **Distribution quality and coverage:** FID or another declared feature-space
-  statistic, together with a coverage or diversity measure. The feature encoder
-  and sample count are part of the result.
-- **Conditional correctness:** prompt alignment, class accuracy, or task-specific
-  constraints, plus human evaluation when the automatic proxy is incomplete.
-- **Representation loss:** reconstruction quality of the autoencoder separately
-  from denoising quality in latent space.
-- **Efficiency:** solver steps, NFE, wall-clock latency, throughput, peak memory,
-  batch size, hardware, precision, and whether conditional and unconditional
-  guidance passes were batched.
-- **Stability:** variation across seeds and guidance scales, plus failure rates
-  for malformed outputs, saturation, or mode loss, where whole regions of the
-  data distribution stop appearing in samples.
-
-The checkpoint is only one part of the reproducibility record. Also preserve the
-autoencoder and its scaling constant, prediction parameterization, training noise
-distribution, loss weighting, conditioning dropout, sampler equations, time or
-noise grid, solver tolerances, guidance convention, output shape, and decoding
-post-processing.
-
-Common symptoms point to different layers:
-
-| Symptom | First comparison | Likely layer |
-|---|---|---|
-| samples improve with more NFE | coarse solver against a fine reference | sampler or path curvature |
-| details are missing even with many steps | latent reconstruction against input | autoencoder bottleneck |
-| prompts align only at high guidance and diversity collapses | guidance sweep at fixed seeds | conditioning or CFG |
-| training loss falls but samples remain poor | fixed evaluation suite and target conversion | objective weighting or parameterization |
-| one-step model is sharp but drops modes | precision and coverage against teacher | distillation or adversarial objective |
-| reported steps are low but latency is high | NFE and per-evaluation profile | backbone, guidance, or runtime |
-
-## Hand continuous states to discrete text
-
-Text changes the state space. D3PM replaces Gaussian noise with categorical
-transition matrices; one option sends tokens to an absorbing `[MASK]` state, a
-state a token never leaves once it enters [@austin2021d3pm]. That connects
-diffusion to mask-based generation, but an ordinary fixed-mask-rate language
-model is not automatically a complete
-diffusion generator. SEDD learns ratios between discrete-state probabilities
-and reports competitive results against GPT-2-scale autoregressive models in
-its evaluated settings [@lou2023sedd]. LLaDA trains an 8B masked-diffusion model
-from scratch and reports broadly competitive results on selected zero- and
-few-shot tasks, with important differences in data and evaluation from external
-autoregressive models [@nie2025llada].
-
-For discrete text, length control, likelihood bounds, cache reuse, and iterative
-unmasking become the central design questions. @sec-nar-lm develops those
-discrete objectives and their serving tradeoffs; this chapter stays with
-continuous states.
+Stable Diffusion 3 brought the straight-line objective to large text-to-image
+models in 2024, with independent pairs and no reflow. In a large-scale
+comparison its authors found it beat established diffusion formulations at high
+resolution and lost less quality as the steps fell [@esser2024sd3].
 
 ::: {.callout-important}
 ## What's contested
 
-“Diffusion” and “flow matching” are not cleanly opposed camps. A flow-matching
-objective can use diffusion probability paths, and diffusion sampling can be
-written as a reverse SDE or a probability-flow ODE. Straight conditional paths
-do not guarantee straight learned marginal trajectories, and one-step objectives
-do not guarantee parity with a multi-step teacher. Claims must name the path,
-target, sampler, NFE, and evaluation setting.
+Whether flow matching is a better objective than diffusion or the same one
+written differently is not settled. Lipman and colleagues reported that their
+straight paths trained and sampled faster than diffusion paths. They call them
+optimal-transport paths because each moves its own pair the shortest way
+[@lipman2022fm]. Stable Diffusion 3's comparison put rectified flow ahead, most
+clearly at few steps [@esser2024sd3]. Gao and colleagues, in a 2025 ICLR
+blog post, argue that diffusion and flow matching from Gaussian noise are one
+generative model. Different specifications lead to different noise schedules
+and loss weightings, DDIM is the flow-matching Euler sampler, and a path is
+straight only when the model predicts a single point, the averaging problem
+above [@gao2025diffusionflow]. On that reading, comparing the two compares
+weightings and schedules, and Stable Diffusion 3's gains came partly from a new
+weighting of noise levels.
 :::
+
+## Few-step models: distillation and consistency
+
+Solvers leave the team at 30 to 40 calls. Getting under the budget takes a model
+trained so that its large steps are accurate, and most methods distill: a
+finished multi-step model, the teacher, supplies targets for a student that must
+arrive in fewer steps. One kind removes guidance's second call. Meng and
+colleagues trained a single model to match the combined output of the
+conditional and unconditional passes, then distilled it to fewer steps
+[@meng2023guided], which alone would halve the team's calls.
+
+Progressive distillation trains a student whose one step reproduces two
+deterministic teacher steps, then makes the student the next teacher, halving
+the steps each round from thousands down to four [@salimans2022progressive].
+Consistency models, from Song and colleagues in 2023, map any point on a
+probability-flow trajectory straight to its data end, so one evaluation can
+generate an image and a few more can buy quality. They can be distilled or
+trained alone [@song2023consistency]. Adversarial diffusion distillation (ADD), from Sauer and colleagues, adds the
+GAN's discriminator to score distillation, which noises the student's outputs
+and takes the teacher's denoising of them as the target [@sauer2023add]. In ADD's tests at 512 pixels, the student beat 50-step SDXL, a large latent
+diffusion model [@podell2023sdxl], in most human comparisons using four steps
+and no guidance. A student like it would cost the team 4 calls, about 160 ms of
+network time, once the team had distilled its own 1,024-pixel model and
+measured it again.
+
+::: {.callout-note .dated}
+## As of November 2026
+
+Stability AI released SDXL Turbo, built with ADD. The vendor says it cuts the
+steps needed from 50 to one, that four of its steps beat a 50-step SDXL
+configuration, and that on an A100 it makes a 512-pixel image in 207 ms, of
+which a single network evaluation takes 67 ms and prompt encoding and decoding
+most of the rest [@stability2023sdxlturbo]. Black Forest Labs announced its
+FLUX.1 models in August 2024, built on flow matching at 12 billion parameters
+[@bfl2024flux]. The vendor says FLUX.1 schnell was trained with latent
+adversarial diffusion distillation and makes images in 1 to 4 steps
+[@bfl2024schnell], and that FLUX.1 dev was trained with guidance distillation
+[@bfl2024fluxdev].
+:::
+
+The costs fall in four places. Most of these methods need a teacher and a second
+training run. A student is trained for a given number of steps, and only some,
+such as consistency models, can trade extra steps for quality. At four calls the
+text encoder and the decoder, which run once per image, become a large share of
+the time. And a loss that rewards realistic samples rewards a sharp image
+whether or not the outputs cover the data, the weakness Dhariwal and Nichol held
+against GANs, which ADD's discriminator brings back. FID folds sharpness and
+coverage into one number that also depends on its feature network and sample
+count, so a distilled model is compared with its teacher on coverage as well
+(@sec-multimodal).
+
+@fig-diffusion-lineage shows where these methods meet.
+
+```{dot}
+//| label: fig-diffusion-lineage
+//| fig-cap: "How the methods of this chapter relate, drawn as a map and not a strict genealogy. DDPM and score networks meet in the score SDE. Its probability-flow ODE is what deterministic solvers integrate and what consistency models learn to jump along. Flow matching learns an ODE's velocity directly and can use diffusion paths, and rectified flow trains on straight paths and straightens them further by reflow. A solid edge points from a construction to a method built on it. A dashed edge marks a shared choice of path."
+digraph relations {
+    bgcolor="transparent";
+    rankdir=TB;
+    nodesep=0.12;
+    ranksep=0.32;
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#374151", fillcolor="#f1ece1", margin="0.07,0.045"];
+    edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
+
+    ddpm [label="DDPM\nnoise prediction"];
+    ncsn [label="score networks\nLangevin sampling"];
+    sde [label="score SDE\nprobability-flow ODE"];
+    solver [label="DDIM, DPM-Solver,\nEDM solvers"];
+    cm [label="consistency\nmodels"];
+    fm [label="flow matching\nlearned velocity"];
+    rf [label="rectified flow\nreflow"];
+
+    ddpm -> sde;
+    ncsn -> sde;
+    sde -> solver;
+    sde -> cm;
+    sde -> fm [style=dashed];
+    fm -> rf [style=dashed];
+}
+```
 
 ::: {.callout-tip}
 ## Lower-layer constraint
 
-Serving cost is approximately the number of network evaluations multiplied by
-the cost of each evaluation, plus autoencoder and post-processing work. Guidance
-may add another prediction per step; larger latent grids increase attention or
-convolution work; higher-order solvers may call the network more than once per
-step. A “four-step” model is therefore not a latency claim until the backbone,
-NFE accounting, batch, hardware, precision, and output shape are fixed.
-Training objectives can be compared on serving cost only under those fixed
-conditions.
+The serving budget chooses the training objective. Once the latent and the
+backbone are fixed, every call is the same full pass over 4,096 positions.
+Solvers stop trading calls for accuracy at a few evaluations, so a tighter
+latency target can be met only by training differently. Stable Diffusion 3's
+authors gave sampling speed as a reason for straight paths [@esser2024sd3], and
+ADD accepts a teacher, a second run, and a discriminator to reach four steps
+[@sauer2023add]. The objective that the budget forces then has to be checked for
+the coverage a 50-step sampler kept.
 :::
 
 ## Further reading
+
+Cited sources appear on the book's References page.
 
 ::: {#further-reading}
 :::
