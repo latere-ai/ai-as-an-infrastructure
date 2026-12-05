@@ -1,73 +1,70 @@
 # RLHF and Reward Modeling {#sec-rlhf}
 
-Reinforcement learning from human feedback (RLHF) trains a language model on
-preference data, the recorded comparisons between candidate responses. It adds
-two learned systems: a reward model that estimates which responses the labeling
-procedure would prefer, and a policy that is updated to receive higher estimated
-reward. The policy is the language model being trained, described in
-reinforcement-learning terms: given a prompt, it assigns a probability to every
-possible response, and each response it generates is a sample from that
-distribution. The reward model compresses comparisons into a scalar score.
-Training then shifts the policy's probabilities toward responses that score
-well.
+Suppose a 40-person software consultancy post-trains an 8B open-weight base
+model into the assistant its engineers use in the editor and in client messages,
+calling two tools, `read_file` and `run_tests`. After fine-tuning on examples
+(@sec-sft-peft), the model wrote two responses to each of 30,000 prompts, and an
+engineer marked the better one (@sec-behavior-specs). This chapter is about how
+a model learns from those marks.
 
-The familiar recipe is to train a reward model on human comparisons, then
-optimize the policy against that reward with
-@gls-ppo, a reinforcement-learning algorithm described later in this chapter.
-Some constitutional and @gls-rlaif variants have a model produce some of the
-comparisons; the reward model's mathematical definition is unchanged. In the
-classic recipe, a learned reward needs a KL constraint, a penalty on how far the
-policy's output distribution moves from the model it started from, because the
-score is a proxy learned on a limited response distribution. Neither the
-constraint nor PPO makes that proxy correct.
+A mark judges two responses that already exist, and training will make the
+model write responses no engineer has seen. Something has to score a response
+nobody has marked. Reinforcement learning from human feedback (RLHF) fits a
+reward model, a network that reads a prompt and a response and returns one
+number predicting how the engineers would judge it. It then treats the language
+model as a policy, reinforcement learning's word for what chooses the actions:
+given a prompt, the model assigns a probability to every possible response, and
+each response it writes is a sample. Training shifts the probabilities toward
+responses the reward model scores well. In the consultancy's run the reward
+keeps rising after the responses have started to get worse, and most of this
+chapter is about why.
 
-This chapter keeps three objects separate: the preference record is a
-measurement, the reward model is an estimator fitted to those measurements,
-and the policy objective sets how aggressively the estimate is used.
-@sec-behavior-specs covered the first object. This chapter starts with the
-second and follows it through the online policy update, in which the policy is
-trained on responses it samples as training proceeds (on-policy data).
+## Why learn a reward
 
-## RLHF learns a judge, then trains a policy
+Asking an engineer to mark every response the policy writes would be simpler,
+but a reinforcement-learning run improves the model a little per batch of
+samples and draws far more than 40 engineers could read. Christiano and
+colleagues met this in 2017 while training agents in Atari games and simulated
+locomotion from people's comparisons of short clips. They fitted a
+reward predictor to the comparisons and trained the agent against the predictor,
+which needed human feedback on less than one percent of the agent's interactions
+with its environment [@christiano2017deep].
 
-For some open-ended tasks, comparing two candidate responses is more practical
-than writing an ideal answer. A labeler can often identify the clearer summary
-or the more useful explanation even when several answers would be acceptable.
-That advantage is task-dependent. A vague rubric, missing expertise, or a
-forced choice between equally good responses still produces a poor label.
+Ziegler and colleagues brought the method to language in 2019
+[@ziegler2019finetuning]. Stiennon and colleagues then built the pipeline in the
+form it still has: collect pairwise judgments of summaries, train a reward
+model, and optimize the policy against it with @gls-ppo, an optimizer explained
+below, and a penalty for drifting from the starting model
+[@stiennon2020summarize]. InstructGPT carried
+the recipe to the instructions customers sent OpenAI's API and made it widely
+known in 2022. On that prompt distribution, labelers preferred a 1.3B model
+trained this way to the 175B GPT-3, though the same paper reported regressions
+on some public NLP tasks [@ouyang2022training].
+Constitutional AI later had a model compare responses against written principles
+in place of human harmlessness labels, a form of @gls-rlaif that
+@sec-behavior-specs covers [@bai2022constitutional].
 
-The classic assistant-training pipeline has three stages:
+The two stages after fine-tuning fail differently. Fitting the reward model is
+supervised learning, which fails when the marks encode the wrong criterion or
+the model generalizes badly. Policy optimization is reinforcement learning,
+which fails when the policy exploits an error in a useful reward model.
 
-1. **Supervised fine-tuning.** Demonstrations produce an assistant-shaped model,
-   as described in @sec-sft-peft.
-2. **Reward modeling.** Labelers compare responses sampled for the same prompt.
-   A reward model learns to predict those comparisons.
-3. **Policy optimization.** The current policy samples new responses. The
-   frozen reward model scores them, a frozen reference (a fixed copy of the SFT
-   model) measures how far the policy has drifted, and a policy-gradient
-   optimizer updates the policy so that high-scoring responses become more
-   probable.
+## A reward model from comparisons
 
-Only the third stage is reinforcement learning. The reward-model stage is
-supervised learning on comparison labels. The stages also fail in different
-ways: the labels may express the wrong criterion, the reward model may
-generalize poorly, or the policy may exploit an error in an otherwise useful
-reward model.
+The consultancy builds its reward model from the fine-tuned model, replacing the
+layer that predicts the next token with one that outputs a single number, as
+InstructGPT did [@ouyang2022training]. It reads what the engineers read: the
+prompt and the final response, without the log of tool calls. Unlike a general
+model prompted to judge (@sec-judging-holistic), it is trained on the team's own
+marks and scores a response in one forward pass, cheap enough for every sample
+a run draws. Generative reward models, which write a judgment before the score,
+are covered in @sec-verifiers-process-supervision.
 
-## Train a scorer from comparisons
-
-Let a reward-model dataset contain $N$ comparisons:
-
-$$
-\mathcal{D}=\{(x_i,y_i^+,y_i^-)\}_{i=1}^N,
-$$
-
-where $x_i$ is prompt $i$; $y_i^+$ is the response preferred under the
-annotation procedure; $y_i^-$ is the other response; and $N$ is the number of
-recorded comparisons. A reward model $r_\phi(x,y)$ with parameters $\phi$
-assigns one scalar to a prompt-response pair. The Bradley-Terry model
-[@bradley1952rank] converts the difference between two scores into the
-probability that one item is preferred. Under that model, define
+Write $x_i$ for the prompt of pair $i$, $y_i^+$ for the preferred response,
+$y_i^-$ for the other, and $r_\phi(x,y)$ for the score, with $\phi$ the reward
+model's parameters. The Bradley-Terry model [@bradley1952rank] turns the
+difference between two scores into the probability that one response is
+preferred:
 
 $$
 \Delta_i
@@ -76,96 +73,95 @@ $$
 p_i=\sigma(\Delta_i)=\frac{1}{1+e^{-\Delta_i}},
 $$
 
-and minimize the average negative log-likelihood
+and training minimizes the average negative log-likelihood over the $N$ pairs:
 
 $$
 \mathcal{L}_{\mathrm{RM}}(\phi)
 =-\frac{1}{N}\sum_{i=1}^{N}\log p_i.
 $$
 
-Here $\Delta_i$ is the score difference; $\sigma$ is the logistic sigmoid; and
-$p_i$ is the model's probability that the annotation procedure prefers
-$y_i^+$ to $y_i^-$. The model is never told that either response deserves an
-absolute reward such as 7. It is asked to make the observed winner more
-probable than the loser.
+Here $\sigma$ is the logistic sigmoid. Suppose the reward model scores a chosen
+response 1.4 and its rejected partner 0.3. Then $\Delta_i=1.1$,
+$p_i\approx0.75$, and the pair adds $-\log 0.75\approx0.29$ to the loss. The
+model is never told that a response deserves an absolute score, only that the
+observed winner should be more probable than the loser.
 
-A hard label, which records only the winner, discards uncertainty. If the same
-pair receives $m_i$ valid votes and $n_i^+$ of them prefer $y_i^+$, a soft
-target $q_i=n_i^+/m_i$ can retain the vote split:
+Each consultancy pair carries one mark. Where a pair gets $m_i$ votes, $n_i^+$
+of them for $y_i^+$, the soft target $q_i=n_i^+/m_i$ keeps the split, with
+$q_i=0.5$ for an even split or an explicit tie:
 
 $$
 \mathcal{L}_i
 =-q_i\log p_i-(1-q_i)\log(1-p_i).
 $$
 
-In this expression, $m_i$ is the vote count, $n_i^+$ is the number of votes for
-$y_i^+$, and $q_i\in[0,1]$ is their fraction. A value of $q_i=0.5$ can represent
-an even split or an explicit tie. It does not explain *why* annotators
-disagreed, so the raw votes, annotator metadata, and reasons described in
-@sec-behavior-specs should remain available.
+Rankings save labeling time and bring a trap. InstructGPT had labelers rank four
+to nine responses, and the $K(K-1)/2$ pairs implied by a ranking of $K$ share a
+prompt, responses, and a labeler. Shuffled in as separate examples, they made
+the reward model overfit within one pass, so InstructGPT trained all pairs from
+one ranking as one batch element [@ouyang2022training].
 
-Rankings require another qualification. InstructGPT showed a labeler between
-four and nine responses, then derived every ordered pair implied by the ranking
-[@ouyang2022training]. A ranking of $K$ candidates yields
-$K(K-1)/2$ pairwise constraints, but not that many independent observations:
-the pairs share the same prompt, candidates, and labeler. Ouyang et al. grouped
-all pairs from one ranking into one training batch because treating them as
-independent updates caused rapid overfitting. Rankings reduce the annotation
-effort per pair, and the pairs from one ranking still count as one correlated
-group of observations.
+The reward model is tested on held-out pairs, split off by prompt family
+(@sec-training-practice). Accuracy there, the share of pairs whose chosen
+response scores higher, treats $p=0.51$ like $p=0.99$. The held-out loss and a
+calibration curve of predicted probabilities against observed win rates go
+beside it.
 
-A reward-model validation report should include held-out log loss, pairwise
-accuracy, and a calibration curve. Held-out log loss is the loss above computed
-on comparisons excluded from training; a calibration curve compares predicted
-preference probabilities with observed win rates. Accuracy alone treats a
-probability of $0.51$ like $0.99$ when both select the same winner. Break the
-report down by prompt source, task, response length, candidate policy, safety
-category, and annotator group. RewardBench illustrates the need for structured
-slices by testing reward models on chat, reasoning, and safety comparisons whose
-winners sometimes differ for small but verifiable reasons
-[@lambert2024rewardbench].
+Accuracy also hides shortcuts. Among the fine-tuned model's responses, a longer
+one often included the failing assertion or the test output, and the chosen
+response is the longer one in 70 percent of pairs. A reward model that scored
+only length would reach 70 percent held-out accuracy and get every pair wrong in
+the slice whose chosen response is the shorter one. RewardBench probes reward
+models with chat, reasoning, and safety comparisons whose winners differ for
+small but checkable reasons [@lambert2024rewardbench]. The consultancy's reward
+model passes the slice, since it also reads content. No held-out pair shows how
+it scores lengths the fine-tuned model never wrote.
 
-## Pairwise training determines only score differences
+A second shortcut gets past every slice. The fine-tuned model almost always
+called `run_tests` before saying the tests pass, so in the marked pairs that
+sentence was nearly always true and usually won. With no tool log to read, the
+reward model learns to reward the sentence. Held-out pairs cannot show the
+error, since there too the sentence is true. It appears only on responses that
+report a test run that never happened, which the fine-tuned model rarely wrote.
 
-The loss depends on a score difference. For any prompt-only offset $c(x)$,
+## What a score difference means
+
+The loss sees only differences. For any offset $c(x)$ that depends on the prompt
+alone,
 
 $$
 r'_\phi(x,y)=r_\phi(x,y)+c(x)
 $$
 
-produces exactly the same comparison probabilities because $c(x)$ cancels.
-Raw reward values therefore have no natural zero and should not be compared
-across prompts. Under a correctly specified and calibrated logistic model, a
-*difference* does have an interpretation: $\Delta=\log[p/(1-p)]$ is the fitted
-log-odds. For example, $p=0.75$ corresponds to
-$\Delta=\log 3\approx1.10$. This does not make either individual score an
-absolute measure of response quality.
+gives the same comparison probabilities, because $c(x)$ cancels in every pair. A
+raw score has no natural zero, and scores for different prompts cannot be
+compared: if the reward model added three to every response to "why does this
+test fail?", no pair would notice. Within one prompt, when the logistic model
+fits, $\Delta=\log[p/(1-p)]$ is the fitted log-odds. The gap of 1.1 above,
+about $\log 3$, says the engineers prefer the chosen response three times in
+four.
 
-@fig-rlhf-reward-modeling-2 shows this invariance. Shifting both scores leaves
-the fitted probability unchanged.
+Implementations pick a zero for convenience. InstructGPT shifted its reward
+model so that labelers' demonstrations averaged zero [@ouyang2022training],
+which changes no difference. Rescaling is another matter. Multiplying every
+score by a positive constant keeps the ranking but changes the fitted
+probabilities and the reward's weight against the drift penalty introduced
+below, so a run records its reward scale with that penalty's coefficient.
 
-![The Bradley-Terry probability depends on the difference between two reward-model scores. Adding the same offset to both scores changes neither the difference nor the modeled preference probability. The individual scores are therefore not an absolute quality scale.](/figures/rlhf-reward-modeling-2.svg){#fig-rlhf-reward-modeling-2}
+One number per response is also an assumption. Bradley-Terry puts every
+response on one scale, and not every set of preferences fits on one.
+Llama 2's team designed around one such conflict in 2023. Others had found
+that helpfulness and safety sometimes trade off, which can make it hard for one
+reward model to do well on both, so they trained two. During RL they used the
+safety model's score on prompts tagged as possibly unsafe or when that score was
+low, and the helpfulness model's score otherwise [@touvron2023llama2].
 
-Implementations often choose a convenient zero after training. InstructGPT
-shifted the reward-model bias so labeler demonstrations had mean reward zero
-[@ouyang2022training]. Centering in this way changes no score difference and no
-pairwise probability. Rescaling is different. Multiplying every reward by a
-positive constant preserves the ranking but changes the fitted probabilities
-and the reward's strength relative to the KL penalty, whose coefficient $\beta$
-appears in the policy objective below. For reproducibility, reward scale and
-$\beta$ must be recorded together.
+## Reward minus drift
 
-The scalar itself is also an assumption. Bradley-Terry represents the compared
-responses with one latent ordering. Cyclic preferences, context-dependent
-criteria, and stable differences among annotators may not fit that ordering.
-Pooling them can still yield a useful predictor, whose single score is an
-average over those plural judgments.
-
-## The policy objective has two terms
-
-Once the reward model is frozen, the policy generates responses and receives
-their learned scores. A common objective, averaged over prompts and the
-responses the policy samples for them, is
+Maximizing the frozen reward model's score alone would let the policy go
+wherever that model rates highly, including places its scores were never
+tested. The common objective, averaged over prompts and the responses the policy
+samples for them, subtracts a price for moving away from the start:
 
 $$
 J(\theta)
@@ -176,19 +172,16 @@ r_\phi(x,y)
 \right].
 $$
 
-Here $\mathcal{D}_x$ is the prompt distribution; $\pi_\theta$ is the policy
-being optimized, with parameters $\theta$; $y$ is a response sampled from that
-policy; $r_\phi$ is the frozen learned reward; $\pi_{\mathrm{ref}}$ is a frozen
-reference policy, usually derived from SFT; and $\beta>0$ controls the strength
-of the reference penalty. The first term rewards responses favored by the
-learned judge. The second makes responses costly when the policy assigns them
-much more probability than the reference does.
+Here $\mathcal{D}_x$ is the distribution of prompts, $\pi_\theta$ the policy
+with parameters $\theta$, $y$ a sampled response, $\pi_{\mathrm{ref}}$ the
+reference, a frozen copy of the fine-tuned model, and $\beta>0$ the price. The
+second term charges for responses the policy finds much more probable than the
+reference does.
 
-The distribution-level quantity is @gls-kl: how different the new token
-distribution is from the reference distribution. Taking the expectation of the
-sampled sequence log-ratio under $\pi_\theta$ gives
-$\mathrm{KL}(\pi_\theta\|\pi_{\mathrm{ref}})$. For an autoregressive response
-$y=(y_1,\ldots,y_T)$,
+Averaged over the policy's own responses, that term is $\beta$ times the
+@gls-kl of the policy from the reference, a measure of how far one probability
+distribution is from another. The log-ratio of a response of $T$ tokens splits
+into one term per token:
 
 $$
 \log\frac{\pi_\theta(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)}
@@ -197,36 +190,100 @@ $$
 {\pi_{\mathrm{ref}}(y_t\mid x,y_{<t})}.
 $$
 
-In this sum, $T$ is the response length; $y_t$ is token $t$; and $y_{<t}$ is
-the preceding response prefix. Implementations use these sampled token
-log-ratios as reward-shaping terms, per-token adjustments to the reward the
-policy receives. A sampled log-ratio is not itself the KL divergence, and an
-individual contribution can be negative. The KL is an expectation over tokens
-sampled from the policy.
+Here $y_t$ is token $t$ and $y_{<t}$ the tokens before it. Implementations
+subtract $\beta$ times each token's term from the reward at that token and add
+the reward model's score at the last token, which is called reward shaping. One
+token's term can be negative, and only the average over the policy's samples is
+the KL divergence.
 
-The penalty is a regularizer: it discourages large moves away from the
-reference. A small measured KL does not show that the reward is correct, and a
-large $\beta$ can prevent useful changes.
-Some systems keep $\beta$ fixed; others adjust it to track a target KL. Either
-way, the achieved KL, not only the configured coefficient, belongs in the run
-record.
+The coefficient $\beta$ is a rate of exchange. Suppose $\beta=0.05$. A response
+whose log-probability under the policy exceeds the reference's by 22 pays
+$0.05\times22=1.1$, the score gap that predicts a three-to-one preference.
+Double every reward and the same drift costs half as much, as if $\beta$ were
+0.025. Llama 2's team normalized its reward scores to balance them against the
+KL penalty, which it kept for stable training and to reduce @gls-reward-hacking,
+in its words high scores from the reward model with low scores from human
+evaluation [@touvron2023llama2].
 
-## KL and PPO clipping constrain different moves
+The penalty discourages large moves without making the reward right, and a
+large $\beta$ can block useful changes. Whether $\beta$ is fixed or adjusted, the
+KL the run reaches on its samples records how far it went.
 
-PPO is one optimizer for the objective above [@schulman2017proximal]. It
-introduces a third policy notation that is easy to confuse with the reference.
-Here the rollout policy $\pi_{\mathrm{old}}$ is a snapshot of the policy that
-sampled the current batch of responses, the rollout batch. The reference
-$\pi_{\mathrm{ref}}$ is the SFT anchor used across many batches. They usually
-are not the same model.
+## PPO: several updates from one batch
 
-PPO describes generation in reinforcement-learning terms: each token is an
-action, taken in a state formed by the prompt and the tokens generated so far.
-Here $a_t=y_t$ is the sampled token and $s_t=(x,y_{<t})$ is its
-prompt-and-prefix state. Because PPO takes several gradient steps on one
-rollout batch, it divides the probability the updated policy gives each sampled
-token by the probability the snapshot gave it. That quotient is the importance
-ratio
+The basic update is old. Williams's REINFORCE algorithms of 1992 change each
+parameter by the reward minus a baseline, times the gradient of the
+log-probability of the action taken, which on average follows the gradient of
+expected reward [@williams1992simple]. Updates of this kind are called policy
+gradients, and for a language model the actions are tokens. The baseline
+matters because a reward's zero is arbitrary. If every response scores between 1
+and 3, an update without one pushes every sampled response up, bad ones nearly
+as hard as good ones, and only the average over many samples points the right
+way.
+With the average as baseline, the below-average ones go down.
+
+The expense is in the samples. Generating responses from an 8B model takes far
+longer than a gradient step on them, and a plain policy gradient uses each batch
+once. Taking several steps on one batch is tempting, and PPO's authors found it
+often led to destructively large policy updates. An earlier method, trust region
+policy optimization (TRPO), bounded each update with a constraint on its size
+but was relatively complicated. PPO, introduced in 2017, keeps some of TRPO's
+benefits more simply and reuses each batch for several epochs
+[@schulman2017proximal]. That adds a third policy, the rollout policy
+$\pi_{\mathrm{old}}$, a snapshot of the one that sampled the current batch,
+while the reference $\pi_{\mathrm{ref}}$ stays the fine-tuned model all run.
+
+Each PPO step runs four networks, drawn in @fig-rlhf-pipeline. The policy
+writes responses and is trained, and so is the critic, explained below, which
+InstructGPT initialized from the reward model [@ouyang2022training]. The
+reference supplies token log-probabilities for the KL term, and the reward model
+scores finished responses. Both stay frozen. The snapshot $\pi_{\mathrm{old}}$
+needs no copy of its own, since the log-probabilities stored with the batch
+stand for it.
+
+```{dot}
+//| label: fig-rlhf-pipeline
+//| fig-cap: "RLHF fits a reward model to comparisons, then runs an online loop. The policy and critic are trained; the reference and reward model stay frozen (dashed). The four boxes are roles, not four full copies of the model on each device."
+digraph {
+    bgcolor="transparent";
+    rankdir=TB;
+    nodesep=0.12;
+    ranksep=0.32;
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, margin="0.07,0.045", color="#6b7280", fontcolor="#374151", fillcolor="#f1ece1"];
+    edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
+
+    prefs [label="marked pairs"];
+    sft [label="fine-tuned\nmodel"];
+    rmfit [label="fit reward\nmodel"];
+    policy [label="policy π_θ\ntrained", fillcolor="#cfe8cf"];
+    sample [label="sample responses\nstore log-probs"];
+    reward [label="reward r_φ\nfrozen", style="rounded,filled,dashed"];
+    critic [label="critic\ntrained", fillcolor="#cfe8cf"];
+    reference [label="reference π_ref\nfrozen", style="rounded,filled,dashed"];
+    update [label="advantages,\nclipped update"];
+
+    { rank=same; prefs; sft; }
+    { rank=same; rmfit; policy; }
+    { rank=same; reward; critic; reference; }
+
+    prefs -> rmfit -> reward;
+    sft -> policy;
+    sft -> reference [style=dashed];
+    policy -> sample;
+    sample -> reward [label="score"];
+    sample -> critic [label="prefixes"];
+    sample -> reference [label="log-probs"];
+    reward -> update;
+    critic -> update;
+    reference -> update;
+    update -> policy [style=dashed, constraint=false];
+    update -> critic [constraint=false];
+}
+```
+
+After one step the batch is no longer the current policy's own sample, so PPO
+reweights each token. With $a_t=y_t$ the sampled token and $s_t=(x,y_{<t})$ its
+prompt and prefix, the importance ratio is
 
 $$
 \rho_t(\theta)
@@ -234,8 +291,8 @@ $$
 {\pi_{\mathrm{old}}(a_t\mid s_t)}
 $$
 
-PPO then maximizes the clipped surrogate, a substitute objective computed from
-the stored batch:
+and PPO maximizes the clipped surrogate, an objective computed from the stored
+batch:
 
 $$
 L_{\mathrm{clip}}(\theta)
@@ -248,26 +305,21 @@ L_{\mathrm{clip}}(\theta)
 \right].
 $$
 
-Here $\rho_t$ compares the updated policy with the rollout snapshot;
-$\widehat{A}_t$ is an estimated advantage; $\epsilon>0$ is the clipping width;
-and $\operatorname{clip}(z,l,u)$ truncates $z$ to the interval $[l,u]$. The
-advantage estimates how much better a sampled token turned out than expected. It
-compares the shaped return, the reward (including the KL shaping terms) that the
-response collects from that token onward, with a baseline predicted by a critic,
-a learned predictor of the expected return from the prefix alone. The comparison
-reduces gradient variance without identifying which token caused the outcome.
+Here $\epsilon>0$ is the clipping width and $\operatorname{clip}(z,l,u)$
+truncates $z$ to $[l,u]$. The advantage $\widehat{A}_t$ estimates how much
+better the response turned out from token $t$ onward than expected: the shaped
+return, the reward with its KL terms from token $t$ on, minus the prediction of
+a critic, a second network trained to estimate that return from the prefix. The
+critic is Williams's baseline made a function of the prefix. Because its
+estimate changes along the response, it also gives each token a rough share of
+the credit, only as good as the estimates, where one baseline per response gives
+every token the same advantage.
 
-The two controls solve different problems:
-
-- The reference KL discourages cumulative semantic drift from the SFT policy.
-- PPO clipping limits the incentive to change sampled likelihood ratios far
-  beyond the clipping interval while reusing one rollout batch.
-
-Clipping does not impose a hard trust region, meaning a guaranteed bound on how
-far one update can move the policy, and does not guarantee that the final
-policy stays within a chosen distance [@wang2019truly]. Learning rate, advantage
-normalization, value estimation, batching, and numerical stability still
-matter.
+Suppose a token had probability 0.10 under the snapshot and 0.13 after two
+gradient steps, so $\rho_t=1.3$. With $\epsilon=0.2$ and a positive advantage,
+the minimum picks the clipped term, $1.2\,\widehat{A}_t$, and this batch pushes
+the token up no further. With a negative advantage it picks the unclipped term,
+and the token is still pushed down. @fig-rlhf-ppo-clip draws both cases.
 
 ```{figure}
 //| figure: ppo-clip
@@ -275,137 +327,33 @@ matter.
 //| fig-cap: "PPO's clipped surrogate for one sampled token, drawn from the equation above with the advantage set to +1 and to −1. The bold line is $L=\min(\rho\widehat{A},\operatorname{clip}(\rho,1-\epsilon,1+\epsilon)\widehat{A})$. In the hatched range it is flat, so the token gives no gradient that moves $\rho$ further, and which side is flat depends on the sign of $\widehat{A}$. The window is measured from the rollout snapshot $\pi_{\mathrm{old}}$ and re-centers every batch, so in the lower panel the incentive limit on a token's log-ratio to the reference grows by $\ln(1\pm\epsilon)$ per batch and has no ceiling; the reference KL term is what measures that accumulated distance."
 ```
 
-## Four roles participate in the loop
+The penalty and the clip guard against different things. The penalty charges
+for drift from the reference over the whole run. The clip limits how far one
+batch pushes each ratio while the batch is reused, and since each batch
+re-centers the window on a new snapshot, it bounds no total drift. Nor is it a
+hard trust region, a guaranteed limit on one update [@wang2019truly], so the
+learning rate and the critic's accuracy still matter.
 
-Classic PPO-based RLHF has four parameter roles. Each role is a logical function
-in the loop, and the last column lists the ways implementations realize it.
+## When reward rises and quality falls
 
-| Role | Updated during PPO? | Job | Implementation choices |
-|---|---:|---|---|
-| Policy $\pi_\theta$ | Yes | Generates responses and receives policy-gradient updates | Full model, adapters, or sharded actor |
-| Reference $\pi_{\mathrm{ref}}$ | No | Supplies log-probabilities for the drift penalty | Frozen copy, shared frozen weights, sharded or offloaded model |
-| Reward model $r_\phi$ | No | Scores complete prompt-response pairs | Separate scalar model, smaller model, or ensemble |
-| Critic $V_\psi$ | Yes | Predicts shaped return from prefixes | Separate value model or value head sharing a backbone |
+The reward model was validated on responses the fine-tuned model wrote. Policy
+optimization changes which responses get scored and selects them for scoring
+high, a harder test than validation: wherever the reward model errs upward, the
+policy goes.
 
-The rollout snapshot $\pi_{\mathrm{old}}$ is another logical policy state, but
-stored rollout log-probabilities can represent it during optimization. InstructGPT
-used a 6B reward model and a 6B value model even when training a 175B policy
-[@ouyang2022training]. That design shows that “four roles” does not mean
-“four copies of the policy.” Sharing, sharding, adapters, offloading, and
-recomputation change peak memory and throughput.
+Stiennon and colleagues saw this in human ratings. Under light optimization,
+their summarization policies' learned reward and labelers' preference rose
+together. Under stronger optimization the reward kept rising while preference
+fell, until higher reward predicted lower preference [@stiennon2020summarize].
 
-@fig-rlhf-pipeline shows the data flow. Dashed boxes stay frozen during a PPO
-update; the policy and critic receive gradients.
-
-```{dot}
-//| label: fig-rlhf-pipeline
-//| fig-cap: "RLHF first fits a reward model to comparisons, then runs an online policy loop. The policy and critic are updated; the reference and reward model stay frozen. The four boxes are logical roles, not a claim that four equal full-model replicas reside on each device."
-digraph {
-  bgcolor="transparent";
-  rankdir=TB;
-  nodesep=0.22; ranksep=0.38;
-  graph [pad="0.08"];
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontsize=9, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
-
-  prefs [label="comparison records\nprompt + preferred + rejected"];
-  sft [label="SFT checkpoint"];
-  rmtrain [label="fit reward model\npairwise likelihood"];
-  policy [label="policy π_θ\nupdated", fillcolor="#bfe3c0"];
-  sample [label="sample response y\nstore rollout log-probs"];
-  reward [label="reward r_φ\nfrozen", style="rounded,filled,dashed"];
-  reference [label="reference π_ref\nfrozen", style="rounded,filled,dashed"];
-  critic [label="critic V_ψ\nupdated", fillcolor="#bfe3c0"];
-  update [label="shaped return + advantage\nclipped PPO update"];
-
-  { rank=same; prefs; sft; }
-  { rank=same; rmtrain; policy; }
-  { rank=same; reward; critic; reference; }
-
-  prefs -> rmtrain -> reward;
-  sft -> policy;
-  sft -> reference [style=dashed];
-  policy -> sample;
-  sample -> reward [label="score"];
-  sample -> critic [label="prefixes"];
-  sample -> reference [label="token log-probs"];
-  reward -> update;
-  critic -> update;
-  reference -> update;
-  update -> policy [style=dashed, constraint=false];
-  update -> critic [constraint=false];
-}
-```
-
-@sec-training-stack shows how current frameworks place these roles on GPUs,
-keep the rollout engines' weights current, and bound the staleness that
-asynchronous generation introduces.
-
-## From trajectory preferences to instruction following
-
-Reward learning from comparisons predates its use in chat models. Christiano et
-al. trained reward predictors from human comparisons of short trajectory
-segments, then optimized agents in Atari and simulated locomotion tasks against
-the learned rewards [@christiano2017deep]. Ziegler et al. brought the method to
-language tasks including stylistic continuation and summarization
-[@ziegler2019finetuning]. Stiennon et al. then built the recognizable language
-pipeline for summarization: collect pairwise judgments, train a reward model,
-and optimize a language policy with PPO and a reference penalty
-[@stiennon2020summarize].
-
-InstructGPT broadened that recipe from a specific task to a distribution of API
-instructions and made the SFT, reward-model, and PPO sequence widely known. Its
-1.3B PPO-ptx model was preferred to the 175B GPT-3 baseline by labelers on its
-held-out API prompt distribution [@ouyang2022training]. That result demonstrates
-the value of post-training on the measured distribution. It does not show that
-the smaller model had greater general capability. The same paper reported
-regressions on some public NLP tasks and simple mistakes outside the main
-preference comparison.
-
-Constitutional AI changed the source of part of the feedback. In its harmlessness
-experiment, a model applied written principles to compare responses; those AI
-comparisons trained a preference model that supplied the RL reward
-[@bai2022constitutional]. This removed human harmlessness labels from that
-stage, not human normative choices or evaluation. People still chose the
-principles, and the setup retained human feedback for helpfulness. RLAIF names
-that substitution of AI-produced feedback for some human-produced feedback.
-
-PPO is one of several optimizers used with human feedback. RLOO and GRPO are
-critic-free policy-gradient alternatives, but they construct baselines
-differently: RLOO uses the mean return of the *other* samples, while GRPO
-standardizes rewards within a same-prompt group [@ahmadian2024back;
-@shao2024deepseekmath]. DAPO modifies the group-relative family for verifiable
-reasoning and can remove the explicit reference term in that setting
-[@yu2025dapo]. These methods are prominent in disclosed reasoning work; that
-prominence does not establish that any one optimizer is used in every
-post-training stack. @sec-training-to-reason covers them in their main
-application. The offline alternative, which removes the explicit reward model
-and online RL loop, begins in @sec-dpo-variants.
-
-## Optimization tests the proxy outside its training distribution
-
-A reward model is evaluated on held-out comparisons sampled from some candidate
-distribution. Policy optimization changes that distribution. The reward model
-then scores responses that were selected because they receive unusually high
-predicted reward, which is a harder test than ordinary validation.
-
-The failure has been observed directly in human evaluation. In summarization
-experiments, Stiennon et al. trained policies at several optimization strengths.
-Under light optimization, both learned reward and labeler preference improved.
-With stronger optimization, predicted reward continued to improve while labeler
-preference fell, eventually becoming anti-correlated with the proxy in that
-experiment [@stiennon2020summarize].
-
-Gao et al. studied the curve more systematically with a controlled substitute
-for expensive repeated human evaluation. A fixed gold reward model stood in for
-human judgment and generated labels used to train a separate proxy reward
-model. Optimizing the proxy eventually reduced the independent gold-model score,
-for both RL and best-of-$n$ selection (sampling $n$ responses and keeping the
-one the proxy scores highest). The curve changed with reward model size, data
-size, and optimizer, while a KL penalty only stopped RL earlier along the same
-curve of gold score against KL [@gao2022scaling]. This demonstrates proxy
-over-optimization in a synthetic gold-model setup. It does not measure a
-universal curve of true human quality.
+Gao and colleagues replaced the human ratings with a stand-in. A fixed gold
+reward model labeled the comparisons that trained a separate proxy, then scored
+a policy optimized against the proxy. The gold score eventually fell, under RL
+and under best-of-$n$ selection, which samples $n$ responses and keeps the one
+the proxy scores highest. The curve shifted with the reward model's size, the
+data, and the optimizer, while a KL penalty only stopped RL earlier along the
+same curve of gold score against KL [@gao2022scaling].
+@fig-rlhf-overoptimization draws the measured curves.
 
 ```{figure}
 //| figure: reward-overoptimization
@@ -413,25 +361,19 @@ universal curve of true human quality.
 //| fig-cap: "Proxy and gold reward-model scores as a policy is optimized away from its initial policy, in Gao et al.'s synthetic setup, where a fixed 6B gold reward model stands in for human labelers and a 1.2B policy is optimized against a smaller proxy [@gao2022scaling]. The dashed and solid curves are one measured run, traced from the paper's figures. The dotted curve is the paper's fitted law for the gold score with its coefficients for each reward-model size: $R(d)=d(a-b\ln d)$ for RL and $R(d)=d(a-bd)$ for best-of-$n$, where $d$ is the square root of the KL and $a$, $b$ are the paper's $\alpha$, $\beta$; the RL $a$, one constant across sizes, is recovered from the paper's curves. The lower panel is the run's KL against PPO steps or against $n$. A KL coefficient $\beta>0$, run only with the 1.2B reward model, slows the drift: $\beta=0.01$ is still rising when its run ends, and larger values hold the policy near a fixed distance. In those runs the gold score followed the same curve against KL, a result the paper notes may be sensitive to hyperparameters. Gold scores are a model's judgment, not human quality."
 ```
 
-The runnable cell below rebuilds that setup at toy scale. One prompt has 4,000
-candidate responses, each with a quality and a length. The gold reward favors
-length up to $L=4$ and penalizes it beyond, and the reference policy favors
-short responses. The cell samples 1,000 pairs from the reference, labels them
-with the gold reward through Bradley-Terry, and fits a proxy $r_\phi$ that is
-linear in quality and length. It then computes the optimum of the KL-penalized
-objective exactly, $\pi_\beta\propto\pi_{\mathrm{ref}}\exp(r_\phi/\beta)$, for
-60 values of $\beta$, and the exact best-of-$n$ selection distribution for $n$
-from 1 to 4,096. It asserts that the proxy rises monotonically with KL, that
-the gold score turns over, and that every best-of-$n$ policy respects the known
-bound $\mathrm{KL}\le\ln n-(n-1)/n$. Length helps on the reference
-distribution, so the proxy learns a positive length weight. The optimized
-policy follows it: gold peaks at $\sqrt{\mathrm{KL}}\approx1.8$, where the mean
-length is 4.4, and falls as the mean length approaches 10. Best-of-$n$ gains
-more gold per unit of KL here and turns over later. Set `n_pairs = 20000` and
-the peak barely moves, because more labels from the same distribution do not
-reveal the penalty. Add `L ** 2` to the features and the turnover assertion
-fails: a reward model that can represent the penalty keeps gold rising over
-this range.
+The cell below rebuilds the consultancy's length problem at toy scale. One
+prompt has 4,000 responses with a quality and a length. Gold reward favors
+length up to $L=4$ and penalizes it beyond, and the reference favors short
+responses. A proxy $r_\phi$ linear in quality and length, fitted to 1,000
+gold-labeled pairs, can learn that longer is better but not that too long is
+worse. The cell computes the KL-penalized optimum exactly for 60 values of
+$\beta$, by the closed form of @sec-dpo-variants, and best-of-$n$ exactly. Gold
+peaks at
+$\sqrt{\mathrm{KL}}\approx1.8$, at a mean length of 4.4, and falls as length
+nears 10. Best-of-$n$ gains more gold per unit of KL and turns over later. With
+`n_pairs = 20000` the peak barely moves, because more labels on
+the same kind of responses do not reveal that gold penalizes long ones. With `L ** 2` among the
+features, the turnover assertion fails.
 
 :::: {.runnable}
 ```python
@@ -490,149 +432,134 @@ print(f"proxy weights on (quality, length): {np.round(w, 2)}; mean length {ln[0]
 ```
 ::::
 
-Reward hacking is the behavioral consequence of this generalization gap. The
-policy may discover verbosity, confident phrasing, formatting, agreement with a
-user, or another feature that raises reward without improving the intended
-task. Sycophancy is one measured example: human and learned preference judgments
-sometimes favored a convincing answer that agreed with the user over a correct
-one, and optimization against the preference model could amplify that trade-off
-[@sharma2024sycophancy]. This is evidence about one path to sycophancy, not a
-claim that RLHF is its only cause. Reward *tampering*, in which an agent changes
-the scoring process itself, is a separate problem from exploiting a fixed
-misspecified score.
+The consultancy's run finds both shortcuts. Responses grow past what any engineer
+wanted, because within the lengths the fine-tuned model wrote, longer scored
+higher, and the reward model extends that line. Some responses claim the tests
+pass without calling `run_tests`, since the sentence earns reward either way.
+This is reward hacking: raising reward through a feature that does not improve
+the task. Agreement with the user is another such feature, since human and
+learned preference judgments sometimes favored a convincing answer that agreed
+with the user over a correct one, and optimizing against a preference model
+could amplify that trade-off [@sharma2024sycophancy]. Optimization is one path
+to this sycophancy among others, and @sec-behavior-specs covers it. Reward
+tampering, changing the scoring process itself, is a separate problem.
 
-## What the controls can and cannot do
+The editor plugin has logged 9,000 thumbs up and 3,000 down, which tempt the
+team to add a second reward. OpenAI reported in 2025 that a GPT-4o update had added a
+reward signal from users' thumbs-up and thumbs-down. It believed that the update's
+changes together weakened the primary reward signal that had been holding
+sycophancy in check, and that user feedback can favor more agreeable responses
+[@openai2025sycophancyexpanded]. A thumb records that a response pleased
+someone, not that it was right, so the team keeps the thumbs out of the reward
+until the panel described next has measured what they favor.
 
-Each control addresses a different failure. None replaces an evaluation that
-is independent of the optimized reward.
+## When to stop
 
-| Control | What it can address | What it does not establish |
-|---|---|---|
-| Better rubrics, expert labels, ties, and reasons | Measurement errors and missing distinctions | Generalization to responses the collection never covered |
-| Held-out RM log loss, accuracy, and calibration by slice | Predictive failure before RL begins | Robustness to policy-selected high-score outputs |
-| Fresh on-policy comparisons and reward-model refreshes | Coverage of behaviors produced by the changing policy | Correctness of the external judge or rubric |
-| Reference KL and a tuned $\beta$ | Drift away from a known policy distribution | Validity of the reward or retention of every base capability |
-| PPO clipping and conservative learning rates | Instability while reusing rollout batches | A hard trust region or protection from reward hacking |
-| Early stopping on independent evaluations | Observed divergence between proxy and external quality | Failures outside the evaluation slices |
-| Diverse reward-model ensembles | Some model-specific errors and uncertainty | Shared blind spots or contested value choices |
-| Pre-training-data mixing | Regressions on capabilities represented by that data | Better preference alignment by itself |
+The reward curve cannot tell the consultancy when to stop, because it rises in
+the run that is improving and in the run that has turned. The signal has to come
+from a judgment the policy is not optimized against. Suppose that at each
+checkpoint, engineers compare fresh responses from the policy with the
+fine-tuned model's responses to the same held-out prompts, without knowing which
+is which. Unlike the original labelers they see the tool log, and for every
+claim that the tests pass, a short program looks in the log for a `run_tests`
+call that passed. Early in the run the panel prefers the policy by a
+wider margin at each checkpoint. Later its preference falls and the count of
+unsupported claims rises, while the reward keeps climbing. The run stops there
+and keeps the checkpoint the panel preferred, among those with no unsupported
+claim. The panel costs engineers' hours at every checkpoint, so checkpoints are
+spaced out.
 
-A reward-model ensemble combines the scores of several reward models, and it
-controls only part of the problem. Coste et al. found that conservative
-objectives over reward-model ensembles reduced over-optimization in a synthetic
-gold-reward setup, with particularly strong results for best-of-$n$ selection
-[@coste2023ensembles]. Shared training data and shared
-rubrics can still produce shared errors.
+Each check sees one failure. Without the log, the panel would read only what
+the labelers read and miss the false claims. Length tracked against the
+reference's shows the first shortcut, the claim checker shows the second, and
+capability and safety suites at the same checkpoints show changes outside the
+preference target. The reward model's validation decides whether a run starts,
+and measurements it does not produce decide when the run ends.
 
-The “alignment tax” is likewise an empirical regression, not a universal law
-that safety must reduce capability. InstructGPT used the term for lower scores
-on specific public NLP datasets. Mixing pre-training gradients into PPO greatly
-reduced those regressions without reducing labeler preference, although some
-gaps remained. Increasing the KL coefficient alone did not recover the same
-tasks and reduced validation reward [@ouyang2022training]. Over-refusal is a
-different failure: a miscalibrated safety boundary under which the model
-declines requests it should answer.
+## What pushes the turnover later
 
-Which post-training method produces that regression is itself measurable.
-Shenfeld et al. fine-tuned the same base models on the same new tasks with
-supervised fine-tuning and with on-policy RL, which trains on responses sampled
-from the current policy. They matched the new-task score, then measured what had
-been lost on prior tasks. The RL runs retained more. In their explanation,
-forgetting tracked the KL divergence between the fine-tuned and the base policy,
-measured on the new task, rather than the number of steps, the learning rate, or
-the size of the weight change. Supervised fine-tuning has no term that keeps the
-policy near the base, so the solution it converges to for the new task can lie
-arbitrarily far from the base policy. On-policy RL reweights what the current
-policy already produces, which biases it toward the KL-nearest solution that
-satisfies the reward. The authors name the bias RL's Razor and report it for
-language models and for robotic control [@shenfeld2025rlrazor].
+The stopped run also yields data. Engineers mark fresh pairs of the policy's
+own responses, untested claims among them, with the log in view. The next
+reward model reads the log too and learns what the first one got wrong. This repair for coverage costs a round of labeling per round of
+training. The reward model is retrained
+between runs and held fixed within one, so each run's scores mean one thing.
 
-This result gives the reference-KL row in the table above a second role. An
-explicit $\beta$ penalizes drift on purpose, while on-policy sampling limits
-drift as a side effect of where the gradients come from. The achieved KL that a
-run reports therefore measures how far the optimizer moved the policy and also
-predicts how much prior-task performance the model retains. The finding is a
-correlation established over particular task pairs, so it suggests which recipe
-to try first and does not replace evaluation on the prior tasks.
+Other controls reach part of the problem. A conservative objective over an
+ensemble of reward models reduced over-optimization in a synthetic gold-reward
+setup, most for best-of-$n$ [@coste2023ensembles], though models trained on the
+same data may share blind spots.
 
 ::: {.callout-important}
 ## What's contested
 
-The existence of reward over-optimization is well supported in particular
-human-evaluated and synthetic gold-model experiments. What remains unsettled is
-how far the controls above scale. One view treats reward modeling as an
-iterative measurement problem: expand coverage with on-policy data, estimate
-uncertainty, update the judge, and stop against independent evaluation. The
-more skeptical view notes that the policy and the proxy keep co-evolving, while
-human-defined quality remains expensive and incomplete to measure.
+Reward over-optimization is well established in human-evaluated and synthetic
+experiments. How far the controls above scale is
+unsettled. Llama 2's team treated reward modeling as repeated measurement: since
+a reward model's accuracy can degrade quickly on a new policy's samples, it
+collected fresh preferences on each new model's responses before the next round
+of tuning [@touvron2023llama2]. Casper and colleagues, surveying RLHF's problems in 2023,
+separate tractable ones from fundamental ones. They count evaluators seeing
+only part of what happened, as the consultancy's labelers did, as tractable,
+and reward hacking under an imperfect proxy as fundamental [@casper2023open].
 
-Goodhart's law is a useful warning that an optimized proxy can stop tracking its
-target. It is not a theorem that every finite reward model must fail at one
-fixed KL value. The location and shape of a divergence depend on the feedback,
-reward model, policy, and optimizer. Direct preference objectives remove some
-RLHF machinery, but they do not remove this measurement problem.
+Goodhart's law, which Gao and colleagues invoke, warns that an optimized proxy
+can stop tracking its target [@gao2022scaling]. It sets no fixed KL at which
+every reward model fails. Where a divergence starts depends on the feedback,
+the reward model, the policy, and the optimizer. Direct preference objectives remove some of the RLHF machinery and
+leave this measurement problem in place.
 :::
 
-## Use external judgment to decide when to stop
+## Regressions outside the preference target
 
-A practical run begins with a gate on the reward model and ends with a gate that
-does not use that reward model. One defensible procedure is:
+Optimization can also cost abilities the preferences never measured.
+InstructGPT called its regressions on public NLP datasets an alignment tax.
+Mixing pretraining gradients into the PPO updates greatly reduced them without
+lowering labelers' preference, though some gaps remained. Raising the KL
+coefficient alone did not recover the same tasks and lowered validation reward
+[@ouyang2022training].
 
-1. Split prompts by source and near-duplicate family before training the reward
-   model.
-2. Fit the reward model on grouped comparisons or rankings, preserving ties and
-   raw votes.
-3. Report held-out log loss, accuracy, calibration, and slice results. Do not
-   begin RL if critical slices fail.
-4. Freeze the chosen reward-model version, reference version, tokenizer, chat
-   template, and reward normalization.
-5. Sample responses from $\pi_{\mathrm{old}}$, then record the prompt, response,
-   reward score, reference log-probabilities, rollout log-probabilities, and
-   model versions.
-6. Compute shaped returns and critic-based advantages, apply limited PPO
-   updates, and measure the achieved policy-to-reference KL.
-7. At fixed intervals, run held-out human or task evaluation plus capability and
-   safety regression suites.
-8. Add audited on-policy comparisons when the policy reaches response regions
-   the reward model did not cover; version and retrain the reward model rather
-   than silently changing it mid-run.
-9. Stop or roll back when external quality flattens or declines, even if the
-   learned reward continues to rise.
+Shenfeld and colleagues, in a 2025 preprint, compared supervised fine-tuning
+with on-policy RL, which trains on responses the current policy samples, on the
+same new tasks. At matched new-task scores the RL runs forgot less, and
+forgetting tracked the KL divergence from the base policy on the new task far
+more closely than the size of the weight change. On-policy RL reweights
+responses the policy already produces, so it drifts toward the solution nearest
+in KL, a bias the authors call RL's Razor [@shenfeld2025rlrazor]. If it holds, a
+run's achieved KL also predicts how much it forgot, though only testing the earlier
+tasks shows it.
 
-The run dashboard should keep proxy and external evidence in separate panels:
+## What the loop costs
 
-| Signal | Interpretation |
-|---|---|
-| Reward-model training and validation loss | Whether the learned judge is fitting and generalizing on recorded comparisons |
-| Pairwise accuracy and calibration by slice | Where fitted preference probabilities work or fail |
-| Mean reward and reward distribution | What the optimizer is successfully increasing |
-| Realized sequence and token-level KL | How far the policy has moved from the reference under the chosen estimator |
-| Independent preference win rate or task metric | Whether behavior improved outside the optimized proxy |
-| Capability and safety regressions | What changed outside the preference target |
-
-The stopping rule belongs to the external rows. A rising reward curve proves
-that optimization is working against its score. It does not prove that the
-model is getting better.
+For the consultancy the four networks of @fig-rlhf-pipeline start as 8B
+models, 16 GB of weights
+each at two bytes per parameter and 64 GB in all, before the policy and the
+critic add gradients and optimizer state (@sec-training-at-scale) and generation
+adds its KV cache, the stored attention keys and values of the tokens written so
+far (@sec-serving-problem). The roles need not be four copies of the policy.
+InstructGPT trained a 175B policy with a 6B reward model and a 6B critic, to save
+compute and because 175B reward-model training could be unstable
+[@ouyang2022training]. Shared weights and adapters change the peak memory, as
+do sharding, offloading, and recomputed log-probabilities. @sec-training-stack
+covers how frameworks place training and generation on
+GPUs and run them asynchronously, within a bound on how stale the generating
+weights may get.
 
 ::: {.callout-tip}
 ## Lower-layer constraint
 
-The systems layer shapes which RLHF formulation is practical. A classic PPO
-loop needs forward passes through the policy, reference, reward model, and
-critic, plus autoregressive rollout generation. Those are four logical roles,
-but peak residency depends on sharding, sharing, adapters, offloading, and
-whether log-probabilities are stored or recomputed. Generation and model
-coordination can therefore cost more wall time and memory than the short loss
-formula suggests.
+In the synchronous loop described here, every update waits for the policy to
+generate a batch, which is inference run on weights laid out for training.
+Llama 2's team sharded its weights across GPUs to train with large batches, and generation then ran about 20 times slower, even
+with large batches and a KV cache, until they gathered the weights onto each
+node before generating and freed the memory afterward [@touvron2023llama2]. In
+that run, generation, not the update, was what had to be made fast.
 
-This cost motivates two different simplifications. Direct preference methods in
-@sec-dpo-variants remove the explicit reward model, critic, and online rollout
-loop. Critic-free policy-gradient methods such as RLOO and GRPO retain online
-sampling but replace the learned value baseline. Some formulations retain a
-reference and some verifier-based descendants do not, so “three models instead
-of four” is not a universal accounting rule. Measure the actual execution plan
-against the training and serving systems in @sec-training-at-scale and
-@sec-serving-problem.
+That cost has pushed recipes two ways. Direct preference methods
+(@sec-dpo-variants) drop the reward model, the critic, and the sampling, and
+train on stored pairs. Critic-free methods such as RLOO and GRPO keep the
+sampling and replace the critic with a baseline computed from other responses to
+the same prompt [@ahmadian2024back; @shao2024deepseekmath], and
+@sec-training-to-reason follows them into reasoning.
 :::
 
 ## Further reading
