@@ -1,100 +1,86 @@
 # Direct Preference Optimization and Its Variants {#sec-dpo-variants}
 
-Suppose a team already has prompts with two candidate responses and a judgment about which
-response is better. Classical RLHF would fit an explicit reward model, generate new responses,
-and optimize a policy (the model being trained) against that reward. A shorter route is
-@gls-dpo. DPO fits a preference classifier without an explicit reward model. Under a
-specific model of preferences, its loss trains the language model directly [@rafailov2023dpo].
+@sec-rlhf ended with a pipeline of many moving parts. A reward model learned
+from comparisons scores fresh samples from the policy (the language model being
+trained), and a frozen copy of the starting model, the reference, measures how
+far the policy has drifted. Every update waits for responses to be generated and
+scored.
 
-DPO collapses the reward-model and policy-optimization
-apparatus into a single classification loss over a static dataset. It does not, however,
-turn alignment into ordinary supervised fine-tuning (SFT) or make the assumptions behind RLHF
-disappear. DPO still needs paired judgments, a frozen reference policy, a model of how
-preferences arise, and evaluation outside the training pairs.
+Suppose a 40-person software consultancy post-trains an 8B open-weight base
+model into the assistant its engineers use in the editor and in client messages,
+calling two tools, `read_file` and `run_tests`. After fine-tuning on examples,
+the model wrote two responses to each of 30,000 prompts, and an engineer marked
+the better one. The team wants to train all the weights on these pairs in one
+job on one 8-GPU node that generates nothing while it trains.
 
-## What DPO removes, and what it keeps
+Supervised fine-tuning (SFT) on the preferred responses alone (@sec-sft-peft)
+would discard the rejected ones and leave the model free to move anywhere. @gls-dpo is a loss over
+the stored pairs that uses both responses and keeps the reference
+[@rafailov2023dpo].
 
-Let the preference dataset be
+## One loss in place of a loop
 
-$$
-\mathcal{D}=\{(x_i,y_{w,i},y_{l,i})\}_{i=1}^{N},
-$$
+DPO's authors wrote in 2023 that RLHF "is a complex and often unstable
+procedure", and showed that under one model of how preferences arise, the reward
+model and the reinforcement-learning stage reduce to a classification loss on
+the pairs, with no sampling during training [@rafailov2023dpo]. When the Tülu 3
+team ran both on the same prompts in 2024, PPO took roughly 28 hours on two
+nodes and DPO about 4 hours on one [@lambert2024tulu].
 
-where $x_i$ is a prompt, $y_{w,i}$ is the response preferred by the rater, $y_{l,i}$ is
-the rejected response, and $N$ is the number of comparisons. Starting from an
-instruction-tuned model, DPO trains one policy $\pi_\theta$ and compares it with a frozen reference
-$\pi_{\mathrm{ref}}$, usually a copy of that starting model.
-
-Compared with PPO-based RLHF in @sec-rlhf, DPO removes three components from the training
-loop:
-
-- no separately trained scalar reward model;
-- no rollouts (fresh responses sampled from the changing policy) during the preference-training stage;
-- no critic or policy-gradient optimizer.
-
-Three components remain. The reference policy defines what counts as movement, the data
-contains only the candidate responses that were collected, and the pairwise loss specifies
-how one observed comparison should constrain the policy. The language model is an implicit
-reward model only in the sense derived below. It is not a general-purpose judge that
-can be queried independently of its reference.
+Write $x$ for a prompt, $y_w$ for the preferred response, and $y_l$ for the
+rejected one. DPO trains the policy $\pi_\theta$ against the frozen reference
+$\pi_{\mathrm{ref}}$, a copy of the starting model, where $\pi_\theta(y\mid x)$
+is the probability the model gives response $y$ to prompt $x$.
+@fig-dpo-variants-reduction shows what is gone: the reward model, the sampling,
+and the PPO update with its critic network. What remains is the reference, a
+model of how preferences arise, and fixed data.
 
 ```{dot}
 //| label: fig-dpo-variants-reduction
-//| fig-cap: "PPO-based RLHF learns a reward and then optimizes against it. DPO substitutes a policy-to-reference log-ratio into the preference likelihood and trains on stored pairs."
+//| fig-cap: "Two routes from the same preference pairs. PPO-based RLHF fits a reward model, then repeats a loop: sample responses from the current policy, score them, and update the policy with a critic. DPO scores the stored responses under the policy and the frozen reference and trains on a pairwise loss. The red boxes are what DPO removes."
 digraph {
-  bgcolor="transparent";
-  rankdir=TB;
-  compound=true;
-  nodesep=0.35; ranksep=0.65;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10,
-        color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontsize=9, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
+    bgcolor="transparent";
+    rankdir=TB;
+    nodesep=0.12;
+    ranksep=0.32;
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, margin="0.07,0.045", color="#6b7280", fontcolor="#374151", fillcolor="#f1ece1"];
+    edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
 
-  pairs [label="Preference pairs"];
+    pairs [label="preference pairs"];
 
-  subgraph cluster_rlhf {
-    label="PPO-based RLHF";
-    style=rounded; color="#6b7280"; fontcolor="#6b7280";
-    rm [label="Fit reward model", fillcolor="#f2c2c2"];
-    roll [label="Sample policy rollouts"];
-    ppo [label="Optimize reward\nwith PPO + critic", fillcolor="#f2c2c2"];
-    out1 [label="Updated policy", fillcolor="#bfe3c0"];
-    rm -> roll -> ppo -> out1;
-  }
+    subgraph cluster_rlhf {
+        label="PPO-based RLHF"; fontname="Helvetica"; fontsize=9;
+        style=rounded; color="#6b7280"; fontcolor="#6b7280";
+        rm [label="fit a\nreward model", fillcolor="#f2c2c2"];
+        roll [label="sample responses\nfrom the policy", fillcolor="#f2c2c2"];
+        ppo [label="PPO update\nwith a critic", fillcolor="#f2c2c2"];
+        out1 [label="updated policy", fillcolor="#cfe8cf"];
+        rm -> roll -> ppo -> out1;
+        ppo -> roll [label="next batch", style=dashed, constraint=false];
+    }
 
-  subgraph cluster_dpo {
-    label="DPO";
-    style=rounded; color="#6b7280"; fontcolor="#6b7280";
-    score [label="Policy/reference\nlog-ratios"];
-    loss [label="Pairwise\nlog-sigmoid loss"];
-    out2 [label="Updated policy", fillcolor="#bfe3c0"];
-    score -> loss -> out2;
-  }
+    subgraph cluster_dpo {
+        label="DPO"; fontname="Helvetica"; fontsize=9;
+        style=rounded; color="#6b7280"; fontcolor="#6b7280";
+        score [label="log-ratios of policy\nto frozen reference"];
+        loss [label="pairwise loss"];
+        out2 [label="updated policy", fillcolor="#cfe8cf"];
+        score -> loss -> out2;
+    }
 
-  pairs -> rm [lhead=cluster_rlhf];
-  pairs -> score [lhead=cluster_dpo];
+    pairs -> rm;
+    pairs -> score;
 }
 ```
 
-## The derivation and its assumptions
+## From the reward objective to a loss on pairs
 
-The derivation starts from a KL-regularized reward objective, which trades expected reward
-against the Kullback-Leibler (KL) divergence, a measure of how far the policy's distribution
-over responses has moved from the reference distribution. For one prompt $x$, consider
-all probability distributions $\pi(\cdot\mid x)$ over possible responses:
-
-$$
-\max_{\pi}\;
-\mathbb{E}_{y\sim\pi(\cdot\mid x)}[r(x,y)]
--\beta\,\mathrm{KL}\!\left(
-\pi(\cdot\mid x)\,\|\,\pi_{\mathrm{ref}}(\cdot\mid x)
-\right),
-$$
-
-where $r(x,y)$ is a scalar reward, $\beta>0$ is the KL coefficient, and
-$\pi_{\mathrm{ref}}$ is the reference policy. If the reward is finite, its normalizer exists,
-and $\pi$ puts probability only on the support of the reference policy (the responses to which
-the reference assigns nonzero probability), the maximizing distribution is
+The reinforcement-learning stage of @sec-rlhf maximizes the expected reward
+$r(x,y)$ of the policy's responses minus $\beta$ times the KL divergence from
+the reference, a measure of how far the policy's distribution over responses has
+moved, so $\beta>0$ is the price of moving. For one prompt the best distribution
+can be written down. Weight each response's reference probability by
+$\exp(r/\beta)$ and rescale so the probabilities sum to one:
 
 $$
 \pi^*(y\mid x)
@@ -102,47 +88,40 @@ $$
 \exp\!\left(\frac{r(x,y)}{\beta}\right),
 $$
 
-with
+where the normalizer is
 
 $$
 Z(x)=\sum_y \pi_{\mathrm{ref}}(y\mid x)
 \exp\!\left(\frac{r(x,y)}{\beta}\right).
 $$
 
-The closed form is over distributions, not neural-network parameters. A finite language model
-$\pi_\theta$ may not represent $\pi^*$ exactly, and gradient descent may not find the global
-optimum. The formula tells us what the ideal KL-regularized solution looks like; it does not
-solve for $\theta$.
+This is the optimum because the objective equals
+$-\beta\,\mathrm{KL}(\pi\,\|\,\pi^*)$ plus the constant $\beta\log Z(x)$, and a
+KL divergence is smallest when its two distributions are equal
+[@rafailov2023dpo].
 
-Rearranging the optimal-policy equation gives
+Because $Z(x)$ sums over every possible response, it is expensive to estimate,
+and the formula is hard to use as it stands [@rafailov2023dpo]. Solving for the
+reward turns it around:
 
 $$
 r(x,y)=\beta\log\frac{\pi^*(y\mid x)}
 {\pi_{\mathrm{ref}}(y\mid x)}+\beta\log Z(x).
 $$
 
-The last term depends on the prompt but not on the response. More generally, reward is
-identified only up to a prompt-only constant: adding any $c(x)$ to every response reward for
-the same prompt changes neither pairwise reward differences nor the optimal normalized policy.
-The policy-to-reference log-ratio is therefore one representative of an equivalence class of
-rewards, not a uniquely recovered human utility.
+The first term is the implicit reward: $\beta$ times the log of how much more
+likely the optimal policy makes a response than the reference does. The second
+depends only on the prompt, so comparisons cannot see it (@sec-rlhf). Adding any
+$c(x)$ to every reward for one prompt changes $Z(x)$ but no reward difference
+and no $\pi^*$.
 
-DPO next assumes a Bradley-Terry preference model:
-
-$$
-p(y_w\succ y_l\mid x)=
-\sigma\!\left(r(x,y_w)-r(x,y_l)\right),
-\qquad
-\sigma(z)=\frac{1}{1+e^{-z}}.
-$$
-
-Here $y_w\succ y_l$ means that $y_w$ is preferred to $y_l$. The Bradley-Terry assumption
-represents each response with one scalar score and turns the score difference into a logistic
-choice probability. It cannot directly express ties, cyclic preferences, different rater
-populations, or judgments that depend on unrecorded context.
-
-Substitute the implicit reward into the Bradley-Terry model. The prompt-only constant cancels between
-$y_w$ and $y_l$, leaving the DPO loss
+The comparisons enter through the Bradley-Terry model of @sec-behavior-specs,
+under which $y_w$ beats $y_l$ with probability $\sigma(r(x,y_w)-r(x,y_l))$,
+where $\sigma(z)=1/(1+e^{-z})$. Substituting the implicit reward for both
+responses cancels the two $\beta\log Z(x)$ terms, leaving log-probabilities a
+language model can compute. Putting the trainable $\pi_\theta$ in place of the
+unknown $\pi^*$ and maximizing the likelihood of the recorded choices gives the
+DPO loss
 
 $$
 \mathcal{L}_{\mathrm{DPO}}(\theta)=
@@ -158,12 +137,17 @@ A_\theta=
 -\underbrace{\left[\log\pi_\theta(y_l\mid x)-\log\pi_{\mathrm{ref}}(y_l\mid x)\right]}_{\text{rejected movement}}.
 $$
 
-Here $A_\theta$ is the preferred response's movement relative to the reference minus the rejected
-response's movement relative to the reference. Exact equivalence to the idealized RLHF solution
-requires the Bradley-Terry model to be well specified, adequate data coverage, compatible
-reference and behavior-policy support, and successful optimization. DPO removes an explicit
-reward-model and PPO loop under these assumptions. It is not exactly equivalent for arbitrary
-neural models, misspecified preferences, or finite off-support data.
+Call $A_\theta$ the margin. It is how far the chosen response's log-probability
+has moved from the reference, minus the same for the rejected response.
+
+Minimizing this loss reaches the policy the reward-model route would, under four
+assumptions. The engineers' choices follow Bradley-Terry, which gives each
+response one score and cannot express a tie or two groups of engineers who
+disagree. The pairs cover the responses that matter. The reference gives the
+compared responses reasonable probability, as here, where it wrote them. For
+another model's responses, the DPO authors first fine-tune the reference on the
+chosen ones [@rafailov2023dpo]. And a finite network trained on finite data
+reaches the optimum.
 
 ```{figure}
 //| figure: dpo-derivation
@@ -171,15 +155,34 @@ neural models, misspecified preferences, or finite off-support data.
 //| fig-cap: "The derivation on one prompt with five candidate responses, computed from the equations above. Step 1 reweights the reference by $\exp(r/\beta)$ and normalizes by $Z(x)$; step 2 plots the implicit reward $\beta\log(\pi^*/\pi_{\mathrm{ref}})$, which sits $\beta\log Z(x)$ below every reward; step 3 substitutes both rewards of the labeled pair into Bradley-Terry, where the two $\beta\log Z(x)$ terms cancel; step 4 evaluates the DPO loss at the reference and at $\pi^*$. A larger $\beta$ keeps $\pi^*$ closer to the reference, and adding $c(x)$ to every reward changes $Z(x)$ but not $\pi^*$ or $r(y_w)-r(y_l)$. The reference probabilities and rewards are illustrative."
 ```
 
-## Interpreting relative movement
+## What the margin measures
 
-The margin equation is easy to misread as a comparison of absolute probabilities. It measures
-whether training has moved the chosen response upward *relative to the reference* more than it
-has moved the rejected response. Consequently, a positive DPO margin does not guarantee
-$\pi_\theta(y_w\mid x)>\pi_\theta(y_l\mid x)$. A response that was already unlikely under the
-reference can win the relative comparison while remaining unlikely in absolute terms.
+Take a pair in which an engineer asked why a test fails. The preferred
+response runs the test and reports the failing assertion in about 60 tokens, and
+the rejected one guesses in 30. Suppose the reference gives them
+log-probabilities of $-40$ and $-25$, and after some training the policy gives
+$-42$ and $-35$. The chosen response moved by $-2$ and the rejected one by
+$-10$, so the margin is $-2-(-10)=8$. With $\beta=0.1$ the pair's loss has
+fallen from $\log 2\approx0.69$, its value when the policy equals the reference,
+to $-\log\sigma(0.8)\approx0.37$. These numbers hide two things.
 
-The per-example gradient makes the update clearer:
+First, a positive margin does not make the chosen response the more probable
+one: the policy still favors the rejected guess, $-35$ against $-42$. The margin
+measures movement from the reference, so a response the reference found
+unlikely can win the comparison and remain unlikely.
+
+Second, the chosen response became less likely, and the loss fell only because
+the rejected one fell further. Both run through the same parameters, so one can
+drag the other down. Razin and colleagues named this likelihood displacement and
+traced it to pairs whose responses have similar hidden embeddings, the model's
+internal vectors. Training a model to prefer refusals on unsafe
+prompts cut its refusal rate from 74 to 33 percent, the probability moving to
+harmful responses, and filtering out the most similar pairs mitigated it
+[@razin2024unintentional]. Llama 3 adds a likelihood term on the chosen
+responses instead [@grattafiori2024llama]. Either way the run logs both
+log-probabilities, because the loss reports only their difference.
+
+The gradient shows where the effort goes:
 
 $$
 \nabla_\theta\mathcal{L}_{\mathrm{DPO}}
@@ -193,38 +196,32 @@ $$
 \right].
 $$
 
-Here pairs with a negative or small margin receive the greatest weight. Once the margin is large,
-the sigmoid saturates and the pair contributes little. Because the two sequences share model
-parameters, this contrast does not promise that the chosen-response log-probability will rise
-monotonically at every checkpoint. Track it instead of inferring it from training loss.
+Pairs with a negative or small margin weigh most. Once the
+margin is large, the sigmoid saturates and the pair contributes little.
 
-Sequence log-probability is a token sum,
+A response's log-probability is the sum of its tokens', so the margin sums
+changes over every token, and the sum lets length in. Suppose the chosen
+response is the longer one in 70 percent of the pairs. Making the
+end-of-response token less likely at an early position lowers the score of a
+short response
+that ends there and slightly raises a long one's. Most margins rise with no gain
+in quality, and the responses lengthen.
 
-$$
-\log\pi_\theta(y\mid x)=
-\sum_{t=1}^{|y|}\log\pi_\theta(y_t\mid x,y_{<t}),
-$$
+The coefficient $\beta$ does two jobs. In the objective it prices moving away
+from the reference. In the loss it also scales the margin inside the sigmoid and
+the gradient, setting how sharply a margin becomes a probability and how large
+each step is. So the configured $\beta$ need not predict the drift a run
+reaches, and the run measures it as @sec-rlhf does, here by sampling the policy
+on held-out prompts at checkpoints, since a KL divergence averages over the
+policy's own responses.
 
-where $|y|$ is the number of response tokens and $y_{<t}$ is the prefix before token $t$.
-The DPO margin therefore sums policy-to-reference changes across all response tokens. Length
-can confound the margin when the data has systematic length differences, but the sign of each
-token log-ratio can be positive or negative. DPO reward is not mathematically guaranteed to
-increase with response length.
+## What the variants change
 
-The role of $\beta$ also has two layers. In the KL-regularized objective, larger $\beta$ means stronger
-theoretical regularization toward the reference. In the implemented DPO loss, $\beta$ also
-sets the logit temperature, which controls how sharply a given margin is turned into a
-probability, and multiplies the gradient. Finite-step training need not produce
-a monotonic relationship between $\beta$ and measured policy drift. Tune it, then report the
-achieved policy/reference divergence and task quality rather than treating the configured value
-as the achieved constraint.
-
-## The four variants solve different constraints
-
-IPO, KTO, ORPO, and SimPO are often arranged as a sequence of upgrades. Each instead changes
-a different part of the problem: the loss shape, the label format, the use of an SFT term, or
-the response score. They also require different data and
-different training resources.
+IPO, KTO, ORPO, and SimPO are often presented as upgrades of DPO, but
+each changes a different part of the problem. @fig-dpo-variants-map draws each
+loss and its gradient weight against the margin it sees. DPO's weight shrinks as
+a pair is won but never reaches zero, IPO's turns negative past its target, and
+KTO's fades at both ends.
 
 ```{figure}
 //| figure: preference-losses
@@ -232,28 +229,21 @@ different training resources.
 //| fig-cap: "Per-example loss (top) and gradient weight $-d\ell/du$ (bottom) against the margin inside the loss, $u$. For DPO, $u=\beta A$ and the weight is the $\sigma(-\beta A)$ of the gradient equation; every other objective is drawn over DPO (faint). IPO is drawn as $\beta^2\mathcal{L}_{\mathrm{IPO}}=(\beta h-1/2)^2$, which has the same minimizer, $h=1/(2\beta)$. Numbered dots are three illustrative examples: for DPO and IPO they are pairs with fixed log-ratio gaps $A=-4$, 3, and 12 nats, and for KTO single responses with the same values of $r_\theta-z_0$, so $\beta$ moves them along $u$; SimPO's score already contains its $\beta$ and ORPO has none, so their pairs stay at $u=-0.8$, 0.6, and 2.4. The readout gives each pair's terms and its share of the total weight. $\gamma=1$ and $\lambda_D=1$ are illustrative settings; ORPO's SFT term depends only on the chosen response and is not drawn."
 ```
 
-### IPO: keep pairs and the reference, change the loss shape
+### IPO: a finite target for the margin
 
-The method @gls-ipo starts from a theoretical problem with DPO's
-Bradley-Terry reduction. If observed preferences are deterministic or nearly deterministic,
-the negative log-sigmoid loss has its infimum at an ever-larger preference margin. The loss
-itself is bounded below by zero; the *optimizing margin* is what tends toward infinity on
-separable comparisons [@azar2023ipo].
+Each of the 30,000 pairs carries one engineer's mark. Taken as data, one mark
+says the winner wins with probability one, as several agreeing marks would,
+though another engineer might have disagreed. A sigmoid reaches one only at an
+infinite margin. The margin that minimizes the loss grows without limit, and
+each epoch pushes the policy further from the reference. Azar and colleagues
+observed that a reward model trained on such labels underfits, and its finite
+rewards keep the RLHF policy near the reference. DPO has no reward model to
+underfit, so here the two routes part. @gls-ipo starts from this problem
+[@azar2023ipo].
 
-IPO bypasses the pointwise Bradley-Terry reward assumption and regresses the policy/reference
-log-ratio gap to a finite target. Define
-
-$$
-h_\theta(x,y_w,y_l)=
-\log\frac{
-\pi_\theta(y_w\mid x)\,\pi_{\mathrm{ref}}(y_l\mid x)
-}{
-\pi_\theta(y_l\mid x)\,\pi_{\mathrm{ref}}(y_w\mid x)
-},
-$$
-
-where $h_\theta$ denotes the chosen-versus-rejected gap in policy/reference log-ratios. The
-sampled IPO objective is
+IPO replaces the sigmoid with a squared error that pulls the margin to a finite
+target. Its paper writes the margin as $h_\theta$, the same quantity as
+$A_\theta$, and the sampled objective is
 
 $$
 \mathcal{L}_{\mathrm{IPO}}(\theta)=
@@ -263,23 +253,20 @@ $$
 \right].
 $$
 
-This chapter writes $\beta$ for the paper's positive KL-regularization parameter $\tau$.
-The target is therefore fixed by the theory as $1/(2\beta)$, not chosen independently. IPO
-still needs paired responses and a frozen reference. Its source paper demonstrates the behavior
-mainly in illustrative bandit problems, so the derivation should not be read as evidence that
-IPO wins broadly on language-model tasks.
+The paper's regularization parameter $\tau$ is this chapter's $\beta$, so the
+target $1/(2\beta)$ comes from the theory and is not a separate setting. The
+square never saturates, so a pair the model gets badly wrong pulls hardest.
+The paper shows the behavior mainly on illustrative bandit problems.
 
-The runnable cell below trains a softmax policy over six responses to one prompt and compares
-both routes and both losses. It draws 50 Bradley-Terry labels per pair from a hidden reward, takes
-the reward-model route in closed form (a Bradley-Terry maximum-likelihood fit, then
-$\pi^*\propto\pi_{\mathrm{ref}}\exp(r/\beta)$), and runs DPO by gradient descent on the same
-labels. It asserts that DPO lands on that $\pi^*$ to machine precision: in this tabular,
-well-specified case the equivalence of the derivation holds exactly. The same code on
-deterministic labels, where the better response of every pair always wins, has no finite
-optimum. The animation shows DPO's gap $A_\theta$ between the two best responses (the $h_\theta$
-above) still climbing after 3,000 steps while the policy collapses onto response 0, and IPO on
-the same labels stopping at a finite gap. Set `beta = 2`: $\pi^*$ stays closer to the reference,
-and deterministic-label DPO still collapses, only more slowly.
+The runnable cell below trains a softmax policy over six responses to one
+prompt. It draws 50 Bradley-Terry labels per pair from a hidden reward, fits
+rewards to them, takes $\pi^*$ in closed form, runs DPO on the same labels, and
+asserts that DPO lands on the same $\pi^*$. On deterministic labels, where the better
+response always wins, DPO's gap $A_\theta$ between the two best responses still
+climbs after 3,000 steps as the policy collapses onto response 0. IPO's gap
+stops at 0.33. The target $1/(2\beta)=1$ holds for one pair alone, and with
+fifteen pairs sharing six scores, least squares settles neighbors $2/6$ of it
+apart.
 
 :::: {.runnable}
 ```python
@@ -353,15 +340,18 @@ print(f"max |π_DPO − π*| = {np.abs(snaps[-1][1][0] - pi_star).max():.1e}; de
 ```
 ::::
 
-### KTO: replace pairs with desirable and undesirable examples
+### KTO: labels without pairs
 
-@gls-kto drops the paired-data requirement by learning from good/bad labels. In
-Kahneman-Tversky Optimization, each example is a triple $(x,y,d)$, where $d$ says whether response $y$ is desirable or undesirable. A positive
-and a negative response for the same prompt are not required [@ethayarajh2024kto]. This fits
-logs built from approvals, rejections, or thresholded ratings, although the meaning and
-calibration of those labels still matter.
+The editor plugin produces a second kind of feedback, a thumbs up or down on a
+single response. Suppose it has logged 12,000 such ratings, 9,000 up and 3,000
+down. @gls-kto trains on this format, where each example is a triple $(x,y,d)$
+and $d$ says whether response $y$ is desirable or undesirable
+[@ethayarajh2024kto].
 
-KTO retains a reference model. It defines
+A pair carries its own baseline, since both responses answer the same prompt. A
+single thumb does not, so KTO borrows from Kahneman and Tversky's prospect
+theory a reference point against which outcomes count as gains or losses, and
+builds it from the reference model. It defines
 
 $$
 r_\theta(x,y)=\log\frac{\pi_\theta(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)},
@@ -371,8 +361,9 @@ z_0(x)=\mathrm{KL}\!\left(
 \right),
 $$
 
-where $r_\theta$ represents the response's policy/reference log-ratio and $z_0$ denotes the
-KL reference point. KTO then scores the example relative to that point:
+where $r_\theta$ is the response's policy/reference log-ratio and $z_0$, the
+policy's KL divergence from the reference, is the baseline. A response is scored
+by which side of the baseline it falls on:
 
 $$
 v(x,y)=
@@ -384,49 +375,23 @@ v(x,y)=
 \end{cases}
 $$
 
-Its loss is $\mathcal{L}_{\mathrm{KTO}}=\mathbb{E}[\lambda_d-v(x,y)]$, where $\lambda_D$
-and $\lambda_U$ weight the desirable and undesirable classes. In practice, exact computation
-of $z_0$ is expensive. The paper uses a biased microbatch estimate constructed from
-mismatched prompts and responses, with its gradient stopped so that backpropagation treats it
-as a constant. Class imbalance therefore affects both the weights and
-the quality of the baseline estimate.
+Its loss is $\mathcal{L}_{\mathrm{KTO}}=\mathbb{E}[\lambda_d-v(x,y)]$, with
+$\lambda_D$ and $\lambda_U$ weighting the two classes. A KL divergence averages
+over responses the policy would give, so computing $z_0$ exactly means sampling.
+The paper instead scores other examples' responses in the same microbatch as
+answers to this prompt, and passes no gradient through this biased estimate. For
+imbalanced classes its empirical rule keeps $\lambda_D n_D/(\lambda_U n_U)$,
+with $n_D$ and $n_U$ the class counts, between 1 and $3/2$ [@ethayarajh2024kto],
+so here a thumb down weighs two to three times a thumb up.
 
-The prospect-theory connection supplies an inductive bias, a structural assumption built into
-the objective: gains and losses are evaluated relative to a reference point with a saturating
-value function. It is not evidence that this formula is a faithful psychological model of how
-people judge text. KTO's practical advantage is that it can train from independently labeled
-responses without requiring those labels to form same-prompt pairs.
+### ORPO: no reference and no separate stage
 
-### ORPO: combine chosen-response SFT with a preference penalty
-
-Odds Ratio Preference Optimization (@gls-orpo) removes the frozen reference and the separate
-preference stage. It trains on pairs, uses the chosen response as an SFT target, and adds a term
-that separates chosen and rejected sequence scores [@hong2024orpo]. For a response of $m$ tokens,
-ORPO first defines the geometric-mean token probability
-
-$$
-P_\theta(y\mid x)=
-\exp\!\left(
-\frac{1}{m}\sum_{t=1}^{m}
-\log P_\theta(y_t\mid x,y_{<t})
-\right),
-$$
-
-where $P_\theta(y\mid x)$ represents the geometric mean of the token probabilities. Its odds are
-$\operatorname{odds}_\theta(y\mid x)=P_\theta(y\mid x)/(1-P_\theta(y\mid x))$.
-The objective is
-
-$$
-\mathcal{L}_{\mathrm{ORPO}}=
-\mathbb{E}_{\mathcal{D}}
-\left[
-\mathcal{L}_{\mathrm{SFT}}(x,y_w)
-+\lambda\mathcal{L}_{\mathrm{OR}}(x,y_w,y_l)
-\right],
-$$
-
-where $\mathcal{L}_{\mathrm{SFT}}$ denotes chosen-response negative log-likelihood and $\lambda$
-sets the weight of the odds-ratio term, defined as
+@gls-orpo removes the frozen reference and the separate fine-tuning stage of
+@sec-sft-peft. It trains on pairs with the chosen response as an SFT target and
+adds a term, weighted by $\lambda$, that separates the chosen and rejected
+responses [@hong2024orpo]. The term uses $P_\theta(y\mid x)$, the geometric
+mean of a response's token probabilities, through its odds
+$\operatorname{odds}_\theta(y\mid x)=P_\theta(y\mid x)/(1-P_\theta(y\mid x))$:
 
 $$
 \mathcal{L}_{\mathrm{OR}}=
@@ -439,27 +404,17 @@ $$
 \right).
 $$
 
-This formula means that minimizing $\mathcal{L}_{\mathrm{OR}}$ increases the chosen response's
-odds relative to the rejected response. $\lambda>0$ balances demonstration learning against
-preference separation. ORPO is one stage,
-not literally one pass over the data. It saves reference inference or cached reference scores,
-but it also couples SFT and preference learning through $\lambda$. Those two signals cannot be
-tuned or audited as independently as a staged SFT-then-DPO pipeline.
+Minimizing $\mathcal{L}_{\mathrm{OR}}$ raises the chosen response's odds
+relative to the rejected one's. The consultancy would run one stage instead of
+two, without reference scores. But the SFT term imitates only chosen responses,
+so fine-tuning examples with no rejected partner must be paired or dropped. And
+if the assistant regresses, a staged pipeline can retrain either stage alone to
+find the cause, while ORPO's one $\lambda$ moves both signals at once.
 
-### SimPO: use average log-probability and a target margin
+### SimPO: a score averaged over length
 
-The method @gls-simpo also removes the reference, but it retains a pure
-pairwise objective. Its response score is the policy's average token log-probability:
-
-$$
-r_{\mathrm{SimPO}}(x,y)=
-\frac{\beta}{|y|}\log\pi_\theta(y\mid x)
-=\frac{\beta}{|y|}\sum_{t=1}^{|y|}
-\log\pi_\theta(y_t\mid x,y_{<t}).
-$$
-
-Here $|y|$ denotes response length and $\beta$ scales the average log-probability. The training
-loss is
+@gls-simpo also drops the reference but keeps a purely pairwise loss, scoring a
+response by the policy's average log-probability per token:
 
 $$
 \mathcal{L}_{\mathrm{SimPO}}(\theta)=
@@ -471,157 +426,135 @@ $$
 \right),
 $$
 
-where $\beta>0$ scales the score difference and $\gamma>0$ is the target margin
-[@meng2024simpo]. Unlike its role in the original KL objective, $\beta$ is not a KL coefficient
-here because SimPO has no reference-policy KL term.
+where $|y|$ is the response's length in tokens, $\beta>0$ scales the score
+difference and $\gamma>0$ is the target margin [@meng2024simpo]. Here $\beta$ is
+only a scale, since SimPO has no KL term.
 
-The per-token average reduces sensitivity to response length when length and preference are
-correlated in the dataset. It does not eliminate all length bias, and the SimPO paper notes that
-DPO's policy/reference ratio can itself counteract some length effects. The original experiments
-also found that an overly large $\gamma$ could reduce generation quality. Reference-free does
-not mean regularization-free; initialization, learning rate, data coverage, and early stopping
-still limit drift.
+Averaging over tokens weakens the summed score's length bias without removing
+it, and the SimPO paper notes that DPO's reference ratio can itself counteract
+some length effects. With no reference, only the starting point, the learning
+rate, and when training stops limit drift.
 
-## What the comparison can establish
+A middle path keeps the reference and divides each response's log-ratio by its
+token count. Of plain DPO, SimPO, and this length-normalized DPO, the Tülu 3
+team found that only the last improved on their starting checkpoint
+[@lambert2024tulu].
 
-The original papers report gains in particular settings. KTO reports competitive results with
-unpaired labels, ORPO reports benefits from its joint objective, and SimPO reports wins over its
-DPO baselines on chat evaluations. These results use different initial models, datasets,
-hyperparameter searches, and evaluators. They do not form one common tournament.
+## Which loss wins?
 
 ::: {.callout-important}
 ## What's contested
 
-A 2026 preprint tested 20 DPO variants on synthetic GSM8K preference data at 1.5B parameters
-and reported that none of the variants reliably beats the plain loss after Bonferroni correction
-[@li2026posttraining]. In that experiment, SimPO was the only statistically significant difference
-and performed worse. The same paper's broader scale study, however, found SimPO ahead of DPO at
-7B. Its variant sweep used one model family, one main training domain, published defaults rather
-than equal per-method tuning, and initially contained a seed-propagation fault that the authors
-later checked on a subset of methods.
+Each variant's paper reports a win on its own model, data, and evaluator. A 2026
+preprint tested 20 DPO variants on synthetic GSM8K preference data at 1.5B
+parameters and found that none reliably beats the plain loss after correcting
+for multiple comparisons [@li2026posttraining]. SimPO, the only significant
+difference, did worse, though the paper's scale study found it ahead of DPO at
+7B. The sweep used one model family, one main domain, and published defaults
+rather than equal tuning, and had a seed-propagation fault the authors later
+checked on a subset of methods. Other comparisons also find rankings that vary
+by setting [@spangher2025rlhf; @saeidi2025systematic].
 
-This does not prove that DPO is universally best. It shows why an objective-level win should be
-treated as conditional on scale, data, initialization, tuning, and evaluation. Broader empirical
-comparisons likewise find rankings that vary by setting [@spangher2025rlhf; @saeidi2025systematic].
+Whether an offline loss matches the loop at all is also disputed. Xu and
+colleagues reported in 2024 that a tuned PPO beat DPO on every benchmark they
+ran, and that DPO failed to improve code generation [@xu2024dpo]. Llama 3's
+authors found that DPO needed less compute than PPO for large models and
+performed better, especially at following instructions [@grattafiori2024llama].
+In the Tülu 3 comparison, untuned PPO scored comparably and slightly lower
+[@lambert2024tulu].
 :::
 
-The losses differ in their data requirements and behavior, and none of them is an established
-universal winner. Compare them with the same starting checkpoint, data, optimization
-budget, decoding settings, and external evaluator. Report uncertainty across seeds when the
-decision matters.
-
-## Choose from data and pipeline constraints
-
-The pipeline and data constraints often narrow the choice before benchmark scores do:
+The data narrows the consultancy's choice before any benchmark does. Pairs point
+to DPO, or to IPO if the margins keep climbing. The thumbs need KTO, which can
+also take each pair as one desirable and one undesirable example
+[@ethayarajh2024kto]. The length skew favors a length-normalized score, and
+Tülu 3's result favors the one that keeps the reference. ORPO saves a stage and
+SimPO a reference, though a reference costs less than it seems.
 
 | Method | Feedback format | Frozen reference during training | Chosen SFT term | Response score | Main extra controls |
 |---|---|---:|---:|---|---|
 | DPO | paired | yes | no | summed policy/reference log-ratio | $\beta$ |
-| IPO | paired | yes | no | policy/reference log-ratio gap | $\beta$ and finite target $1/(2\beta)$ |
+| IPO | paired | yes | no | same as DPO, in a squared loss | $\beta$, which also fixes the target $1/(2\beta)$ |
 | KTO | desirable/undesirable | yes | no | log-ratio relative to KL baseline | $\beta,\lambda_D,\lambda_U$ |
 | ORPO | paired | no | yes | odds of geometric-mean token probability | $\lambda$ |
 | SimPO | paired | no | no | average policy log-probability | $\beta,\gamma$ |
 
-Use this table as a filter, not a leaderboard:
+## What the reference costs
 
-- Start with DPO when same-prompt pairs and a suitable reference are available. It is the clearest
-  baseline and keeps SFT separate from preference learning.
-- Consider IPO when separable comparisons drive margins upward and reference anchoring is still
-  desirable. Validate the theory-derived target in the actual model regime.
-- Consider KTO when feedback arrives as pointwise labels rather than pairs. Audit label semantics, class balance, and
-  the microbatch KL estimate before comparing quality with pairwise methods.
-- Consider ORPO when a one-stage SFT-plus-preference recipe is operationally useful. Measure how
-  $\lambda$ trades chosen imitation against rejection rather than assuming the two cooperate.
-- Consider SimPO when avoiding reference inference and using a per-token score fit the pipeline.
-  Tune both $\beta$ and $\gamma$, and measure drift because there is no explicit reference anchor.
+DPO, IPO, and KTO need $\log\pi_{\mathrm{ref}}$ for every response they train
+on. The plain implementation keeps the reference loaded beside the policy: for
+the 8B model, a second copy of about 16 GB of weights at two bytes per
+parameter, and one more forward pass per response. That is well short of
+doubling the job, because a frozen model holds no gradients or optimizer state,
+the larger share of a trained model's memory.
 
-Reference-free methods remove reference inference and storage overhead. They do not necessarily
-halve peak memory: optimizer states, activations, sharding, offload, and whether reference scores
-are precomputed determine the realized saving. DPO and IPO can compute frozen-reference
-log-probabilities before training and store two scalar scores per pair, trading disk and preprocessing
-for lower training-time memory and compute.
+The pairs are fixed and the reference never changes, so each response's
+reference score is a constant. The team can run the reference once over all 60,000
+responses, store one number for each, and unload it. The Tülu 3 team did this to
+fit DPO for a 70B model and, with one other memory saving, found training losses
+near identical to the plain implementation's [@lambert2024tulu].
+
+A cached score is valid only for the tokens it was computed on. Suppose
+someone edits the chat template, the wrapper text placed around each turn, after
+the cache is built. Each response's movement now includes an offset training did
+not cause, and where a pair's two offsets differ, the margin carries the
+difference and the gradient chases it. The step-zero loss can miss this, since
+shared offsets cancel and the rest can average out. A check per response sees
+it: at step zero the policy is the reference, so with dropout (the random
+zeroing of parts of the network during training) off, each response's
+log-probability should match its cached score to rounding. The check cannot see
+an error both passes share, such as padding tokens counted in both sums.
 
 ::: {.callout-tip}
 ## Lower-layer constraint
 
-The systems design in @sec-training-at-scale reaches into the objective choice. If reference
-scores can be precomputed, DPO's extra model need not remain resident. If pairs are regenerated
-between rounds, cached scores become stale and reference inference returns. Decide the data refresh
-schedule, storage format, sharding plan, and precision policy before using “reference-free” as a
-systems argument.
+Whether dropping the reference saves anything is decided below the loss, by the
+memory accounting of @sec-training-at-scale and by how often the data changes.
+With fixed pairs, the cache makes a frozen reference nearly free. Regenerated
+pairs need a fresh reference pass, and a moving reference cannot be cached at
+all. Llama 3's vision adapters trained against a reference updated as a moving
+average of the policy every few steps, which its authors found better than a
+frozen one [@grattafiori2024llama]. So the data's refresh schedule comes before
+the choice of loss.
 :::
 
-## A practical DPO run
+## What a fixed set of pairs cannot teach
 
-A reliable first run is deliberately plain. It establishes whether the preference data carries
-useful signal before adding a variant.
+Every response the run trains on was written before the run began. That made the
+job cheap, and it is also the limit, because the loss constrains only responses
+in a pair. As the policy moves it produces responses no engineer compared, and
+Xu and colleagues found that DPO may give such responses more probability than
+the reference does [@xu2024dpo].
 
-1. **Freeze the starting point.** Save the SFT or instruction checkpoint as
-   $\pi_{\mathrm{ref}}$ and initialize $\pi_\theta$ from the same weights. Record tokenizer,
-   chat template, truncation rules, and end-of-sequence handling.
-2. **Validate every triple.** Require one prompt, one chosen response, and one rejected response.
-   Remove exact duplicates, contradictory duplicate labels, empty responses, and pairs made
-   identical by truncation. Split by prompt or source group to prevent near-duplicate leakage.
-3. **Inspect the preference signal.** Measure response lengths, label sources, topic mixture,
-   rater agreement where available, and the starting model's margins. A dataset in which the
-   chosen answer is almost always longer can train style as a shortcut.
-4. **Compute sequence scores correctly.** Mask prompt tokens and padding. Sum response-token
-   log-probabilities under the policy and reference. Use the same tokenization and truncation for
-   both models. Precompute reference scores only after these choices are frozen.
-5. **Run a small sweep.** Vary learning rate, $\beta$, and epochs. Learning rate and stopping time
-   can matter as much as the named objective. Keep the data order and evaluation protocol fixed
-   across methods.
-6. **Evaluate checkpoints, not only the last step.** Training preference accuracy can keep rising
-   after held-out task quality peaks. Select with external evaluation defined before the sweep.
+Offline measurements share the blind spot. Take held-out pair accuracy, the
+share of unseen pairs whose margin is positive. If the chosen response is the
+longer one in 70 percent of held-out pairs too, a policy that learned only
+"longer wins" scores 70 percent. Two probes see the shortcut: accuracy on
+held-out pairs whose chosen response is the shorter one, where that policy
+scores zero, and the length of what the policy generates on fresh prompts
+against the reference's. The held-out pairs are split off by prompt family,
+since a near-duplicate of a training prompt turns the test into recall
+(@sec-training-practice).
 
-The minimal batch computation is
+Whether the responses are right takes a judgment from outside the pairs, such as
+engineers rating fresh responses blind, including on tasks the pairs never
+covered: nothing in them checks that the assistant still calls `run_tests` when
+it should. That judgment also picks the checkpoint, since held-out pair accuracy
+can keep rising after quality peaks, and learning rate and stopping time can
+matter as much as the loss.
 
-$$
-\begin{aligned}
-\ell_w &= \log\pi_\theta(y_w\mid x)-\log\pi_{\mathrm{ref}}(y_w\mid x),\\
-\ell_l &= \log\pi_\theta(y_l\mid x)-\log\pi_{\mathrm{ref}}(y_l\mid x),\\
-\mathcal{L}_{\mathrm{batch}} &= -\operatorname{mean}\!\left[
-\log\sigma\!\left(\beta(\ell_w-\ell_l)\right)
-\right].
-\end{aligned}
-$$
+The repair for coverage is to bring sampling back between runs: the new policy
+answers fresh prompts, people or a judge model compare the results, and the next
+round trains on them. Llama 3 was post-trained in six rounds of SFT and DPO,
+each mainly on the newest preference data, collected with the best models of
+earlier rounds [@grattafiori2024llama]. At the limit, a judge model compares two
+fresh samples from the current policy at every training step [@guo2024direct].
+Each step along that line buys coverage by bringing back sampling, fresh
+judgments, and reference scores that go stale, until it is the loop of
+@sec-rlhf with a different loss.
 
-$\ell_w$ and $\ell_l$ are sums over response tokens only. Keeping them as named diagnostics
-makes several failures visible that a single loss curve would hide.
-
-## Failure modes and checks
-
-Preference optimization is offline: it only constrains responses represented in the stored
-comparisons. As the policy changes, it can enter regions where those labels provide little
-coverage. No loss variant can infer missing behavior requirements from absent data.
-
-Track at least the following on a held-out split and on generated responses:
-
-- **Held-out preference accuracy and margin.** These show whether the loss generalizes to unseen
-  pairs, but they do not by themselves measure open-ended generation quality.
-- **Chosen-response log-probability and rejected-response log-probability.** A widening relative
-  margin can coexist with falling likelihood for both responses. That may be acceptable, but it
-  should be observed rather than assumed away.
-- **Policy/reference divergence.** Estimate token-level KL or policy/reference log-ratios on fresh
-  generations. The configured $\beta$ is not a measurement of achieved drift.
-- **Response length and format compliance.** Compare distributions, not just their means. Length,
-  refusal rate, and formatting can become shortcuts for the preference label.
-- **Held-out task quality.** Use human evaluation, verifiable tasks, or a judge protocol with known
-  limitations. Include safety and capability regressions that are not represented by the training
-  pairs.
-- **Slice results.** Break out prompt source, language, difficulty, response-length gap, and label
-  provenance. Aggregate wins can conceal a severe regression on one group.
-
-If training accuracy approaches one while external quality falls, first shorten training or lower
-the learning rate. Then inspect data leakage, contradictory labels, length shortcuts, and policy
-drift. Switching objectives before diagnosing those causes can merely move the same failure to a
-different loss.
-
-Static preference optimization is simple to run because it trains on a fixed set of comparisons,
-and for the same reason no new comparison is collected while the policy changes. Iterated or online methods
-refresh candidates from the current policy and collect or generate new judgments, improving
-coverage at the cost of bringing sampling and feedback infrastructure back into the loop. That
-tradeoff connects this chapter to the online RLHF system in @sec-rlhf.
+Where `run_tests` can say whether a fix is right, the judge can be a program,
+which is the subject of @sec-verifiable-rewards.
 
 ## Further reading
 

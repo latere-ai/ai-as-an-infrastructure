@@ -1,78 +1,58 @@
 # 直接偏好优化及其变体 {#sec-dpo-variants}
 
-假设团队已经收集了一批提示，每条提示都有两个候选回答，并记录了哪一个更好。经典 RLHF 会先拟合显式奖励模型，再生成新的回答，并针对这项奖励优化策略（也就是正在训练的模型）。@gls-dpo走的是一条更短的路径。DPO 不显式训练奖励模型，而是直接拟合偏好分类器。在一组明确的偏好建模假设下，这个损失会直接训练语言模型 [@rafailov2023dpo]。
+@sec-rlhf 最后得到的是一条部件很多的流水线。奖励模型从比较中学会打分，然后给策略（也就是正在训练的语言模型）新采样的回答评分；起始模型的一份冻结副本充当参考模型，用来衡量策略偏移了多远。每次更新都要等回答生成出来、打完分。
 
-DPO 把奖励建模与策略优化归结为静态数据集上的分类损失，但并没有把对齐变成普通的监督微调（SFT），也没有让 RLHF 背后的假设消失。它仍然需要成对判断、冻结的参考策略、关于偏好如何产生的建模假设，以及训练样本对之外的评测。
+假设一家 40 人的软件咨询公司要把一个 8B 开放权重基座模型后训练成助手，工程师在编辑器里用它，给客户写消息时也用它。助手会调用两个工具：`read_file` 和 `run_tests`。模型先在示范样本上做了微调，之后为 30,000 条提示各写了两个回答，再由一位工程师标出较好的那个。团队想在这些样本对上训练全部权重：只跑一个作业，放在一个 8 GPU 节点上，训练过程中不生成任何东西。
 
-## DPO 去掉了什么，又保留了什么
+只在选中的回答上做监督微调（SFT，见 @sec-sft-peft），会丢掉被拒的那一半，模型往哪里偏也没有约束。@gls-dpo是在存好的样本对上计算的一个损失，两个回答都用上，参考模型也保留 [@rafailov2023dpo]。
 
-设偏好数据集为
+## 用一个损失代替整个循环
 
-$$
-\mathcal{D}=\{(x_i,y_{w,i},y_{l,i})\}_{i=1}^{N},
-$$
+DPO 的作者在 2023 年写道，RLHF「是一个复杂且常常不稳定的过程」。他们证明，只要假定偏好按某个模型产生，奖励模型和强化学习阶段就能化简成样本对上的一个分类损失，训练时不需要采样 [@rafailov2023dpo]。2024 年，Tülu 3 团队在同一批提示上把两种方法都跑了一遍：PPO 用两个节点跑了约 28 小时，DPO 用一个节点约 4 小时 [@lambert2024tulu]。
 
-其中，$x_i$ 是提示，$y_{w,i}$ 是标注者选中的回答，$y_{l,i}$ 是被拒回答，$N$ 是比较总数。DPO 通常从经过指令微调的模型开始，训练策略 $\pi_\theta$，并将它与冻结的参考策略 $\pi_{\mathrm{ref}}$ 比较。参考策略一般就是起始模型的一份副本。
-
-与 @sec-rlhf 中基于 PPO 的 RLHF 相比，DPO 从训练回路中去掉了三个组成部分：
-
-- 不再单独训练标量奖励模型；
-- 偏好训练阶段不再从持续变化的策略采样回答；
-- 不再需要评论家或策略梯度优化器。
-
-保留下来的也有三部分。参考策略定义了怎样的变化才算偏移，数据只覆盖采集时出现过的候选回答，成对损失则规定一次观测到的比较应如何约束策略。只有在下面推导出的严格意义上，语言模型才构成隐式奖励模型。它不能脱离参考模型单独充当通用评判者。
+记 $x$ 为提示，$y_w$ 为选中回答，$y_l$ 为被拒回答。DPO 训练策略 $\pi_\theta$，拿它和冻结的参考模型 $\pi_{\mathrm{ref}}$ 比较，后者是起始模型的一份副本；$\pi_\theta(y\mid x)$ 是模型对提示 $x$ 给出回答 $y$ 的概率。@fig-dpo-variants-reduction 标出了去掉的部分：奖励模型、采样，以及带评论家网络的 PPO 更新。留下的是参考模型、一个描述偏好如何产生的模型，以及固定的数据。
 
 ```{dot}
 //| label: fig-dpo-variants-reduction
-//| fig-cap: "基于 PPO 的 RLHF 先学习奖励，再针对奖励优化策略。DPO 把策略与参考模型的对数比代入偏好似然，直接在保存下来的样本对上训练。"
+//| fig-cap: "从同一批偏好样本对出发的两条路线。基于 PPO 的 RLHF 先拟合奖励模型，再反复循环：从当前策略采样回答，给回答打分，用评论家更新策略。DPO 分别用策略和冻结的参考模型给存好的回答打分，再在成对损失上训练。红色方框是 DPO 去掉的部分。"
 digraph {
-  bgcolor="transparent";
-  rankdir=TB;
-  compound=true;
-  nodesep=0.28; ranksep=0.48;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10,
-        color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontsize=9, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
+    bgcolor="transparent";
+    rankdir=TB;
+    nodesep=0.12;
+    ranksep=0.32;
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, margin="0.07,0.045", color="#6b7280", fontcolor="#374151", fillcolor="#f1ece1"];
+    edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
 
-  pairs [label="偏好样本对"];
+    pairs [label="偏好样本对"];
 
-  subgraph cluster_rlhf {
-    label="基于 PPO 的 RLHF";
-    style=rounded; color="#6b7280"; fontcolor="#6b7280";
-    rm [label="拟合奖励模型", fillcolor="#f2c2c2"];
-    roll [label="采样策略回答"];
-    ppo [label="用 PPO 与评论家\n优化奖励", fillcolor="#f2c2c2"];
-    out1 [label="更新后的策略", fillcolor="#bfe3c0"];
-    rm -> roll -> ppo -> out1;
-  }
+    subgraph cluster_rlhf {
+        label="基于 PPO 的 RLHF"; fontname="Helvetica"; fontsize=9;
+        style=rounded; color="#6b7280"; fontcolor="#6b7280";
+        rm [label="拟合\n奖励模型", fillcolor="#f2c2c2"];
+        roll [label="从策略\n采样回答", fillcolor="#f2c2c2"];
+        ppo [label="带评论家的\nPPO 更新", fillcolor="#f2c2c2"];
+        out1 [label="更新后的策略", fillcolor="#cfe8cf"];
+        rm -> roll -> ppo -> out1;
+        ppo -> roll [label="下一批", style=dashed, constraint=false];
+    }
 
-  subgraph cluster_dpo {
-    label="DPO";
-    style=rounded; color="#6b7280"; fontcolor="#6b7280";
-    score [label="策略/参考模型\n对数比"];
-    loss [label="成对 log-sigmoid 损失"];
-    out2 [label="更新后的策略", fillcolor="#bfe3c0"];
-    score -> loss -> out2;
-  }
+    subgraph cluster_dpo {
+        label="DPO"; fontname="Helvetica"; fontsize=9;
+        style=rounded; color="#6b7280"; fontcolor="#6b7280";
+        score [label="策略与冻结参考模型\n之间的对数比"];
+        loss [label="成对损失"];
+        out2 [label="更新后的策略", fillcolor="#cfe8cf"];
+        score -> loss -> out2;
+    }
 
-  pairs -> rm [lhead=cluster_rlhf];
-  pairs -> score [lhead=cluster_dpo];
+    pairs -> rm;
+    pairs -> score;
 }
 ```
 
-## 推导过程及其假设
+## 从奖励目标到样本对上的损失
 
-推导从带 KL 正则项的奖励目标开始。这个目标在期望奖励与 KL 散度（Kullback-Leibler divergence）之间取舍，后者衡量策略的回答分布偏离参考分布有多远。对一个提示 $x$，考虑所有可能回答上的概率分布 $\pi(\cdot\mid x)$：
-
-$$
-\max_{\pi}\;
-\mathbb{E}_{y\sim\pi(\cdot\mid x)}[r(x,y)]
--\beta\,\mathrm{KL}\!\left(
-\pi(\cdot\mid x)\,\|\,\pi_{\mathrm{ref}}(\cdot\mid x)
-\right),
-$$
-
-其中，$r(x,y)$ 是标量奖励，$\beta>0$ 是 KL 系数，$\pi_{\mathrm{ref}}$ 是参考策略。如果奖励为有限值、归一化常数存在，而且策略只在参考策略的支持集上分配概率（支持集指参考策略赋予非零概率的回答），最优分布为
+@sec-rlhf 的强化学习阶段要最大化的，是策略所给回答的期望奖励 $r(x,y)$，减去 $\beta$ 乘以策略相对参考模型的 KL 散度。KL 散度衡量策略在回答上的分布移动了多远，所以 $\beta>0$ 就是移动的价格。对单个提示，最优分布可以直接写出来：用 $\exp(r/\beta)$ 给每个回答的参考概率加权，再整体缩放，让概率之和为一：
 
 $$
 \pi^*(y\mid x)
@@ -87,29 +67,18 @@ Z(x)=\sum_y \pi_{\mathrm{ref}}(y\mid x)
 \exp\!\left(\frac{r(x,y)}{\beta}\right).
 $$
 
-这个闭式解针对的是概率分布，而不是神经网络参数。有限容量的语言模型 $\pi_\theta$ 未必能精确表示 $\pi^*$，梯度下降也未必能找到全局最优点。这个公式只给出了理想 KL 正则化解的形式，并没有直接解出 $\theta$。
+它之所以最优，是因为这个目标等于 $-\beta\,\mathrm{KL}(\pi\,\|\,\pi^*)$ 加上常数 $\beta\log Z(x)$，而 KL 散度在两个分布相等时最小 [@rafailov2023dpo]。
 
-重新排列最优策略的公式，可以得到
+$Z(x)$ 要对所有可能的回答求和，估计起来很贵，这个公式照原样很难用 [@rafailov2023dpo]。反过来解出奖励：
 
 $$
 r(x,y)=\beta\log\frac{\pi^*(y\mid x)}
 {\pi_{\mathrm{ref}}(y\mid x)}+\beta\log Z(x).
 $$
 
-最后一项依赖提示，却不依赖回答。更一般地说，奖励只能确定到一个仅依赖提示的常数：对于同一个提示，在每个回答的奖励上加上任意 $c(x)$，既不会改变成对奖励差，也不会改变归一化后的最优策略。因此，策略与参考策略的对数比只是这一等价类中的一种表示，并不是唯一恢复出来的人类效用。
+第一项是隐式奖励：最优策略给一个回答的概率是参考模型的多少倍，取对数再乘以 $\beta$。第二项只取决于提示，所以成对比较察觉不到它（@sec-rlhf）。对同一个提示，给每个奖励都加上任意的 $c(x)$，$Z(x)$ 会变，奖励差不会变，$\pi^*$ 也不会变。
 
-DPO 接着假设偏好服从 Bradley-Terry 模型：
-
-$$
-p(y_w\succ y_l\mid x)=
-\sigma\!\left(r(x,y_w)-r(x,y_l)\right),
-\qquad
-\sigma(z)=\frac{1}{1+e^{-z}}.
-$$
-
-这里，$y_w\succ y_l$ 表示 $y_w$ 比 $y_l$ 更受偏好。Bradley-Terry 假设用一个标量表示每个回答，再通过 Sigmoid 函数把分数差变成选择概率。它不能直接表示平局、循环偏好、不同标注者群体，也无法表示依赖于未记录情境的判断。
-
-把隐式奖励代入 Bradley-Terry 模型。仅依赖提示的常数会在 $y_w$ 与 $y_l$ 之间相消，得到 DPO 损失：
+比较数据要靠 @sec-behavior-specs 的 Bradley-Terry 模型接进推导。按这个模型，$y_w$ 胜过 $y_l$ 的概率是 $\sigma(r(x,y_w)-r(x,y_l))$，其中 $\sigma(z)=1/(1+e^{-z})$。把两个回答的奖励都换成隐式奖励，两个 $\beta\log Z(x)$ 项相互抵消，剩下的是语言模型算得出来的对数概率。再用可训练的 $\pi_\theta$ 代替未知的 $\pi^*$，最大化已记录选择的似然，就得到 DPO 损失
 
 $$
 \mathcal{L}_{\mathrm{DPO}}(\theta)=
@@ -117,27 +86,33 @@ $$
 \log\sigma\!\left(\beta A_\theta(x,y_w,y_l)\right),
 $$
 
-其中，
+其中
 
 $$
 A_\theta=
-\underbrace{\left[\log\pi_\theta(y_w\mid x)-\log\pi_{\mathrm{ref}}(y_w\mid x)\right]}_{\text{选中回答的变化}}
--\underbrace{\left[\log\pi_\theta(y_l\mid x)-\log\pi_{\mathrm{ref}}(y_l\mid x)\right]}_{\text{被拒回答的变化}}.
+\underbrace{\left[\log\pi_\theta(y_w\mid x)-\log\pi_{\mathrm{ref}}(y_w\mid x)\right]}_{\text{chosen movement}}
+-\underbrace{\left[\log\pi_\theta(y_l\mid x)-\log\pi_{\mathrm{ref}}(y_l\mid x)\right]}_{\text{rejected movement}}.
 $$
 
-$A_\theta$ 表示选中回答相对参考模型的变化，减去被拒回答相对参考模型的变化。要精确等价于理想化 RLHF 解，必须满足偏好模型设定正确、数据覆盖充分、参考策略与行为策略的支持集兼容，而且优化成功。DPO 在这些假设下去掉显式奖励模型与 PPO 回路，但并不对任意神经网络、设定错误的偏好模型或有限的支持集外数据严格等价。
+把 $A_\theta$ 叫作间隔。它是选中回答的对数概率相对参考模型移动的量，减去被拒回答移动的量。
+
+在四个假设下，最小化这个损失得到的策略，和奖励模型路线得到的一样。第一，工程师的选择服从 Bradley-Terry 模型。这个模型只给每个回答一个分数，表达不了平局，也表达不了工程师分成意见相左的两派。第二，样本对覆盖了要紧的回答。第三，参考模型给被比较的回答分配了合理的概率。这里成立，因为回答就是它写的；如果回答出自别的模型，DPO 的作者会先在选中回答上微调参考模型 [@rafailov2023dpo]。第四，有限的网络在有限的数据上训练，能到达最优点。
 
 ```{figure}
 //| figure: dpo-derivation
 //| label: fig-dpo-variants-derivation
-//| fig-cap: "在一个有五个候选回答的提示上，按上文公式逐步计算这条推导。第 1 步用 $\exp(r/\beta)$ 重新加权参考分布，再除以 $Z(x)$ 归一化；第 2 步画出隐式奖励 $\beta\log(\pi^*/\pi_{\mathrm{ref}})$，它比每个奖励都低同一个 $\beta\log Z(x)$；第 3 步把标注样本对的两个奖励代入 Bradley-Terry 模型，两个 $\beta\log Z(x)$ 项相互抵消；第 4 步分别在参考策略和 $\pi^*$ 处计算 DPO 损失。$\beta$ 越大，$\pi^*$ 越接近参考策略；给每个奖励加上 $c(x)$ 会改变 $Z(x)$，却不改变 $\pi^*$ 与 $r(y_w)-r(y_l)$。参考概率与奖励均为示意取值。"
+//| fig-cap: "用上文的公式，在一个有五个候选回答的提示上把推导算一遍。第 1 步用 $\exp(r/\beta)$ 重新加权参考分布，再除以 $Z(x)$ 归一化；第 2 步画出隐式奖励 $\beta\log(\pi^*/\pi_{\mathrm{ref}})$，它比每个奖励都低同一个 $\beta\log Z(x)$；第 3 步把标注样本对的两个奖励代入 Bradley-Terry 模型，两个 $\beta\log Z(x)$ 项相互抵消；第 4 步分别在参考模型和 $\pi^*$ 处计算 DPO 损失。$\beta$ 越大，$\pi^*$ 越接近参考模型；给每个奖励加上 $c(x)$ 会改变 $Z(x)$，却不改变 $\pi^*$ 与 $r(y_w)-r(y_l)$。参考概率与奖励均为示意取值。"
 ```
 
-## 如何理解相对变化
+## 间隔衡量的是什么
 
-间隔公式很容易被误读成绝对概率的比较。它衡量的是，训练使选中回答相对参考模型的上升幅度，是否大于被拒回答相对参考模型的上升幅度。因此，正的 DPO 间隔并不能保证 $\pi_\theta(y_w\mid x)>\pi_\theta(y_l\mid x)$。如果某个回答在参考模型下原本就很不可能，它可以在相对比较中胜出，却仍然拥有很低的绝对概率。
+拿一个样本对来看。一位工程师问某个测试为什么失败。选中回答运行了测试，报告了失败的断言，大约 60 个词元；被拒回答直接猜，30 个词元。假设参考模型给它们的对数概率是 $-40$ 和 $-25$，训练一段时间后，策略给出 $-42$ 和 $-35$。选中回答移动了 $-2$，被拒回答移动了 $-10$，所以间隔是 $-2-(-10)=8$。策略等于参考模型时，这一对的损失是 $\log 2\approx0.69$；取 $\beta=0.1$，现在它降到了 $-\log\sigma(0.8)\approx0.37$。这几个数字掩盖了两件事。
 
-单个样本的梯度可以更清楚地说明更新方式：
+第一，间隔为正，并不说明选中回答的概率更高。策略仍然偏向被拒的那个猜测，$-35$ 对 $-42$。间隔衡量的是相对参考模型的移动，所以参考模型认为不太可能的回答，可以赢下比较，同时依旧不太可能。
+
+第二，选中回答的概率反而降低了，损失下降只是因为被拒回答降得更多。两者共用同一组参数，一个可能把另一个一起拖下去。Razin 等人把这种现象叫作似然位移（likelihood displacement），并把它追溯到一类样本对：两个回答的隐藏嵌入（模型内部的向量）很相近。他们训练一个模型在不安全的提示上偏好拒绝，结果它的拒绝率从 74% 降到 33%，概率转移到了有害回答上；过滤掉最相似的那些样本对，问题有所缓解 [@razin2024unintentional]。Llama 3 的做法则是在选中回答上加一个似然项 [@grattafiori2024llama]。无论哪种做法，训练时都要把两个对数概率分别记下来，因为损失只报告它们的差。
+
+梯度显示了训练把力气花在哪里：
 
 $$
 \nabla_\theta\mathcal{L}_{\mathrm{DPO}}
@@ -151,45 +126,27 @@ $$
 \right].
 $$
 
-这里，间隔为负或较小时，样本对获得的权重最大。间隔变大后，Sigmoid 函数趋于饱和，这个样本对的贡献也会减小。两个序列共享同一组模型参数，因此这种对比更新不能保证选中回答的对数概率在每个检查点都单调上升。应当直接记录这项指标，而不是从训练损失推断它。
+间隔为负或很小的样本对权重最大。间隔一旦很大，sigmoid 趋于饱和，这一对就几乎不再起作用。
 
-序列对数概率是各词元对数概率之和：
+一个回答的对数概率是它各个词元的对数概率之和，所以间隔累加的是每个词元上的变化，长度也借着这个求和混了进来。假设在 70% 的样本对里，选中回答是较长的那个。只要在回答靠前的位置压低结束词元的概率，在那里结束的短回答得分就会降低，长回答的得分则略有上升。大多数间隔随之变大，质量却没有提高，回答越写越长。
 
-$$
-\log\pi_\theta(y\mid x)=
-\sum_{t=1}^{|y|}\log\pi_\theta(y_t\mid x,y_{<t}),
-$$
+$\beta$ 身兼两职。在目标里，它给偏离参考模型定价。在损失里，它还缩放 sigmoid 里的间隔和梯度，决定一个间隔变成概率时有多陡，以及每一步迈多大。所以配置的 $\beta$ 未必能预测一次运行实际偏移了多少。偏移要像 @sec-rlhf 那样实测，这里的做法是在各个检查点上，让策略在留出的提示上生成回答。KL 散度是对策略自己给出的回答取平均，不采样就算不出来。
 
-其中，$|y|$ 是回答的词元数，$y_{<t}$ 是第 $t$ 个词元之前的前缀。因此，DPO 间隔会累加回答中所有词元相对参考模型的变化。如果数据中的回答长度存在系统性差异，长度可能混入间隔，但每个词元的对数比既可能为正，也可能为负。DPO 奖励并不在数学上保证随回答长度增长。
+## 各个变体改了什么
 
-$\beta$ 的作用也分为两层。在 KL 正则化目标中，更大的 $\beta$ 意味着理论上对参考策略施加更强的正则约束。在实际 DPO 损失中，$\beta$ 同时决定对数几率的温度，并缩放梯度。这里的温度决定给定间隔转换成概率时有多陡。有限步训练不能保证 $\beta$ 与测得的策略偏移之间呈单调关系。调参之后，应报告实际达到的策略与参考模型偏差以及任务质量，而不能把配置值当成已经实现的约束。
-
-## 四种变体解决的是不同约束
-
-IPO、KTO、ORPO 与 SimPO 经常被排成一串逐步升级的方法，但它们各自改变的是问题的不同部分：损失形状、标签格式、是否加入 SFT 项，或如何定义回答分数。所需的数据与训练资源也不同。它们是针对不同数据和流水线约束的替代方案，不是同一种算法依次升级后的版本。
+IPO、KTO、ORPO 和 SimPO 常被说成 DPO 一代接一代的升级，其实它们各自改的是问题的不同部分。@fig-dpo-variants-map 画出了每个损失和它的梯度权重怎样随间隔变化。样本对赢得越稳，DPO 的权重越小，但永远不到零；IPO 的权重越过目标后变成负值；KTO 的权重在两端都趋于零。
 
 ```{figure}
 //| figure: preference-losses
 //| label: fig-dpo-variants-map
-//| fig-cap: "上方是单个样本的损失，下方是梯度权重 $-d\ell/du$，横轴都是损失内部的间隔 $u$。对 DPO 而言，$u=\beta A$，权重就是梯度公式中的 $\sigma(-\beta A)$；其他目标函数都叠加在淡色的 DPO 曲线上。IPO 画的是 $\beta^2\mathcal{L}_{\mathrm{IPO}}=(\beta h-1/2)^2$，最小值点不变，仍是 $h=1/(2\beta)$。带编号的圆点是三个示意样本：DPO 和 IPO 用的是对数比间隔固定为 $A=-4$、3、12 nats 的样本对，KTO 用的是 $r_\theta-z_0$ 取同样数值的单个回答，所以 $\beta$ 会让它们沿 $u$ 移动；SimPO 的分数已经包含自己的 $\beta$，ORPO 没有 $\beta$，它们的样本对固定在 $u=-0.8$、0.6、2.4。读数列出每个样本对的各项数值，以及它在总权重中的占比。$\gamma=1$ 与 $\lambda_D=1$ 是示意取值；ORPO 的 SFT 项只取决于选中回答，图中不画。"
+//| fig-cap: "上方是单个样本的损失，下方是梯度权重 $-d\ell/du$，横轴都是损失内部的间隔 $u$。对 DPO 而言，$u=\beta A$，权重就是梯度公式中的 $\sigma(-\beta A)$；其他目标函数都叠加在淡色的 DPO 曲线上。IPO 画的是 $\beta^2\mathcal{L}_{\mathrm{IPO}}=(\beta h-1/2)^2$，最小值点不变，仍是 $h=1/(2\beta)$。带编号的圆点是三个示意样本：DPO 和 IPO 用的是对数比间隔固定为 $A=-4$、3、12 nats 的样本对，KTO 用的是 $r_\theta-z_0$ 取同样数值的单个回答，所以 $\beta$ 会让它们沿 $u$ 移动；SimPO 的分数已经含有自己的 $\beta$，ORPO 则没有 $\beta$，所以它们的样本对固定在 $u=-0.8$、0.6、2.4。读数列出每个样本对的各项数值，以及它在总权重中的占比。$\gamma=1$ 与 $\lambda_D=1$ 是示意取值；ORPO 的 SFT 项只取决于选中回答，图中不画。"
 ```
 
-### IPO：保留样本对与参考模型，改变损失形状
+### IPO：给间隔一个有限的目标
 
-身份偏好优化（@gls-ipo）从 DPO 的 Bradley-Terry 化简所带来的一个理论问题出发。如果观测到的偏好是确定或近乎确定的，负 log-sigmoid 损失会在偏好间隔不断增大时继续逼近下界。损失本身的下界是零，趋向无穷的是可分样本上的最优间隔 [@azar2023ipo]。
+30,000 个样本对，每对只带一位工程师的标记。当作数据来看，一个标记说的是胜者以概率一获胜，和几个意见一致的标记说的一样，尽管换一位工程师可能会判反。sigmoid 只有在间隔无穷大时才等于一。所以使损失最小的间隔会无限增长，每多训练一轮，策略就离参考模型更远一些。Azar 等人观察到，用这种标签训练的奖励模型会欠拟合，它给出的奖励有限，反而让 RLHF 策略留在参考模型附近。DPO 没有可以欠拟合的奖励模型，两条路线在这里分开了。@gls-ipo正是从这个问题出发的 [@azar2023ipo]。
 
-IPO 绕过逐点 Bradley-Terry 奖励假设，转而把策略与参考模型的对数比间隔回归到一个有限目标。定义
-
-$$
-h_\theta(x,y_w,y_l)=
-\log\frac{
-\pi_\theta(y_w\mid x)\,\pi_{\mathrm{ref}}(y_l\mid x)
-}{
-\pi_\theta(y_l\mid x)\,\pi_{\mathrm{ref}}(y_w\mid x)
-},
-$$
-
-其中，$h_\theta$ 是选中回答与被拒回答之间的策略/参考模型对数比间隔。采样形式的 IPO 目标为
+IPO 把 sigmoid 换成平方误差，把间隔拉向一个有限的目标。论文把间隔记作 $h_\theta$，和 $A_\theta$ 是同一个量。采样形式的目标为
 
 $$
 \mathcal{L}_{\mathrm{IPO}}(\theta)=
@@ -199,9 +156,9 @@ $$
 \right].
 $$
 
-这里用 $\beta$ 表示原论文中记作 $\tau$ 的正 KL 正则化参数。因此，目标由理论固定为 $1/(2\beta)$，并不是独立选择的超参数。IPO 仍然需要成对回答与冻结参考模型。原论文主要用示意性的多臂老虎机问题展示这种行为，不能据此断言 IPO 在语言模型任务上普遍更好。
+论文里的正则化参数 $\tau$ 就是本章的 $\beta$，所以目标 $1/(2\beta)$ 由理论给定，不用另外设置。平方不会饱和，模型错得越离谱的样本对，拉力越大。论文主要在示意性的多臂老虎机问题上展示这种行为。
 
-下面的可运行单元格在同一个提示的六个回答上训练一个 softmax 策略，对比两条路线和两种损失。它从一个隐藏的奖励出发，为每对回答抽取 50 个 Bradley-Terry 标签；奖励模型路线用闭式计算（先做 Bradley-Terry 最大似然拟合，再取 $\pi^*\propto\pi_{\mathrm{ref}}\exp(r/\beta)$），DPO 则在同一批标签上做梯度下降。单元格断言 DPO 落在这个 $\pi^*$ 上，误差在机器精度以内：在这种表格化且模型设定正确的情形中，推导里的等价关系严格成立。同一段代码换成确定性标签，也就是每对回答中较好的一方总是胜出，就不存在有限的最优解。动画显示，DPO 在最好的两个回答之间的间隔 $A_\theta$（即上文的 $h_\theta$）过了 3,000 步仍在攀升，策略坍缩到回答 0 上；IPO 在同样的标签上则停在一个有限的间隔。把 `beta` 设为 2，$\pi^*$ 离参考策略更近，确定性标签下的 DPO 仍会坍缩，只是慢一些。
+下面的可运行单元在同一个提示的六个回答上训练一个 softmax 策略。它从一个隐藏的奖励出发，给每对回答抽取 50 个 Bradley-Terry 标签，先由标签拟合出奖励，再用闭式解求出 $\pi^*$，然后在同样的标签上跑 DPO，并断言 DPO 落在同一个 $\pi^*$ 上。换成确定性标签，也就是较好的回答总是胜出，DPO 在最好的两个回答之间的间隔 $A_\theta$ 过了 3,000 步仍在攀升，策略坍缩到回答 0 上。IPO 的间隔停在 0.33。目标 $1/(2\beta)=1$ 只对单独一个样本对成立；十五个样本对共用六个分数时，最小二乘把相邻回答的间隔定在它的 $2/6$。
 
 :::: {.runnable}
 ```python
@@ -210,30 +167,30 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 
 rng = np.random.default_rng(0)
-K, m, beta = 6, 50, 0.5                  # 回答数、每对标签数、KL 强度；试试 beta = 2
+K, m, beta = 6, 50, 0.5                  # responses, labels per pair, KL strength; try beta = 2
 log_ref = np.log(rng.dirichlet(np.ones(K) * 3))
-r_true = np.sort(rng.normal(size=K))[::-1]   # 回答 0 最好
+r_true = np.sort(rng.normal(size=K))[::-1]   # response 0 is the best
 sig = lambda z: 1 / (1 + np.exp(-z))
 i, j = np.triu_indices(K, 1)
-w_ij = rng.binomial(m, sig(r_true[i] - r_true[j]))  # y_i 胜过 y_j 的次数
+w_ij = rng.binomial(m, sig(r_true[i] - r_true[j]))  # how often y_i beat y_j
 data = {"soft": np.r_[w_ij, m - w_ij], "hard": np.r_[np.full(len(i), m), np.zeros(len(i))]}
-win, lose = np.r_[i, j], np.r_[j, i]     # 有序回答对 (y_w, y_l)，计数如上
+win, lose = np.r_[i, j], np.r_[j, i]     # ordered pairs (y_w, y_l) with the counts above
 
-# 奖励模型路线：Bradley-Terry 最大似然（MM 迭代），再取 pi* ∝ pi_ref exp(r / beta)。
+# Reward-model route: Bradley-Terry MLE (MM iteration), then pi* ∝ pi_ref exp(r / beta).
 Wn = np.zeros((K, K)); np.add.at(Wn, (win, lose), data["soft"])
 g = np.ones(K)
 for _ in range(2000):
     g = Wn.sum(1) / ((Wn + Wn.T) / (g[:, None] + g)).sum(1)
 pi_star = np.exp(log_ref + np.log(g) / beta); pi_star /= pi_star.sum()
 
-# 直接路线：对三组运行的 logit 同时做梯度下降。
-runs = [("DPO，抽样标签", "soft", "dpo"), ("DPO，确定性标签", "hard", "dpo"), ("IPO，确定性标签", "hard", "ipo")]
+# Direct route: gradient descent on the logits of three runs at once.
+runs = [("DPO, sampled labels", "soft", "dpo"), ("DPO, deterministic labels", "hard", "dpo"), ("IPO, deterministic labels", "hard", "ipo")]
 theta, snaps, h01 = np.tile(log_ref, (3, 1)), [], []
 keep = set(np.unique(np.geomspace(1, 3000, 45).astype(int)))
 for step in range(1, 3001):
     for k, (_, labels, loss) in enumerate(runs):
         c = data[labels] / data[labels].sum()
-        h = theta[k, win] - theta[k, lose] - log_ref[win] + log_ref[lose]  # 每对回答的 A_theta
+        h = theta[k, win] - theta[k, lose] - log_ref[win] + log_ref[lose]  # A_theta for each pair
         if loss == "dpo":                # -dL/dA = beta * sigma(-beta * A)
             gr, lr = c * beta * sig(-beta * h), 3
         else:                            # -dL/dA = -2 (A - 1 / (2 beta))
@@ -243,21 +200,21 @@ for step in range(1, 3001):
         pis = np.exp(theta - theta.max(1, keepdims=True)); snaps.append((step, pis / pis.sum(1, keepdims=True)))
         h01.append(theta[:, 0] - theta[:, 1] - log_ref[0] + log_ref[1])
 h01 = np.array(h01)
-assert np.abs(snaps[-1][1][0] - pi_star).max() < 1e-3   # DPO 落在奖励模型路线的 pi* 上
-assert h01[-1, 1] > h01[len(h01) // 2, 1] + 0.5          # 确定性标签：DPO 的间隔一直增大
-assert abs(h01[-1, 2] - h01[-2, 2]) < 1e-6               # IPO 收敛
+assert np.abs(snaps[-1][1][0] - pi_star).max() < 1e-3   # DPO lands on the reward-model route's pi*
+assert h01[-1, 1] > h01[len(h01) // 2, 1] + 0.5          # deterministic labels: DPO's gap keeps growing
+assert abs(h01[-1, 2] - h01[-2, 2]) < 1e-6               # IPO settles
 
 fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.2, 6.0), height_ratios=(1, 1))
-ax1.bar(range(K), pi_star, color="none", edgecolor="grey", lw=1.2, label="由 BT 拟合得到的闭式 π*")
+ax1.bar(range(K), pi_star, color="none", edgecolor="grey", lw=1.2, label="π* from BT fit, closed form")
 bars = ax1.bar(range(K), snaps[0][1][0], alpha=0.8, label=runs[0][0])
 dots, = ax1.plot(range(K), snaps[0][1][1], "o", c="#ff7a66", label=runs[1][0])
-ax1.set(xlabel="回答（0 最好）", ylabel="π_θ(y)", ylim=(0, 1))
+ax1.set(xlabel="response (0 is best)", ylabel="π_θ(y)", ylim=(0, 1))
 ax1.legend(fontsize=8.5, loc="upper right")
 steps = [s for s, _ in snaps]
 lines = [ax2.plot([], [], label=name)[0] for name, _, _ in runs]
 ax2.axhline((np.log(g[0]) - np.log(g[1])) / beta, c="grey", ls=":", lw=1)
-ax2.set(xscale="log", xlim=(1, 3000), ylim=(-0.5, h01.max() + 0.5), xlabel="梯度步",
-        ylabel="回答 0 与 1 之间的间隔 A_θ")
+ax2.set(xscale="log", xlim=(1, 3000), ylim=(-0.5, h01.max() + 0.5), xlabel="gradient step",
+        ylabel="gap A_θ between responses 0 and 1")
 ax2.legend(fontsize=8.5, loc="upper left")
 fig.tight_layout()
 
@@ -267,19 +224,19 @@ def update(t):
     dots.set_ydata(snaps[t][1][1])
     for k, line in enumerate(lines):
         line.set_data(steps[: t + 1], h01[: t + 1, k])
-    ax1.set_title(f"第 {steps[t]} 步：抽样标签收敛到 π*，确定性标签不会", fontsize=10)
+    ax1.set_title(f"step {steps[t]}: sampled labels settle on π*, deterministic ones do not", fontsize=10)
 
 anim = FuncAnimation(fig, update, frames=len(snaps), interval=120)
-print(f"max |π_DPO − π*| = {np.abs(snaps[-1][1][0] - pi_star).max():.1e}；确定性标签下的 DPO 在回答 0 上放了 "
-      f"{snaps[-1][1][1][0]:.2f} 的概率，IPO 的间隔停在 {h01[-1, 2]:.2f}")
+print(f"max |π_DPO − π*| = {np.abs(snaps[-1][1][0] - pi_star).max():.1e}; deterministic-label DPO puts "
+      f"{snaps[-1][1][1][0]:.2f} on response 0, IPO's gap stops at {h01[-1, 2]:.2f}")
 ```
 ::::
 
-### KTO：用合意与不合意样本取代成对比较
+### KTO：不成对的标签
 
-@gls-kto改从好/坏标签学习，去掉成对数据要求。在 Kahneman-Tversky 优化中，每个样本是三元组 $(x,y,d)$，其中 $d$ 表示回答 $y$ 是合意还是不合意。同一提示不必同时提供一个正例和一个负例 [@ethayarajh2024kto]。因此，KTO 可以使用由赞成、拒绝或经过阈值化的评分构成的日志，但这些标签的含义与校准方式仍然重要。
+编辑器插件还会产生另一种反馈：对单个回答点赞或点踩。假设插件记录了 12,000 条这样的评价，9,000 个赞，3,000 个踩。@gls-kto就在这种格式上训练。每个样本是一个三元组 $(x,y,d)$，$d$ 表示回答 $y$ 是合意还是不合意 [@ethayarajh2024kto]。
 
-KTO 保留参考模型，并定义
+样本对自带基线，因为两个回答针对的是同一个提示。单个的赞或踩没有基线。于是 KTO 借用了 Kahneman 和 Tversky 前景理论中的参考点：结果高于参考点算收益，低于参考点算损失。KTO 用参考模型来构造这个点，定义
 
 $$
 r_\theta(x,y)=\log\frac{\pi_\theta(y\mid x)}{\pi_{\mathrm{ref}}(y\mid x)},
@@ -289,46 +246,23 @@ z_0(x)=\mathrm{KL}\!\left(
 \right),
 $$
 
-其中，$r_\theta$ 是回答的策略/参考模型对数比，$z_0$ 是 KL 参考点。KTO 再根据回答相对这个参考点的位置计算效用：
+其中，$r_\theta$ 是回答的策略/参考模型对数比，$z_0$ 是策略相对参考模型的 KL 散度，充当基线。一个回答的得分，取决于它落在基线的哪一侧：
 
 $$
 v(x,y)=
 \begin{cases}
 \lambda_D\,\sigma\!\left(\beta(r_\theta(x,y)-z_0(x))\right),
-& d=\text{合意},\\
+& d=\text{desirable},\\
 \lambda_U\,\sigma\!\left(\beta(z_0(x)-r_\theta(x,y))\right),
-& d=\text{不合意}.
+& d=\text{undesirable}.
 \end{cases}
 $$
 
-损失为 $\mathcal{L}_{\mathrm{KTO}}=\mathbb{E}[\lambda_d-v(x,y)]$，其中 $\lambda_D$ 与 $\lambda_U$ 分别控制合意类和不合意类的权重。精确计算 $z_0$ 很昂贵，原论文使用由错配提示与回答构造出的停止梯度且有偏的微批次估计，也就是在反向传播时把这项估计当作常数。因此，类别不平衡既会影响类别权重，也会影响基线估计的质量。
+损失为 $\mathcal{L}_{\mathrm{KTO}}=\mathbb{E}[\lambda_d-v(x,y)]$，$\lambda_D$ 和 $\lambda_U$ 分别给两类样本加权。KL 散度是在策略会给出的回答上取平均的，所以精确计算 $z_0$ 就得采样。论文换了个办法：把同一个微批次里其他样本的回答当作这个提示的回答来打分，并且不让梯度流过这个有偏的估计。对于类别不平衡，论文的经验规则是让 $\lambda_D n_D/(\lambda_U n_U)$ 落在 1 到 $3/2$ 之间，$n_D$ 和 $n_U$ 是两类的样本数 [@ethayarajh2024kto]。放到这里，一个踩的权重是一个赞的两到三倍。
 
-前景理论的联系提供了一种归纳偏置，也就是写进目标函数的结构性假设：相对于参考点衡量收益与损失，并使用会饱和的价值函数。但这并不能证明这个公式忠实刻画了人们如何评价文本。KTO 的实际优势是，它可以从独立标注的回答学习，不要求这些标签构成同一提示下的样本对。
+### ORPO：不要参考模型，也不单设阶段
 
-### ORPO：把选中回答的 SFT 与偏好惩罚合并
-
-@gls-orpo移除冻结参考模型，也不再设置单独的偏好训练阶段。它仍然使用成对数据，以选中回答作为 SFT 目标，再加入一项拉开选中与被拒序列分数的损失 [@hong2024orpo]。对于包含 $m$ 个词元的回答，ORPO 首先定义词元概率的几何平均：
-
-$$
-P_\theta(y\mid x)=
-\exp\!\left(
-\frac{1}{m}\sum_{t=1}^{m}
-\log P_\theta(y_t\mid x,y_{<t})
-\right),
-$$
-
-其中，$P_\theta(y\mid x)$ 是各词元概率的几何平均。对应的优势为 $\operatorname{odds}_\theta(y\mid x)=P_\theta(y\mid x)/(1-P_\theta(y\mid x))$。完整目标是
-
-$$
-\mathcal{L}_{\mathrm{ORPO}}=
-\mathbb{E}_{\mathcal{D}}
-\left[
-\mathcal{L}_{\mathrm{SFT}}(x,y_w)
-+\lambda\mathcal{L}_{\mathrm{OR}}(x,y_w,y_l)
-\right],
-$$
-
-其中，$\mathcal{L}_{\mathrm{SFT}}$ 是选中回答的负对数似然，$\lambda$ 控制优势比项的权重。优势比项定义为
+@gls-orpo去掉了冻结的参考模型，也去掉了 @sec-sft-peft 里单独的微调阶段。它在样本对上训练，以选中回答作为 SFT 目标，再加上一项由 $\lambda$ 加权的损失，把选中回答和被拒回答拉开 [@hong2024orpo]。这一项先取 $P_\theta(y\mid x)$，即回答各词元概率的几何平均，再用它的优势（odds）$\operatorname{odds}_\theta(y\mid x)=P_\theta(y\mid x)/(1-P_\theta(y\mid x))$ 来计算：
 
 $$
 \mathcal{L}_{\mathrm{OR}}=
@@ -341,20 +275,11 @@ $$
 \right).
 $$
 
-最小化 $\mathcal{L}_{\mathrm{OR}}$，会提高选中回答相对于被拒回答的优势。这里的 $\lambda>0$ 在示范学习与偏好分离之间取舍。ORPO 属于单阶段训练，但单阶段并不等于只把数据训练一遍。它省去了参考模型推理或缓存参考分数的工作，却通过 $\lambda$ 把 SFT 与偏好学习耦合起来，无法像分阶段的 SFT 后接 DPO 那样独立调节和审计这两种信号。
+最小化 $\mathcal{L}_{\mathrm{OR}}$，会提高选中回答相对被拒回答的优势。这家咨询公司原本要跑两个阶段，现在一个就够，也用不着参考模型的分数。但 SFT 项只模仿选中回答，所以那些没有被拒回答可配的微调样本，要么补上配对，要么丢掉。还有，如果助手的表现变差了，分阶段的流水线可以单独重训其中一个阶段来定位原因；ORPO 只有一个 $\lambda$，一动就同时牵动两种信号。
 
-### SimPO：使用平均对数概率与目标间隔
+### SimPO：按长度取平均的分数
 
-@gls-simpo同样移除参考模型，但保留纯粹的成对目标。它用策略的平均词元对数概率为回答评分：
-
-$$
-r_{\mathrm{SimPO}}(x,y)=
-\frac{\beta}{|y|}\log\pi_\theta(y\mid x)
-=\frac{\beta}{|y|}\sum_{t=1}^{|y|}
-\log\pi_\theta(y_t\mid x,y_{<t}).
-$$
-
-其中，$|y|$ 是回答长度，$\beta$ 缩放平均对数概率。训练损失为
+@gls-simpo同样去掉了参考模型，但保留纯粹的成对损失，用策略在每个词元上的平均对数概率给回答打分：
 
 $$
 \mathcal{L}_{\mathrm{SimPO}}(\theta)=
@@ -366,93 +291,57 @@ $$
 \right),
 $$
 
-其中，$\beta>0$ 缩放分数差，$\gamma>0$ 是目标间隔 [@meng2024simpo]。SimPO 没有参考策略 KL 项，所以 $\beta$ 在这里不是 KL 系数。
+其中，$|y|$ 是回答的词元数，$\beta>0$ 缩放分数差，$\gamma>0$ 是目标间隔 [@meng2024simpo]。SimPO 没有 KL 项，所以这里的 $\beta$ 只是一个缩放系数。
 
-对词元取平均，可以在回答长度与数据偏好相关时降低回答长度带来的敏感性，但并不能消除所有长度偏差。SimPO 论文也指出，DPO 中的策略/参考模型比本身可能抵消一部分长度效应。原始实验还发现，$\gamma$ 过大可能降低生成质量。无参考模型并不等于没有正则约束，初始化、学习率、数据覆盖与早停仍然会限制策略偏移。
+对词元取平均，能削弱长度在这家公司数据里起的作用，但堵不死这条路。SimPO 论文也指出，DPO 里相对参考模型的比值本身就能抵消一部分长度效应。没有参考模型，能限制偏移的就只剩起点、学习率和停止训练的时间。
 
-## 现有比较能说明什么
+还有一条折中的路：保留参考模型，把每个回答的对数比除以它的词元数。在普通 DPO、SimPO 和这种长度归一化 DPO 之中，Tülu 3 团队发现只有最后一种超过了他们的起始检查点 [@lambert2024tulu]。
 
-几篇原始论文都在各自的实验设置中报告了改进：KTO 使用非成对标签得到有竞争力的结果，ORPO 展示了联合目标的收益，SimPO 则在对话评测中超过其 DPO 基线。但这些实验使用的起始模型、数据集、超参数搜索与评测器都不相同，并不构成一场采用统一条件的竞赛。
+## 哪个损失更好？
 
 ::: {.callout-important}
 ## 争议所在
 
-一篇 2026 年预印本在 1.5B 参数模型与合成 GSM8K 偏好数据上测试了 20 种 DPO 变体。经过 Bonferroni 校正后，没有任何变体能可靠地超过基础损失 [@li2026posttraining]。在这项实验中，SimPO 是唯一达到统计显著差异的方法，但表现更差。不过，同一论文在更广的规模实验中又发现 SimPO 在 7B 规模上领先 DPO。该论文的变体扫描只采用一个模型家族和一个主要训练领域，沿用公开默认参数，而没有为每种方法提供相同的调参预算；最初还出现过随机种子传播错误，作者后来只在部分方法上重新检查。
+每个变体的论文都报告自己赢了，用的是各自的模型、数据和评测器。一篇 2026 年的预印本在 1.5B 参数规模、合成的 GSM8K 偏好数据上测试了 20 种 DPO 变体，发现经过多重比较校正后，没有一种能可靠地胜过原始损失 [@li2026posttraining]。唯一显著的差异来自 SimPO，而且是更差；不过同一篇论文的规模实验发现它在 7B 上领先 DPO。那次 20 种变体的比较只用了一个模型家族和一个主要领域，沿用公开的默认参数，没有给每种方法同等的调参，还有一个随机种子传播上的缺陷，作者后来在部分方法上复查过。其他比较也发现，排名随实验设置而变 [@spangher2025rlhf; @saeidi2025systematic]。
 
-这些结果并不能证明 DPO 在所有场景下都最好。它说明，目标函数层面的胜负取决于模型规模、数据、初始化、调参和评测。其他更广泛的实证比较同样发现，方法排名会随实验设置变化 [@spangher2025rlhf; @saeidi2025systematic]。
+离线损失到底比不比得上采样循环，同样有争议。Xu 等人在 2024 年报告，调好参数的 PPO 在他们跑过的每个基准上都胜过 DPO，而 DPO 没能改进代码生成 [@xu2024dpo]。Llama 3 的作者发现，对大模型而言，DPO 比 PPO 需要的算力更少，表现也更好，在遵循指令方面尤其明显 [@grattafiori2024llama]。在 Tülu 3 的比较里，未经调参的 PPO 与 DPO 得分相当，只是略低 [@lambert2024tulu]。
 :::
 
-这些损失的数据要求与行为各不相同，目前没有得到公认的普适胜者。比较时应固定起始检查点、数据、优化预算、解码设置与外部评测器。如果这个选择关系重大，还应报告不同随机种子下的不确定性。
-
-## 根据数据与流水线约束选择
-
-数据与流水线条件往往会在比较基准分数之前缩小选择范围：
+还没看任何基准，数据就已经替这家公司缩小了选择范围。样本对指向 DPO；如果间隔一直攀升，就指向 IPO。点赞点踩需要 KTO，它也可以把每个样本对拆成一个合意样本和一个不合意样本来用 [@ethayarajh2024kto]。数据在长度上有偏斜，宜用按长度归一化的分数，而 Tülu 3 的结果又偏向其中保留参考模型的那一种。ORPO 省掉一个阶段，SimPO 省掉一个参考模型，而参考模型的开销其实没有看上去那么大。
 
 | 方法 | 反馈格式 | 训练时使用冻结参考模型 | 选中回答的 SFT 项 | 回答分数 | 主要额外控制项 |
 |---|---|---:|---:|---|---|
 | DPO | 成对比较 | 是 | 否 | 策略/参考模型对数比之和 | $\beta$ |
-| IPO | 成对比较 | 是 | 否 | 策略/参考模型对数比间隔 | $\beta$ 与有限目标 $1/(2\beta)$ |
+| IPO | 成对比较 | 是 | 否 | 与 DPO 相同，放进平方损失 | $\beta$，它同时确定目标 $1/(2\beta)$ |
 | KTO | 合意/不合意 | 是 | 否 | 相对 KL 基线的对数比 | $\beta,\lambda_D,\lambda_U$ |
 | ORPO | 成对比较 | 否 | 是 | 词元概率几何平均的优势 | $\lambda$ |
 | SimPO | 成对比较 | 否 | 否 | 策略平均对数概率 | $\beta,\gamma$ |
 
-把这张表当作筛选条件，而不是排行榜：
+## 参考模型的代价
 
-- 如果已有同一提示下的成对回答和合适的参考模型，可以先从 DPO 开始。它是最清楚的基线，也能把 SFT 与偏好学习分开。
-- 如果可分样本使间隔持续上升，同时又希望保留参考模型锚点，可以考虑 IPO。但应在实际模型环境中验证理论给出的目标。
-- 如果反馈是逐条标注的，而不是成对比较，可以考虑 KTO。与成对方法比较质量之前，应审计标签语义、类别平衡与微批次 KL 估计。
-- 如果在一个阶段内完成 SFT 与偏好学习有明显的运维价值，可以考虑 ORPO。应测量 $\lambda$ 所表示的权重如何平衡选中回答的模仿学习与拒绝学习，而不能假设两者一定相互促进。
-- 如果流水线适合省去参考模型推理，并使用逐词元平均分数，可以考虑 SimPO。由于没有显式参考锚点，这里需要同时调节 $\beta$ 与 $\gamma$，并直接测量策略偏移。
+DPO、IPO 和 KTO 训练的每个回答，都需要 $\log\pi_{\mathrm{ref}}$。最直接的实现是把参考模型和策略一起加载。对这个 8B 模型来说，就是多一份约 16 GB 的权重（每个参数两个字节），每个回答多一次前向传播。这离把作业翻倍还差得远，因为冻结的模型没有梯度，也没有优化器状态，而这两样占了训练中模型内存的大头。
 
-无参考方法省去的是参考模型推理与存储开销，并不一定让峰值内存减半。实际节省取决于优化器状态、激活值、分片、卸载，以及参考分数是否预先计算。DPO 与 IPO 可以在训练前计算冻结参考模型对每个样本对的两个标量分数，以磁盘空间和预处理时间换取更低的训练期内存与算力开销。
+样本对是固定的，参考模型也从不改变，所以它给每个回答的分数是常数。团队可以让参考模型把全部 60,000 个回答跑一遍，每个回答存一个数，然后卸载参考模型。Tülu 3 团队为了在 70B 模型上跑得下 DPO，就是这么做的；他们还配合了另一项省内存的做法，发现训练损失和直接实现几乎一样 [@lambert2024tulu]。
+
+缓存的分数只对计算它时用的那串词元有效。假设缓存建好之后，有人改了对话模板，也就是包在每一轮外面的那段文本。这时每个回答的移动量里都多出一个偏移，它和训练无关。一个样本对里两个偏移不同时，间隔就带上了这个差，梯度会去追它。第 0 步的损失可能看不出来，因为共同的偏移相互抵消，剩下的也可能平均掉。逐个回答检查就能看出来：第 0 步时策略就是参考模型，所以关掉 dropout（训练时随机把网络的一部分置零）之后，每个回答的对数概率应该和缓存分数一致，最多差一点舍入误差。两次计算共有的错误，这项检查看不见，比如两边求和时都把填充词元算了进去。
 
 ::: {.callout-tip}
 ## 下层约束
 
-@sec-training-at-scale 中的系统设计会直接影响目标函数的选择。如果能预先计算参考分数，DPO 训练时就不必让额外模型常驻内存。重新生成样本对后，缓存分数会过期，参考模型推理也会重新进入回路。在把「无参考」作为系统优势之前，应先决定数据刷新周期、存储格式、分片方案与精度策略。
+去掉参考模型能不能省下东西，由损失之下的一层决定：一是 @sec-training-at-scale 的内存账，二是数据多久变一次。样本对固定时，有了缓存，冻结的参考模型几乎不花什么。重新生成的样本对需要再跑一遍参考模型，而一个会移动的参考模型根本无法缓存。Llama 3 的视觉适配器训练时，参考模型每隔几步就按策略的移动平均更新一次，作者发现这比冻结的参考模型效果更好 [@grattafiori2024llama]。所以先定数据的刷新节奏，再选损失。
 :::
 
-## 一次实际的 DPO 训练
+## 固定的样本对教不会什么
 
-可靠的第一次训练应当尽量朴素。它先验证偏好数据是否含有有效信号，再考虑加入其他变体。
+这次运行训练的每个回答，都是运行开始之前写好的。作业因此很便宜，局限也在这里，因为损失只约束出现在样本对里的回答。策略一移动，就会产生没有哪位工程师比较过的回答。Xu 等人发现，DPO 给这类回答的概率可能比参考模型给的还高 [@xu2024dpo]。
 
-1. **固定起点。** 这里把 SFT 或指令微调检查点保存为 $\pi_{\mathrm{ref}}$，并用同一组权重初始化 $\pi_\theta$。记录分词器、对话模板、截断规则与序列结束符处理方式。
-2. **验证每个三元组。** 每条数据必须包含一个提示、一个选中回答和一个被拒回答。移除完全重复的数据、标签互相矛盾的重复数据、空回答，以及被截断后变得完全相同的样本对。按提示或来源组划分数据，避免近重复内容泄漏到留出集。
-3. **检查偏好信号。** 测量回答长度、标签来源、主题分布、可用的标注者一致率，以及起始模型给出的间隔。如果选中回答几乎总是更长，模型可能只学会把长度当作偏好捷径。
-4. **正确计算序列分数。** 屏蔽提示词元和填充词元，只对回答词元求和。策略模型与参考模型必须使用相同的分词与截断方式。只有在这些选择固定后，才能预先计算参考分数。
-5. **进行小规模参数扫描。** 改变学习率、$\beta$ 与训练轮数。学习率和停止时间可能与具体采用哪种目标函数同样重要。比较不同方法时，保持数据顺序与评测流程不变。
-6. **评测每个检查点，而不只看最后一步。** 训练集偏好准确率可能在留出任务质量达到峰值之后继续上升。应使用扫描前就定义好的外部评测来选择检查点。
+离线测量也有同样的盲区。以留出样本对准确率为例，它指的是在没见过的样本对里，间隔为正的占多少。如果留出样本对里也有 70% 是选中回答更长，那么一个只学会「越长越好」的策略能拿到 70%。有两种检查能识破这条捷径。一是只看选中回答更短的那部分留出样本对，这个策略在那里的准确率是零。二是拿策略在新提示上生成的回答长度，和参考模型的对比。留出样本对按提示家族划分，因为和训练提示近乎重复的提示，会把测试变成背诵（@sec-training-practice）。
 
-一个批次所需的最小计算为
+回答对不对，要靠样本对之外的判断，比如让工程师在不知道出处的情况下给新生成的回答打分，其中也要包括样本对从未覆盖的任务。样本对里没有哪一条能检查助手在该调用 `run_tests` 时是否还会调用。挑选检查点也靠这个判断，因为留出样本对准确率可能在质量见顶之后继续上升，而学习率和停止时间的影响可能和损失的选择一样大。
 
-$$
-\begin{aligned}
-\ell_w &= \log\pi_\theta(y_w\mid x)-\log\pi_{\mathrm{ref}}(y_w\mid x),\\
-\ell_l &= \log\pi_\theta(y_l\mid x)-\log\pi_{\mathrm{ref}}(y_l\mid x),\\
-\mathcal{L}_{\mathrm{batch}} &= -\operatorname{mean}\!\left[
-\log\sigma\!\left(\beta(\ell_w-\ell_l)\right)
-\right].
-\end{aligned}
-$$
+补上覆盖面的办法，是在两次运行之间把采样带回来：新策略回答新的提示，由人或评判模型比较结果，下一轮就在这些结果上训练。Llama 3 的后训练做了六轮 SFT 和 DPO，每一轮主要用最新一批偏好数据，这些数据是用前几轮表现最好的模型收集的 [@grattafiori2024llama]。走到头，就是每个训练步都由评判模型比较当前策略新采样的两个回答 [@guo2024direct]。沿这条路每走一步，都是拿重新引入的采样、新的判断和会过期的参考分数去换覆盖面，最后它就成了 @sec-rlhf 的那个循环，只是换了一个损失。
 
-这里，$\ell_w$ 与 $\ell_l$ 都只对回答词元求和。分别记录这两个诊断量，可以暴露只看一条损失曲线时会被掩盖的多种问题。
-
-## 失效方式与检查项
-
-偏好优化是离线过程，只会约束静态比较中出现过的回答。随着策略改变，它可能进入标签几乎没有覆盖的区域。任何损失变体都无法从缺失的数据中推断未被记录的行为要求。
-
-至少要在留出数据和模型新生成的回答上记录以下指标：
-
-- **留出集偏好准确率与间隔。** 两者能说明损失是否泛化到未见过的样本对，却不能单独衡量开放式生成质量。
-- **选中回答与被拒回答的对数概率。** 相对间隔扩大时，两种回答的似然仍可能同时下降。这未必不可接受，但应被直接观测，而不是假定不会发生。
-- **策略与参考模型的偏差。** 在新生成的回答上估计词元级 KL 或策略/参考模型对数比。配置中的 $\beta$ 不是实际偏移的测量结果。
-- **回答长度与格式合规性。** 比较完整分布，而不只比较均值。长度、拒绝率和格式都可能成为偏好标签的捷径。
-- **留出任务质量。** 使用人工评测、可核验任务，或局限性已经明确的评判协议。还应覆盖训练样本对没有涉及的安全与能力回退。
-- **分组结果。** 按提示来源、语言、难度、回答长度差与标签来源拆分。总体胜率可能掩盖某个群体上的严重回退。
-
-如果训练准确率接近一，而外部质量却下降，应先缩短训练或降低学习率，再检查数据泄漏、矛盾标签、长度捷径与策略偏移。切换目标函数之前不先诊断这些原因，只会把同一种失效搬到另一个损失上。
-
-静态偏好优化在固定的比较集合上训练，所以运行简单；也正因如此，策略在变化过程中不会得到新的比较。迭代式或在线方法会用当前策略刷新候选回答，再收集或生成新的判断，从而改善覆盖范围，代价是重新把采样与反馈基础设施带回训练回路。这也正是 @sec-rlhf 讨论在线 RLHF 系统时面对的取舍。
+如果 `run_tests` 能判断一个修复对不对，评判者就可以是一段程序，这是 @sec-verifiable-rewards 的主题。
 
 ## 延伸阅读
 
