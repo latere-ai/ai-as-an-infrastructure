@@ -10,6 +10,35 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Four more chapters are rewritten** in English and Chinese under the new
+  conventions. Each follows one case from start to finish, and an idea that
+  another chapter explains gets a sentence and a pointer.
+  - *The Serving Problem* serves one coding assistant from one H100: where a
+    request's time goes, how many requests share a weight read and fit in
+    memory, why a long prompt stalls every stream beside it, and how much one
+    device carries.
+  - *Direct Preference Optimization and Its Variants* trains on a
+    consultancy's 30,000 marked response pairs: what the margin measures, what
+    IPO, KTO, ORPO, and SimPO each change, what the frozen reference costs,
+    and what a fixed set of pairs cannot teach.
+  - *The Deployment Lifecycle* moves the help desk's drafting system to a new
+    model, prompt, and index through a dark launch, shadow traffic, and canary
+    stages, with the way back for each thing the release touched and the
+    changes a provider makes without a release.
+  - *Data Rights and Compliance Economics* prices three sources of training
+    data for the help desk's triage model: customers' tickets, a licensed
+    forum archive, and crawled public pages.
+- **The Third Circuit's September 2026 decision in *Thomson Reuters v. Ross***
+  is now in the data-rights chapter, beside the district court opinion it
+  affirmed.
+
+### Fixed
+
+- **Two reference summaries say what their sources say.** Anthropic's
+  deprecations page states a notice period of at least 60 days and does not
+  call it a commitment, and the KTO paper is listed under its full title.
 ## v0.11.2 - 2026-11-28
 
 ### Fixed
