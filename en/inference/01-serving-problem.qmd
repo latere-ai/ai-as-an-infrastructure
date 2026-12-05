@@ -1,154 +1,98 @@
 # The Serving Problem {#sec-serving-problem}
 
-A serving system sits between a model checkpoint and its users. It decides when
-each request runs, how much memory the request may occupy, and which request
-goes next, while requests arrive with different prompt lengths, output lengths,
-and deadlines. It must create the model's state, retain that state between
-tokens, share finite accelerators across users, and decide when admitting more
-work would make existing work late.
+A web service grows by running more copies of its handler: a request arrives,
+the handler runs, the response goes back, and the operator watches the
+99th-percentile latency. A language model can sit behind the same kind of
+handler:
 
-This chapter focuses on decoder-only autoregressive Transformers, which generate
-output one token at a time, each token conditioned on the prompt and on every
-token produced before it. Serving them is an online resource-allocation problem.
-The @gls-prefill phase processes a prompt and creates attention state, the
-per-token keys and values that later tokens read, called the key-value (KV)
-state. The @gls-decode phase repeatedly consumes that state to produce one new
-token. Those phases usually stress hardware differently, but neither has a
-universal bottleneck. The useful objective is @gls-goodput: completed requests
-that meet an explicit latency contract, meaning latency targets stated in
-advance for each class of request. Goodput is measured together with acceptance
-rate and cost.
-
-## Measure the request lifecycle
-
-A latency number is meaningful only after its endpoints are fixed. In the
-formula below, $a_i$ is the time request $i$ reaches the server, $t_{i,j}$ is
-the time its $j\text{th}$ output token leaves the server, and $O_i$ is its output-token
-count. For a request with at least two output tokens,
-
-$$
-\begin{gathered}
-\operatorname{TTFT}_i=t_{i,1}-a_i,
-\\
-\operatorname{TPOT}_i=
-\frac{t_{i,O_i}-t_{i,1}}{O_i-1},
-\\
-\operatorname{E2E}_i=t_{i,O_i}-a_i.
-\end{gathered}
-$$
-
-Each token after the first has its own gap,
-
-$$
-\begin{gathered}
-\operatorname{ITL}_{i,j}=t_{i,j}-t_{i,j-1},
-\\
-\operatorname{E2E}_i
-=
-\operatorname{TTFT}_i
-+\sum_{j=2}^{O_i}\operatorname{ITL}_{i,j}.
-\end{gathered}
-$$
-
-Here time to first token (TTFT) includes every server-side delay before the
-first output token. Inter-token latency (ITL) is one observed gap; time per
-output token (TPOT) is the average of those gaps for a request. End-to-end
-latency (E2E) ends at the last token. For a one-token response, TPOT is
-undefined. The ITL distribution reveals stalls that one average can hide.
-Client-perceived measurements add network and client buffering outside the
-server boundary used above.
-
-TTFT is not simply “prefill time.” It can contain admission delay, queueing,
-tokenization, prefix-cache lookup, prefill, scheduling gaps, and the first
-sampling step. TPOT can contain scheduler delay and interference from other
-requests as well as model execution. Report percentiles for each request class,
-because a short-prompt interactive request and a long offline generation do not
-have the same useful deadline.
-
-@fig-serving-request-lifecycle follows one request through a busy server and
-splits its time into those terms.
-
-```{figure}
-//| figure: serving-lifecycle
-//| label: fig-serving-request-lifecycle
-//| fig-cap: "Twelve synthetic requests (seeded Poisson arrivals, prompts of 64 to 4,096 tokens, 16 to 64 output tokens) share one accelerator through an iteration-level scheduler with four batch slots. Each iteration lasts the roofline lower bound from the next section for an 8B-parameter model in BF16 on H100 SXM datasheet peaks, so an iteration that carries a long prefill runs longer than one that only decodes (shaded where the difference exceeds 5 percent), and every running request waits for it. The lower panel follows the selected request: TTFT covers its queueing and its prefill iteration, and each bar is one inter-token gap, orange where another request's prefill lengthened the iteration. The durations are lower bounds from that model, not measurements."
+```python
+def handle(prompt):
+    cache, token = model.prefill(tokenize(prompt))  # whole prompt, one pass
+    send(token)
+    while not finished(token):
+        token = model.decode(cache, token)          # one new token per pass
+        send(token)                                 # stream it to the client
 ```
 
-Throughput also needs a unit. Request throughput counts completed requests per
-second; token throughput counts prompt or output tokens per second. A workload
-can improve one while harming the other, especially when request lengths vary.
-For an observation interval of duration $\Delta$, one operational definition of
-request goodput is
+The first call is @gls-prefill. It runs the model over the whole prompt at
+once, stores for every prompt token the keys and values that later tokens
+attend to, and yields the first token. That store is the KV cache
+(@sec-transformer-architecture). The second call is @gls-decode. It runs the
+model on the latest token against the cache, appends that token's keys and
+values, and yields the next one.
+
+Give the handler one job for the whole chapter. A platform team serves an
+internal coding assistant, a chat panel in its engineers' editors. The model is
+open-weight, with the shape of Llama 3.1 8B: about 8 billion parameters, stored
+in BF16 at two bytes each. It runs on an NVIDIA H100 SXM with 80 GB of memory.
+Every prompt opens with the same 2,000-token system prompt of team
+conventions, followed by 1,000 to 6,000 tokens of code and question. Suppose a
+typical prompt is 4,000 tokens and a typical reply 300. The team sets two
+targets at the 99th percentile: the first token within 1 second, a measure
+called @gls-ttft, and after that at most 50 ms per token on average, called
+@gls-tpot. At the morning peak, about 20 requests arrive each second.
+
+The handler meets both targets for one engineer. A second engineer's prompt
+waits until the first reply ends, and at twenty requests a second the line
+never clears.
+
+## Where one request's time goes
+
+Take one decode step for one engineer. To produce one token, the H100 streams
+all 16 GB of weights from memory into its arithmetic units, which at its
+datasheet bandwidth of 3.35 TB/s takes about 5 ms [@nvidia2026h100]. The
+arithmetic for that token, about two operations per parameter, takes 0.02 ms at
+the H100's peak of 989 trillion BF16 operations per second. For more than 99
+percent of every decode step, the arithmetic units wait for memory.
+
+Prefill runs the other way. An 8,000-token prompt passes through the model at
+once, so each weight read serves 8,000 tokens of arithmetic. Reading still
+takes 5 ms, but the arithmetic now takes about 150 ms and sets the pace.
+
+One bound covers both. Suppose a step performs $F$ floating-point operations
+and moves $D$ bytes between memory and the arithmetic units, on a device with
+peak arithmetic rate $P_{\max}$ and memory bandwidth $B_{\max}$. The step's
+time $\tau$ is at least
 
 $$
-G_{\Delta}
-=
-\frac{1}{\Delta}
-\sum_{i\in\mathcal C_{\Delta}}
-\mathbf 1[\operatorname{TTFT}_i\le S_i^{\mathrm{first}}]
-\mathbf 1[\operatorname{TPOT}_i\le S_i^{\mathrm{token}}].
+\tau\ge\max\!\left(\frac{F}{P_{\max}},\frac{D}{B_{\max}}\right).
 $$
 
-Here $\mathcal C_{\Delta}$ is the set of requests completed in
-the interval; $S_i^{\mathrm{first}}$ and $S_i^{\mathrm{token}}$ are that
-request's TTFT and TPOT service-level objectives (SLOs); and $\mathbf 1[\cdot]$
-is one when its condition is true and zero otherwise. DistServe instead reports
-the maximum arrival rate at which a chosen share of requests, such as 90%,
-meets both phase SLOs, another useful goodput convention
-[@zhong2024distserve]. A one-token response can use a TTFT or E2E contract
-without a TPOT condition. In every convention, goodput must be paired with
-offered load, admission rate, and rejection rate. A system can report excellent
-latency simply by rejecting difficult requests.
+The ratio $I=F/D$ is the step's arithmetic intensity in operations per byte,
+and memory binds when $I$ is below $P_{\max}/B_{\max}$, about 295 on the H100.
+Decode for one sequence has $I$ near 1, since each two-byte weight takes part
+in one multiplication and one addition, while a long prefill has $I$ in the
+thousands. Real steps are slower, because the bound leaves out launching each
+GPU operation and scheduling the batch, but it names the resource that binds.
+The argument holds on any accelerator whose ratio is close to the H100's, and
+@sec-accelerators-networking compares accelerators with the roofline model
+[@yuan2024roofline].
 
-## Prefill and decode occupy different regimes
+Reiner Pope and colleagues at Google described this split in late 2022,
+serving the 540-billion-parameter PaLM on TPU v4 chips. At small batch sizes,
+loading the weights dominated memory time. At large batches and long contexts,
+the KV cache took over, because unlike the weights it differs for every
+sequence [@pope2022scaling].
 
-Prefill evaluates all prompt positions and creates the keys and values needed
-by later attention. Its matrix operations expose parallel work across the
-prompt and usually have higher arithmetic intensity, meaning more arithmetic
-per byte moved from memory. Decode evaluates one new position per active
-sequence. At small batch sizes, each step performs little work relative to the
-model weights and cache bytes it must access, so it is often limited by memory
-bandwidth. Batching several decode requests reuses the
-loaded weights across more work and can move the step toward compute saturation
-[@pope2022scaling; @yuan2024roofline].
+## Sharing one weight read across requests
 
-The roofline model states this condition quantitatively in terms of two
-hardware peaks, arithmetic throughput and memory bandwidth. For an operation
-requiring $F$ floating-point operations and $D$ bytes of data movement, its
-execution time is bounded below by
+Every engineer's request uses the same weights, so one read can serve many.
+Requests of different lengths share a step because the weight matrix products
+take every request's tokens stacked together, and only attention runs request
+by request over each one's own cache, a scheme Orca called selective batching
+[@yu2022orca]. If 100 requests decode together at about 4,000 tokens of context
+each, a step takes at least 20 ms, and the H100 yields
+about 4,900 tokens per second against 200 one request at a time. Each
+engineer's tokens arrive 20 ms apart instead of 5, still inside the target.
 
-$$
-\begin{gathered}
-\tau
-\ge
-\max\!\left(
-\frac{F}{P_{\max}},
-\frac{D}{B_{\max}}
-\right),
-\\
-I=\frac{F}{D}.
-\end{gathered}
-$$
-
-Here $\tau$ is execution time, $P_{\max}$ is peak arithmetic throughput,
-$B_{\max}$ is peak memory bandwidth, and $I$ is arithmetic intensity. The
-operation is bandwidth-limited in this simplified model when
-$I<P_{\max}/B_{\max}$ and compute-limited when the inequality reverses. Model
-shape, sequence length, batch composition, quantization, kernels, parallelism,
-and hardware all change $F$, $D$, or the attainable fractions of the two peaks.
-Long prefill and small-batch decode are therefore common regimes, and a change
-in any of these factors can move an operation to the other side of the
-inequality.
-
-This distinction explains the basic batching trade-off. More decode sequences
-can amortize weight reads and raise token throughput. The larger batch also
-takes longer to execute, consumes more state memory, and may make each sequence
-wait longer for its next turn. The best batch is therefore the largest feasible
-batch that still preserves the relevant latency distribution under the measured
-workload, which can be smaller than the batch with the highest raw throughput.
-
-@fig-serving-iteration-roofline puts numbers on both regimes for one model and
-one accelerator.
+The cache reads do not share. Each sequence reads its own half gigabyte of keys
+and values every step, which takes 0.16 ms, about eight times as long as its
+token's arithmetic. Batching pays off the weight read and nothing more, so at
+this context length decode stays bound by memory however many sequences join,
+and each one added lengthens every step. @fig-serving-iteration-roofline draws
+both phases against $n$, the tokens one step processes. At its 2,048-token
+setting, the decode token rate climbs steeply, then flattens as cache reads take
+over, until the red line where the cache fills memory.
 
 ```{figure}
 //| figure: iteration-roofline
@@ -156,101 +100,94 @@ one accelerator.
 //| fig-cap: "The bound above for an 8B-parameter model in BF16 with the shape of Llama 3.1 8B, drawn as time per iteration and as tokens per second against the tokens one iteration processes: $n$ decode sequences, each reading its cached context, or one prompt of $n$ tokens. $F$ counts the weight matrix products and the attention products; $D$ counts the weights, the KV reads, and the KV writes, each crossing memory once. The ceilings are dense BF16 datasheet peaks, so real iterations are slower. Past the red line, the decode batch needs more KV memory than the device holds after the weights and a 10 percent workspace and reserve."
 ```
 
-## KV state turns memory into an admission constraint
+Choosing the largest batch a latency target allows is older than language
+models. Clipper, a 2017 serving system for ordinary prediction models, grew
+each model's batch by a fixed step until a batch overran the latency objective,
+then cut it by 10 percent [@crankshaw2017clipper]. For decode, the TPOT
+target alone would allow almost 300 sequences at 4,000-token contexts.
+Something else stops the batch first.
 
-At decode step $t$, attention needs keys and values derived from all retained
-positions. Saving them avoids recomputing the prefix on every token. For a
-standard unsharded cache, the logical KV memory of request $i$ is
+## How many requests fit in memory
 
-$$
-\begin{gathered}
-m_i
-=
-2L\,n_{\mathrm{kv}}\,d_{\mathrm{head}}\,b_{\mathrm{kv}}\,T_i,
-\\
-M_{\mathrm{KV}}=\sum_{i\in\mathcal R}m_i.
-\end{gathered}
-$$
-
-Here $L$ is the transformer-layer count; $n_{\mathrm{kv}}$ is the number of
-key-value heads per layer, which sets how many key and value vectors each layer
-stores per token; $d_{\mathrm{head}}$ is the dimension of each head;
-$b_{\mathrm{kv}}$ is the number of bytes per cached element; $T_i$ is the
-number of retained prompt and generated tokens for request $i$; $\mathcal R$ is
-the set of resident requests; and the factor two accounts for keys and values.
-The total must fit beside other allocations:
+A layer computes attention in several parallel heads. Each cached token
+stores a key and a value for every key-value head in every layer:
+$2\,L\,n_{\mathrm{kv}}\,d_{\mathrm{head}}\,b_{\mathrm{kv}}$ bytes, with $L=32$
+layers, $n_{\mathrm{kv}}=8$ key-value heads, vectors of $d_{\mathrm{head}}=128$
+numbers, and $b_{\mathrm{kv}}=2$ bytes per number. That is 128 KiB per token,
+so a typical request holding $T=4{,}000$ tokens needs about half a gigabyte.
+The cache shares the device with everything else:
 
 $$
-\begin{aligned}
-M_{\mathrm{used}}
-&=M_{\mathrm{weights}}+M_{\mathrm{KV}}\\
-&\quad+M_{\mathrm{workspace}}+M_{\mathrm{reserve}},\\
-M_{\mathrm{used}}&\le M_{\mathrm{device}}.
-\end{aligned}
+M_{\mathrm{weights}}+M_{\mathrm{KV}}+M_{\mathrm{workspace}}+M_{\mathrm{reserve}}
+\le M_{\mathrm{device}}.
 $$
 
-The four terms on the left are model weights, resident KV state, temporary
-kernel and communication workspace, and a safety reserve. Their sum is
-$M_{\mathrm{used}}$, which must not exceed usable accelerator memory
-$M_{\mathrm{device}}$. The formula describes logical bytes before prefix
-sharing. If requests share physical prefix blocks, count each unique block
-once. Tensor parallelism, which splits each layer's weight matrices across
-several accelerators, may shard KV heads or replicate them, so per-device
-memory depends on the parallel layout as well as the architecture. The formula
-also assumes that every layer is an attention layer. A hybrid model replaces
-some attention layers with recurrent layers, which fold the whole prefix into
-a fixed-size state; those layers add a per-request term that does not grow
-with $T_i$. @sec-memory-scheduling shows how that term changes block
-allocation and prefix sharing.
+The weights take 16 GB. The workspace holds temporary buffers for the model's
+GPU operations, and the reserve keeps a burst from exhausting the device.
+Suppose those two take 8 GB, a tenth of the device. That leaves 56 GB, room for
+about 430,000 cached tokens, or about 100 typical requests. The batch of 100
+above was this limit, so memory stops the batch long before the TPOT target
+would.
+
+That count stores the shared system prompt once per request. Storing it once
+for all, as SGLang's RadixAttention does with repeated prefixes, nearly doubles
+the requests that fit [@zheng2024sglang]. A cache of one byte per number halves
+each request's share again, at some risk to accuracy (@sec-memory-scheduling,
+@sec-quantization-kernels).
+
+Memory therefore decides admission: a request may start only if its cache will
+fit. Yet the cache grows by 128 KiB per generated token, and a reply's length
+is unknown when the request arrives. Reserving room for the longest allowed
+reply holds memory that most requests never use. Reserving only what a request
+holds admits more, but the pool can then fill mid-reply and force the server to
+stop some request, dropping its cache or copying it to host memory. vLLM's
+@gls-pagedattention (2023) hands out cache in small blocks as requests grow, which
+removes most of the waste of reserving ahead [@kwon2023pagedattention].
+@fig-serving-problem-kv-cache admits requests of one length onto the case's
+H100: about a hundred fit at its 4K setting, and 13 at 32K.
 
 ```{figure}
 //| figure: kv-admission
 //| label: fig-serving-problem-kv-cache
-//| fig-cap: "Requests of one context length admitted onto an 80 GB H100 SXM serving an 8B-parameter model with the shape of Llama 3.1 8B (32 layers, 128-dimensional heads, BF16 weights). The KV-head choice redraws that shape as MHA, GQA, or MQA, and cache precision sets $b_{\mathrm{kv}}$. Each request's slab follows the formula above, and requests are admitted until the next one no longer fits beside the weights and a workspace and reserve term, set here to an illustrative 10 percent of the device. Every request holds the same $T$ and no prefix is shared. The lower chart plots one request's KV bytes against $T$ on log axes, with the weights and the KV budget as horizontal lines."
+//| fig-cap: "Requests of one context length admitted onto an 80 GB H100 SXM serving an 8B-parameter model with the shape of Llama 3.1 8B (32 layers, 128-dimensional heads, BF16 weights). The KV-head choice redraws that shape as multi-head (MHA, 32 KV heads), grouped-query (GQA, 8), or multi-query (MQA, 1) attention, and cache precision sets $b_{\mathrm{kv}}$. Each request's slab follows the formula above, and requests are admitted until the next one no longer fits beside the weights and a workspace and reserve term, set here to an illustrative 10 percent of the device. Every request holds the same $T$ and no prefix is shared. The lower chart plots one request's KV bytes against $T$ on log axes, with the weights and the KV budget as horizontal lines."
 ```
 
-Here the architecture fixes $L$, $n_{\mathrm{kv}}$, and
-$d_{\mathrm{head}}$, but the
-serving layer still controls cache precision, admitted sequences, block
-allocation, prefix sharing, eviction, and parallel placement. The KV cache is
-therefore often an admission constraint, not always the first limit reached.
-Weights can dominate memory for short sequences. Arithmetic, memory bandwidth,
-network transfer, or queueing can bind before KV capacity does.
+::: {.callout-tip}
+## Lower-layer constraint
 
-Multi-query and grouped-query attention, which let several attention heads
-share one set of keys and values, reduce $n_{\mathrm{kv}}$ relative to ordinary
-multi-head attention. Cache quantization, which stores each cached element at
-lower numeric precision, reduces $b_{\mathrm{kv}}$.
-Both change the capacity equation, but they may also change accuracy or kernel
-behavior. @sec-transformer-architecture defines the state the model creates;
-@sec-memory-scheduling develops the allocation and eviction mechanisms in
-detail.
+The 128 KiB per token was fixed in training. Llama 3 uses @gls-gqa, in which
+several query heads share one key-value head, with 8 key-value heads for its 32
+query heads, and its authors name faster inference and a smaller cache during
+decoding as the reason [@grattafiori2024llama]. With one key-value head per
+query head, the multi-head design of earlier models, each token would take
+512 KiB, and the H100 would hold about 27 typical requests instead of 100. No
+scheduler buys that back. Grouping has its own cost in model quality, which
+@sec-transformer-architecture weighs, and whoever trains the model pays it.
+:::
 
-## Iteration scheduling removes static-batch idle time
+## Why the batch changes every iteration
 
-Autoregressive requests finish after different numbers of decode steps. A
-static batch remains tied to its longest request, leaving slots idle after
-short requests finish and delaying newly arrived work. Orca introduced
-iteration-level scheduling: after each model iteration, the server can remove
-finished requests and form the next batch from the remaining and waiting work
-[@yu2022orca]. Modern systems commonly call this @gls-continuous-batching.
+Replies end at different times: one engineer gets 40 tokens, another 600. The
+baseline in Orca's 2022 evaluation, NVIDIA's Triton server in front of the
+FasterTransformer engine, ran each batch until every request in it had
+finished. A request that finished early could not return to its client, and a
+new arrival waited for the whole batch [@yu2022orca].
 
-The following runnable implements both policies as a step-level scheduler:
-every iteration costs one step, and prefill, memory limits, and kernel cost are
-left out, so it is an accounting model rather than a performance model. It
-first checks the runnable-example workload of @fig-serving-continuous-batching,
-four requests at time zero with output lengths `[2, 8, 3, 7]` on two slots,
-which take 15 steps under static batching and 12 under iteration-level
-scheduling. It then feeds eight slots Poisson arrivals with lognormal output
-lengths of mean 16 steps and sweeps the arrival rate. The figure follows one
-trace; the sweep shows where each policy's queue diverges, and the cell asserts
-that the completion rate saturates at a closed-form capacity: the slot count
-divided by the mean output length for iteration-level scheduling, and divided
-by the mean of each cohort's longest request for static batching, because a
-saturated static batch runs full cohorts back to back. Set `sigma = 0` to give
-every request 16 steps: the two capacities then coincide, so the capacity gain
-comes from the spread of output lengths, while a static cohort still makes a
-new arrival wait at light load.
+Orca, presented at OSDI in 2022, rebuilt the batch after every iteration, one
+pass of the model: finished requests leave and waiting requests join. Its
+authors called this iteration-level scheduling, and servers now call it
+@gls-continuous-batching. On GPT-3 175B, Orca reported 36.9 times the throughput
+of FasterTransformer at the same latency [@yu2022orca].
+
+The cell below runs both policies with one step per iteration and no prefill
+or memory cost. On two slots, four requests with output lengths `[2, 8, 3, 7]`
+take 15 steps in static batches and 12 under iteration-level scheduling, as
+@fig-serving-continuous-batching draws. For random arrivals on eight slots, the
+cell asserts that completions level off at the slot count over the mean output
+length under iteration-level scheduling, and over the mean of each batch's
+longest output under static batching. With `sigma = 0` every output is 16
+steps and the two coincide: the capacity gain comes from the spread of lengths,
+though a static batch still makes a new arrival wait.
 
 :::: {.runnable}
 ```python
@@ -320,187 +257,138 @@ print(f"mean length {L.mean():.1f} steps, mean longest of {slots}: {slots / cap[
 //| fig-cap: "One synthetic request trace scheduled twice on the same number of batch slots, with the runnable's accounting: every iteration costs one step, and prefill, memory, and kernel cost are left out. Each row is a slot. A bar starts with a solid cell for the iteration that admits a request and emits its first token; its fainter remainder is the decode steps. The gray area under each panel counts waiting requests. Static batching forms a cohort from whatever is waiting when the batch is empty and holds every slot until the cohort's longest request finishes; hatching marks a slot that idles until the cohort ends, because its request finished early or the cohort never filled it. Iteration-level scheduling gives a freed slot to a waiting request at the next step. The arrival trace is seeded Poisson arrivals with lognormal output lengths of mean 16 steps; the runnable-example workload on two slots reproduces the step counts the runnable asserts. A TTFT marked ≥ counts requests still waiting at their wait so far."
 ```
 
-Continuous batching does not reduce the model work needed for those tokens. It
-changes when a free slot can be reused. Real schedulers must also decide which
-waiting request to admit, how much future KV memory to reserve, whether to
-prioritize prefills or decodes, and when to preempt work. The scheduling policy
-is part of the service contract, because it determines which latency targets
-the service can meet.
+Continuous batching does not shrink the work per token. It hands a freed slot
+to a waiting request sooner, at the price of a scheduling decision every
+iteration. A request that joins also brings its whole prompt into an iteration
+that everyone else is decoding in.
 
-## What a scheduler must guarantee
+## What a long prompt does to the streams around it
 
-A production scheduling iteration needs a clear order of operations:
+Suppose it is early morning and ten engineers are mid-reply. A step for ten
+sequences takes about 6 ms, so each receives a token every 6 ms. Then another
+engineer sends an 8,000-token prompt. The next iteration prefills it and
+decodes the other ten, its arithmetic takes about 150 ms, and all ten streams
+stutter for that long, three times the TPOT target. Every prompt in the case
+stretches a step this way, since even the shortest prompt of 3,000 tokens
+needs about 50 ms of arithmetic.
 
-1. Retire completed or canceled requests and release their state.
-2. Reject or defer requests that cannot fit the current policy and resource
-   limits.
-3. Choose prefill chunks and decode steps within token, memory, latency, and
-   fairness budgets.
-4. Reserve every required KV block before launching model work.
-5. Execute the chosen batch, then commit tokens, timestamps, and cache state.
+Two common statistics hide the stutter, and a third shows it. The gap between
+two consecutive tokens is the inter-token latency (ITL). TPOT averages those
+gaps: for a reply of $O$ tokens, the time from the first token to the last
+divided by $O-1$, so a one-token reply has only a TTFT. In a 300-token reply
+whose other 298 gaps are 6 ms, one 150 ms gap raises TPOT by less than half a
+millisecond, and the 99th percentile of the request's gaps stays at 6 ms. Both
+report a met target while the engineer watched the stream stop. The request's
+largest gap does see it, and a percentile of that gap across requests says how
+often engineers met such a pause. At the morning peak the stall stops being
+rare: a prompt arrives about every 50 ms, nearly every step carries a prefill,
+and TPOT itself breaks the target.
 
-The order protects three invariants. Allocated memory never exceeds the pool;
-a block referenced by a running request is never freed or reassigned; and a
-request does not execute unless its next state has been reserved. If no batch
-can run, the scheduler should expose whether it is deliberately waiting,
-rejecting work, or blocked by a resource. Silent retry loops turn an admission
-failure into unbounded queueing.
+@fig-serving-request-lifecycle shows the effect on a scaled-down server,
+twelve requests sharing four slots, each iteration timed by the bound above.
 
-## Five mechanisms remove different waste
+```{figure}
+//| figure: serving-lifecycle
+//| label: fig-serving-request-lifecycle
+//| fig-cap: "Twelve synthetic requests (seeded Poisson arrivals, prompts of 64 to 4,096 tokens, 16 to 64 output tokens) share one accelerator through an iteration-level scheduler with four batch slots. Each iteration lasts the roofline lower bound above for an 8B-parameter model in BF16 on H100 SXM datasheet peaks, so an iteration that carries a long prefill runs longer than one that only decodes (shaded where the difference exceeds 5 percent), and every running request waits for it. The lower panel follows the selected request: TTFT covers its queueing and its prefill iteration, and each bar is one inter-token gap, orange where another request's prefill lengthened the iteration. The durations are lower bounds from that model, not measurements."
+```
 
-Several serving techniques are often presented as interchangeable speedups.
-They act on different resources and introduce different costs.
+Each iteration, then, the scheduler weighs two kinds of waiting. Starting a
+prompt at once protects its TTFT and stalls everyone decoding. Holding it back
+does the reverse. @sec-memory-scheduling develops two designs that soften the
+conflict, and routers that choose between them request by request. Chunked
+prefill, as Sarathi-Serve (2024) schedules it, cuts a long prompt into pieces
+small enough to ride along with the decodes. No step grows long, though the
+long prompt's own first token comes later [@agrawal2024sarathi].
+Disaggregation runs prefill and decode on separate GPUs, so neither phase
+stretches the other's steps. Each request's cache then has to cross the
+network before its first decode step, and both pools can still queue
+[@zhong2024distserve]. Splitwise (2024) argued for the split from production
+traces at Azure, where token generation underused the GPU's arithmetic even
+with batching and so could run on cheaper hardware [@patel2024splitwise].
 
-| Mechanism | Waste or interference removed | New cost or limit | Primary effect |
-|---|---|---|---|
-| Continuous batching | Slots held by completed requests | Per-iteration scheduling and ragged batches | Reuses execution capacity sooner |
-| @gls-pagedattention | Contiguous reservation and cache fragmentation | Block tables and a partly filled final block | Admits more resident sequences |
-| Prefix reuse | Recomputing an identical token prefix | Lookup, cache capacity, identity and invalidation rules | Reduces repeated prefill work |
-| Chunked prefill | A long prefill monopolizing an iteration | More scheduling decisions and possibly smaller kernels | Bounds decode stalls while admitting prompts |
-| Prefill-decode disaggregation | Phase interference and coupled resource sizing | KV transfer, extra queues, and network capacity | Lets each phase use separate resources |
+## The shape of the traffic
 
-PagedAttention, introduced with vLLM in 2023, applies virtual-memory-style
-blocks to KV storage. A request's logical sequence can map to non-contiguous
-physical blocks allocated as it grows. This sharply reduces reservation and
-fragmentation waste, and it enables block sharing, but it does not reduce the
-logical bytes required by a unique token. The name covered two components: a
-block manager that records each request's physical blocks in a block table,
-and an attention kernel that reads keys and values through that table. Later
-attention kernels accept the block table as an input, so an engine can retire
-the original kernel and keep paged allocation; @sec-memory-scheduling gives
-the release detail. In the vLLM paper's evaluated workloads, this memory
-management produced two to four times the throughput of the compared systems
-at similar latency [@kwon2023pagedattention]. That number belongs to those models, workloads, and
-baselines, not to paging in isolation.
+The numbers so far assume one shape, a few thousand tokens in and a few hundred
+out. Coding traffic has others. The code-completion service in Splitwise's
+traces had a median prompt of 1,500 tokens and a median output of 13
+[@patel2024splitwise]. A 2026 preprint on GitHub Copilot's coding agents found
+a median prompt of 61,000 tokens per model call and a median completion of 179
+[@liu2026copilottraces]. An agent resends its whole conversation on every
+call, so most of each prompt is a prefix the server has already processed.
+The share of a call's prompt already cached averaged 90 percent within a turn,
+one user message and the chain of calls that answers it, then 52 percent
+across turn boundaries and 6 percent after a model switch.
 
-Prefix reuse skips work only when the server can reuse KV state for exactly the
-same token prefix under a compatible model and cache configuration. SGLang's
-RadixAttention stores reusable prefixes in a radix tree and evicts them with a
-cache-aware policy [@zheng2024sglang]. Reuse needs explicit identity and
-isolation rules: model revision, adapter, cache format, positional treatment,
-and tenant policy can all invalidate an otherwise identical token sequence.
+An agent mode would change what binds for the team. Prefilling a 61,000-token
+call from nothing takes about 2 s of arithmetic, twice the TTFT target and a
+freeze for every stream sharing that step, so the previous call's cache has to
+stay in memory. At 8 GB per session, the H100 would hold seven sessions where it
+held 100 chat requests. Long outputs press from the other end. Suppose a
+reasoning model writes 4,000 tokens before its answer: a typical request's cache
+then doubles mid-reply, after admission counted it at half its final size. A
+request that samples several answers, as @sec-inference-time-scaling describes,
+becomes several sequences in the batch, each growing its own cache.
 
-Chunked prefill and disaggregation address phase interference in different
-ways. Sarathi-Serve divides a long prefill into chunks and combines them with
-ongoing decodes, limiting how long decode work waits behind one prompt
-[@agrawal2024sarathi]. DistServe assigns prefill and decode to different GPU
-pools and chooses resources and parallelism for each phase separately
-[@zhong2024distserve]. Disaggregation removes the kernel interference of
-colocation, where both phases share the same GPUs. The phases remain coupled:
-the decode pool cannot start until the KV state arrives, and both pools can
-still queue.
+## How much one H100 carries
+
+The bound gives a ceiling. A
+typical request needs about 70 ms of prefill arithmetic, and its 300 decode
+steps, each shared with 99 other requests, add about 60 ms of device time. If
+prefill and decode take turns, that is about 8 requests a second, and about 13
+if every prefill's arithmetic hides inside the decode steps' memory reads. The
+morning peak needs two or three H100s, fewer once the system prompt's cache is
+reused. Queues and stalls break the targets before any ceiling is reached, so
+the number to measure is how many requests per second the device completes
+within both targets, its @gls-goodput. @sec-serving-stack turns that into a
+replica count.
+
+Goodput needs exact clocks. TTFT runs from a request's arrival at the server to
+its first token leaving, so it includes queueing and the wait for a slot. The
+client sees that plus the network, and the team decides which side its targets
+describe. Percentiles are kept per class of request, since a two-line question
+and a rewrite of a whole file do not share a deadline.
+
+Streaming adds a duty. An engineer who closes the panel mid-reply closes the
+stream's connection, but the request keeps its slot and half a gigabyte of
+cache until the scheduler learns of it. The server therefore checks
+for closed connections between iterations. A cancel after a deadline has passed
+counts as a miss, since engineers abandon slow requests, and only earlier
+cancels are counted apart.
+
+Goodput and tokens per second part ways under load. Once arrivals outrun the
+device, tokens per second holds at its ceiling while the queue grows and a
+rising share of requests waits more than a second for a first token. Goodput is
+reported with the offered rate and the shares admitted and rejected, because a
+server can show excellent latency by refusing its hardest requests, the long
+prompts first. DistServe uses a related form, the highest request rate per GPU
+at which a chosen share of requests, such as 90 percent, meets both targets
+[@zhong2024distserve].
+
+Measuring it takes load that behaves like engineers. A closed-loop test, whose
+clients wait for each reply before sending the next, slows down with the server
+and never overloads it. An open-loop test replays recorded arrival times
+regardless, and raising its rate finds where p99 TTFT turns sharply upward.
+The recording has to carry the traffic's shape: prompt and reply lengths, the
+shared prefix, and how often a conversation comes back to its cache.
 
 ::: {.callout-important}
 ## What's contested
 
-Colocation with chunked prefill and prefill-decode disaggregation do not have a
-universal ordering. The crossover depends on arrival rate, prompt and output
-length distributions, SLOs, model parallelism, cache-transfer size, and
-interconnect bandwidth. Disaggregation can isolate phase latency and scale the
-pools independently. Colocation keeps KV state local and can use a single pool
-more flexibly when load is low or prompts are short. A production framework
-shipping both options does not prove that one option is optimal for a given
-workload. Measure the crossover on the topology and traffic that will carry the
-service.
+Whether TPOT is the right second target is unsettled. DistServe defines goodput
+by TTFT and TPOT, as the team did [@zhong2024distserve]. Etalon, a 2024 preprint
+by several of the Sarathi-Serve authors, argues that TPOT hides stalls like the
+one above, because dividing by the output length shrinks any single pause. It
+gives the $i$th token a deadline, the TTFT target plus $i$ per-token targets,
+and scores a request by the share of deadlines it meets [@agrawal2024etalon].
+Andes, another 2024 preprint, also scores a per-token timeline but paces it to
+the reader: tokens delivered faster than a person reads add nothing, so a server
+that paces each stream can serve more users. Its authors report up to 4.7 times
+the average quality of experience of vLLM and Sarathi-Serve at the same GPU
+resources [@liu2024andes]. Deadlines tighten the contract the team wrote, and
+reading speed loosens it. For code that is applied as a whole, the deadline that
+matters may be the last token.
 :::
-
-The crossover also varies from one request to the next, so a router can choose
-the regime per request instead of fixing it for a whole deployment. In a
-multi-turn conversation, a follow-up turn often shares most of its prompt with
-KV state that a decode worker still holds from the previous turn. Prefilling
-only the new tokens on that worker, an append-prefill, slows the worker's
-ongoing decodes roughly an order of magnitude less than a full prefill, and it
-avoids another KV transfer between the pools. PPD decides for each later turn
-whether to run it on the decode worker, with configurable weights for
-different SLOs. Its authors found that no single fixed routing rule met every
-SLO at once, and their router reduced time to first token for later turns by
-about 68 percent while keeping TPOT competitive [@li2026ppd]. A per-request
-router turns the crossover into policy parameters, such as a limit on the
-uncached prompt length or on pool load, and those parameters need the same
-measurement on the target traffic as a deployment-wide choice.
-
-::: {.callout-note .dated}
-## As of November 2026
-
-NVIDIA Dynamo v1.0.0 (13 March 2026) made enforced disaggregation its router
-default: a request in a disaggregated deployment goes through a prefill worker
-unless the operator enables fallback to decode-only execution
-[@nvidia2026dynamo100]. Dynamo v1.5.0 (21 September 2026) added conditional
-disaggregation, which sends selected requests straight to a decode worker for
-local prefill and decode [@nvidia2026dynamo150]. Its documentation labels the
-feature experimental and off by default, and the page for v1.7.0
-(24 November 2026) still does [@nvidia2026conditionaldisagg170]. The default policy bypasses the
-prefill pool when the uncached prompt, the prompt minus the chosen decode
-worker's cached prefix, is under 2,048 tokens and under 70 percent of the full
-prompt; other policies add a prefill-load condition. The router needs KV-cache
-events from the decode workers, which the vLLM and TensorRT-LLM backends
-publish and the SGLang backend does not yet support
-[@nvidia2026conditionaldisagg; @nvidia2026conditionaldisagg170]. Dynamo v1.7.0
-also made the disaggregated router return a retryable HTTP 503, instead of
-forwarding a request to a decode-only worker, while prefill workers are being
-activated [@nvidia2026dynamo170].
-:::
-
-## Evaluate a serving policy under load
-
-A single unloaded latency measurement says little about a scheduler. A useful
-evaluation preserves the request stream and observes the system through
-saturation:
-
-1. **Specify the workload.** Record arrival timing, prompt lengths, requested
-   output limits, actual output lengths, sampling settings, request classes,
-   prefix-reuse opportunities, and cancellations.
-2. **Specify the contract.** Define the measurement boundary and per-class
-   TTFT, TPOT, E2E, acceptance, and availability targets before tuning.
-3. **Sweep offered load.** Increase arrivals until queueing, rejection, or tail
-   latency violates the contract. Report the whole curve, not one favorable
-   operating point.
-4. **Match resources.** Compare policies on the same model, cache precision,
-   accelerator type and count, interconnect, parallel layout, and output
-   distribution.
-5. **Account for all work.** Report request and token throughput, goodput,
-   admission and rejection rates, queue depth, KV utilization, prefix-hit rate,
-   preemptions, transferred KV bytes, accelerator time, and cost.
-6. **Inspect tails by cause.** Separate queue delay, prefill execution, decode
-   gaps, cache misses, preemption, transfer, and client backpressure. An average
-   cannot identify which resource failed.
-
-Admission and scheduling policies each trade one cost for another. Reserving
-every request's declared maximum length protects memory but can waste most of
-the pool. Reserving only its current length admits more work but needs a
-credible plan for growth, preemption, eviction, or rejection. Priority
-scheduling can protect interactive traffic while starving batch jobs. Prefix
-caches can improve TTFT while creating cross-tenant data or timing risks if
-isolation is underspecified. Each of these choices shifts cost or risk to
-another resource, request class, or tenant, and the service's metrics must show
-where it went.
-
-::: {.callout-tip}
-## Constraint arrow
-
-This chapter defines the service objective and the resources a scheduler must
-allocate. @sec-memory-scheduling explains block allocation, preemption, and
-prefix caching. @sec-faster-decoding reduces or overlaps the work of producing
-tokens, while @sec-quantization-kernels changes weight, cache, and arithmetic
-costs. An improvement in those layers raises goodput only when the end-to-end
-scheduler turns it into more requests completed within their latency contract
-under load.
-:::
-
-## Payoff and boundary
-
-A serving system coordinates a request lifecycle across two recurring execution
-regimes, growing state, uncertain output length, finite memory, and deadlines.
-Continuous batching, paged KV allocation, prefix reuse, chunked prefill, and
-phase disaggregation each remove a different source of waste. None replaces
-admission control or workload-specific measurement.
-
-A defensible serving result states the model and hardware, offered and admitted
-load, request-length distributions, scheduling policy, cache policy, and
-latency contract. It then reports tail latency, goodput, rejection, and cost
-together. A result reported this way shows whether the service remains useful
-when users arrive concurrently, which a fast kernel demonstration alone cannot
-show.
 
 ## Further reading
 
