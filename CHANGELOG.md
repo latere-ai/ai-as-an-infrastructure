@@ -12,7 +12,7 @@ committed: the commit log already holds that.
 
 ### Changed
 
-- **Four more chapters are rewritten** in English and Chinese under the new
+- **Eleven more chapters are rewritten** in English and Chinese under the new
   conventions. Each follows one case from start to finish, and an idea that
   another chapter explains gets a sentence and a pointer.
   - *The Serving Problem* serves one coding assistant from one H100: where a
@@ -30,12 +30,50 @@ committed: the commit log already holds that.
   - *Data Rights and Compliance Economics* prices three sources of training
     data for the help desk's triage model: customers' tickets, a licensed
     forum archive, and crawled public pages.
+  - *Memory and Scheduling* continues the coding assistant: its cache in
+    blocks, a shared prefix, what happens when the pool runs out, chunked
+    prefill, and when moving a cache to another GPU pays for itself.
+  - *Agent Architectures* follows the loop of the agent that fixes a flaky
+    test: what the model decides on each turn, when a plan helps and when it
+    has aged, and what form an action takes.
+  - *RLHF and Reward Modeling* follows the consultancy's reward model through
+    a PPO run whose reward keeps rising after the responses have started to
+    get worse.
+  - *Diffusion and Flow Matching* follows one image generator that makes 100
+    network calls per image and has to get under 25.
+  - *Faster Decoding* continues the coding assistant: a 1B draft model
+    guesses four tokens a cycle, code replies arrive 1.7 times as fast in the
+    evening, and drafting is switched off at the morning peak.
+  - *Reliability for Nondeterministic Systems* follows the help desk through
+    three days in which drafts arrive on time and promise a retailer's old
+    refund terms: what counts as a good draft, labels that arrive late, burn
+    rates, retries, fallbacks, and a quality incident.
+  - *Scaling Laws and Compute Allocation* follows how Meta sized Llama 3 405B
+    from small runs, and why it trained the 8B model far past the point the
+    fit prescribes.
 - **The Third Circuit's September 2026 decision in *Thomson Reuters v. Ross***
   is now in the data-rights chapter, beside the district court opinion it
   affirmed.
 
 ### Fixed
 
+- **The agent of The Harness can change code.** The chapter and the two that
+  share its task listed five tools, none of which writes a file. The list now
+  includes `edit_file`, which changes files in the run's own checkout.
+- **Three statements about serving software say what the release notes say.**
+  NVIDIA Dynamo targeted the removal of its KV Block Manager for v1.7.0, and
+  v1.0.0 falls back to aggregated mode. AMD's NVMe pool matched a DRAM pool
+  within 1 percent only with a DRAM write buffer in front.
+- **The reliability chapter cites the SRE book's overload chapter for what
+  it says.** The old text credited it with two statements it does not make,
+  on work that will miss its deadline and on testing degraded modes. It is
+  now cited for accepting only the requests a service can process and
+  rejecting the rest quickly. The incident roles are the three the SRE
+  Workbook names.
+- **Three Chinese reference summaries match their English twins.** The
+  summaries of Lovelace et al., Brill, and Michaud et al. claimed more than
+  the papers do. Lovelace et al. is now listed as a COLM 2026 paper, and the
+  SRE Workbook's alerting chapter under its own authors.
 - **Two reference summaries say what their sources say.** Anthropic's
   deprecations page states a notice period of at least 60 days and does not
   call it a commitment, and the KTO paper is listed under its full title.
