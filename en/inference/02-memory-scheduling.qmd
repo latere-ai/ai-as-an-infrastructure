@@ -1,91 +1,56 @@
 # Memory and Scheduling {#sec-memory-scheduling}
 
-@sec-serving-problem established the scheduler's central safety rule: reserve
-the state required by a token plan before executing it. A token plan is the
-scheduler's choice, for one model iteration, of which requests advance and by
-how many token positions. This chapter follows that rule down to physical
-KV-cache blocks. The KV cache holds the attention keys and values a request
-retains for every prompt and generated token, so that later steps need not
-recompute them. The allocator must account for growing sequences, shared
-prefixes, cancellations, and memory pressure. The scheduler must choose work
-that fits those blocks without losing sight of latency, fairness, or progress.
+@sec-serving-problem left a coding assistant on one H100 with 56 GB for the KV
+cache, the keys and values the model keeps for every token a request has seen.
+At 128 KiB per token that is about 430,000 tokens. A typical request holds a
+4,000-token prompt, which opens with a 2,000-token system prompt shared by every
+request, and a 300-token reply, so about 100 fit.
 
-Several systems established the main techniques. Orca introduced
-iteration-level scheduling in 2022: after each model iteration, the server
-re-forms the running batch [@yu2022orca]. vLLM's PagedAttention applied block-based
-allocation to KV state in 2023 [@kwon2023pagedattention]. SGLang organized
-reusable prefixes with RadixAttention in 2024 [@zheng2024sglang]. Each request
-runs in two phases: prefill processes the whole prompt and creates its KV
-state, and decode then produces one new token per step. Sarathi-Serve bounded
-prefill work within a colocated scheduler, one that runs both phases on the
-same devices, while DistServe separated prefill and decode pools
-[@agrawal2024sarathi; @zhong2024distserve]. Mooncake later extended the
-placement problem into a storage-backed, cluster-wide KV hierarchy
-[@qin2024mooncake]. These mechanisms compose. They are not stages in a required
-historical sequence.
+The count of 100 assumed that each cache can be put somewhere. A request's cache
+grows by 128 KiB with every token it generates, and nobody knows on arrival how
+long the reply will be. The server needs an allocator that places caches of
+unknown final size, and a scheduler that plans only what the allocator can
+place.
 
 ## From retained tokens to physical blocks
 
-Let the logical KV payload per retained token be
+The first allocator anyone would write treats a cache like an array. At
+admission it reserves one contiguous region for the prompt and the longest reply
+the client allows.
+Serving systems before 2023 worked this way, and the vLLM team found that in
+the systems they examined only 20 to 38 percent of the KV memory held keys and
+values of actual tokens [@kwon2023pagedattention]. The rest was reserved for
+tokens not yet generated, or for a declared maximum the reply never reached, or
+lost in holes between regions, each too small for the next request. Suppose the
+team's editor plugin declares a 2,000-token reply limit. Each typical request
+then reserves 6,000 tokens, and the pool admits about 70 requests instead
+of 100.
+
+vLLM's answer, in 2023, borrowed paging from operating systems: cut the cache
+into blocks of $B$ token positions and give a request one block at a time as it
+grows. A request $i$ that retains $T_i$ tokens holds $q_i$ blocks, with $w_i$
+unused positions in the last one:
 
 $$
-\kappa
-=
-2L\,n_{\mathrm{kv}}\,d_{\mathrm{head}}\,b_{\mathrm{kv}}.
-$$
-
-Here $L$ is the number of transformer layers, $n_{\mathrm{kv}}$ is the number
-of key-value heads per layer (the parallel attention units that each store
-their own keys and values), $d_{\mathrm{head}}$ is one head's dimension,
-$b_{\mathrm{kv}}$ is the bytes per cached element, and the factor two accounts
-for keys and values. The quantity $\kappa$ is logical bytes per token before
-sharding, alignment, metadata, or allocator overhead.
-
-Suppose one allocation block holds the state for $B$ token positions. For a
-request $i$ retaining $T_i$ prompt and generated tokens, $q_i$ denotes its
-logical block count, $M_i^{\mathrm{alloc}}$ its allocated KV capacity in bytes,
-and $w_i$ the unused token capacity in its final block. Then
-
-$$
-\begin{gathered}
-q_i=\left\lceil\frac{T_i}{B}\right\rceil,\\
-M_i^{\mathrm{alloc}}=q_i B\kappa,\\
+q_i=\left\lceil\frac{T_i}{B}\right\rceil,
+\qquad
 w_i=q_iB-T_i,
 \qquad 0\le w_i<B.
-\end{gathered}
 $$
 
-The bound states what fixed blocks guarantee: tail waste, the unused capacity
-in a sequence's final block, is less than one block per unshared sequence.
-Allocating in fixed blocks, called paging after the operating-system technique,
-leaves other overheads in place: block tables, alignment, reference counts,
-reserved capacity, and unused memory elsewhere in the process.
+Nothing is reserved ahead, and any free block serves any request, so the waste
+paging leaves is the tail $w_i$, under one block per request. Suppose the team
+uses 64-token blocks. A block then holds 8 MiB and the pool about 6,700 blocks.
+A typical request ends its reply in 68 blocks and wastes 4 MiB of the last one
+on average. A cache stored at one byte per number would halve every block and
+double the tokens the pool holds, at an accuracy cost that
+@sec-quantization-kernels weighs.
 
-Three kinds of waste have different causes, and fixed blocks change each one
-differently:
-
-| Waste | Cause | What fixed blocks change |
-|---|---|---|
-| Over-reservation | A request receives capacity for a declared maximum it never reaches | Allocate blocks as the sequence grows |
-| External fragmentation | Variable contiguous extents leave holes that cannot satisfy a larger request | Any free fixed block can satisfy the next block request |
-| Tail waste | The last block is only partly occupied | Bound the waste to fewer than $B$ token positions |
-
-The runnable below measures all three on one pool of 4,096 token slots over
-800 decode steps. One backlog of 2,000 requests, prompts of 32 to 479 tokens
-and outputs of 16 to 255, is served three ways: a contiguous allocator that
-reserves each request's prompt plus the declared maximum `cap` at the first
-hole large enough, and a paged allocator with 16-token and with 256-token
-blocks that adds a block when the next token needs one and, when the pool is
-full, preempts the most recently admitted request for recomputation. After
-every step the cell asserts the allocator invariants: each paged request's
-tail waste stays below $B$, and contiguous extents never overlap. It also
-counts the steps in which the next request found enough free slots in total
-but no hole to hold them, which is external fragmentation. Raise `cap` to 1024,
-as a client declaring a larger output limit would: live KV in the contiguous
-pool falls below a fifth, while the paged allocators never read `cap`. The cell
-does not turn block-table entries into a runtime cost; that side of the
-trade-off needs measurements of the kernels, the compiled accelerator routines
-that run attention and the other model operations.
+The cell below serves 2,000 requests from 4,096 token slots three ways:
+contiguous regions of the prompt plus a declared maximum `cap`, and 16- and
+256-token blocks that preempt the newest request when the pool fills. Raise
+`cap` to 1024: live cache in the contiguous pool falls below a fifth, while the
+paged allocators never read `cap`.
 
 :::: {.runnable}
 ```python
@@ -157,35 +122,19 @@ fig.tight_layout()
 ```
 ::::
 
-Larger blocks reduce table entries but increase tail waste: with 256-token
-blocks, more than a quarter of the pool is held but unused. Neither count is a
-complete performance model. A deployment chooses $B$ using its sequence
-distribution, cache layout, kernel implementation, and measured latency.
+With 256-token blocks, more than a quarter of the pool is held and unused.
+Smaller blocks mean longer tables for the kernel to follow, a cost the cell
+does not charge.
 
 ## Block tables remove the contiguity requirement
 
-@gls-pagedattention stores a request's logical KV sequence in fixed-size
-blocks that need not be adjacent in physical memory
-[@kwon2023pagedattention]. Let $\mathcal P$ be the set of physical block
-identifiers. The block table for request $i$ is a mapping
-
-$$
-\pi_i:
-\{0,\ldots,q_i-1\}\longrightarrow\mathcal P.
-$$
-
-Here logical block index $j$ maps to physical block $\pi_i(j)$. For example, a
-three-block request can have the following table even when blocks 2, 7, and 9
-are scattered in the pool:
-
-| Logical block $j$ | 0 | 1 | 2 |
-|---:|---:|---:|---:|
-| Physical block $\pi_i(j)$ | 7 | 2 | 9 |
-
-The attention kernel reads through this indirection. The design is inspired by
-virtual memory, but it is not a hardware page table: the serving runtime and
-attention kernel manage the mapping explicitly, and there need not be demand
-faults, a translation lookaside buffer, or operating-system replacement.
+@gls-pagedattention lets a request's blocks sit anywhere in the pool. A
+per-request block table maps each of the request's logical blocks to a physical
+one. If its first three blocks live in physical blocks 7, 2, and 9, the
+attention kernel reads them in that order by following the table on every
+step. The idea came from virtual memory [@kwon2023pagedattention], but the
+table is the serving runtime's own data structure, and the GPU's memory hardware
+plays no part.
 
 ```{figure}
 //| figure: paged-kv-batching
@@ -193,17 +142,11 @@ faults, a translation lookaside buffer, or operating-system replacement.
 //| fig-cap: "A synthetic trace of 24 requests scheduled twice on one 640-token KV pool: once with paged blocks, once with a contiguous reservation of each request's declared maximum, its prompt plus 64 tokens. Each row is a request, drawn as a line while it waits, a dark cell for prefill, and light cells for decode. The pool shows which request owns each physical block and how much of the block holds KV; the block table maps the selected request's logical blocks to physical ones. The readout compares both allocators at the same step."
 ```
 
-In the models, workloads, and FasterTransformer and Orca baselines evaluated
-in the vLLM paper, the complete vLLM system delivered two to four times the
-throughput at a similar latency level [@kwon2023pagedattention]. That result
-includes the block manager, scheduler, kernels, and sharing behavior. It is not
-a hardware-independent multiplier for block allocation alone.
-
-In the 2023 system, PagedAttention named both the block manager and its
-attention kernel. The two have since separated. Attention kernels written later
-accept a block table as an input, so an engine can replace the kernel while
-keeping the block manager, the table layout, and the accounting rules in this
-chapter.
+Against FasterTransformer and Orca on the paper's models and workloads, the
+whole vLLM system delivered two to four times the throughput at similar latency
+[@kwon2023pagedattention], a gain that includes the scheduler, kernels, and
+sharing, not paging alone. Later kernels also take a block table as input, so an
+engine can replace the kernel and keep the allocator.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -221,41 +164,46 @@ backends such as
 the table to the kernel.
 :::
 
+vAttention (2024) argued for handing the mapping back to the hardware. It keeps
+each cache contiguous in virtual memory and maps GPU pages behind it on demand,
+so kernels written for contiguous memory read it unchanged. Its authors found
+FlashAttention-2's paged prefill kernel up to 37 percent slower than its
+contiguous version [@prabhu2025vattention]. The cost moves to the driver, whose
+standard 2 MB pages waste memory.
+
 ## Allocation is part of the token plan
 
-@gls-continuous-batching lets the active set change between iterations, but an
-iteration does not have to advance every resident request. A plan may include
-decode steps, prefill chunks (slices of one prompt's prefill, discussed in the
-chunked-prefill section below), or no work for a particular request because of
-priority, capacity, or fairness policy. If the plan schedules $s_i\ge0$ new
-positions for request $i$, the additional blocks it needs are
+@gls-continuous-batching lets the running set change between iterations. Each
+iteration the scheduler writes a token plan, which gives request $i$ some
+$s_i\ge0$ new positions in this pass of the model: one for a decode, hundreds
+for a slice of a prompt, none for a request held back. The plan fits in
+memory only if its new blocks fit in what is free:
 
 $$
 \Delta q_i
 =
 \left\lceil\frac{T_i+s_i}{B}\right\rceil
 -
-\left\lceil\frac{T_i}{B}\right\rceil.
-$$
-
-Here $T_i$ is the request's current retained length, $s_i$ is the number of new
-positions in this plan, and $\Delta q_i$ is the required increase in its block
-table. If $q_{\mathrm{free}}$ blocks are available after permitted cache
-eviction, memory feasibility requires
-
-$$
+\left\lceil\frac{T_i}{B}\right\rceil,
+\qquad
 \sum_{i\in\mathcal S}\Delta q_i
 \le q_{\mathrm{free}},
 $$
 
-where $\mathcal S$ is the set of requests selected by the plan. This condition
-is separate from a scheduler's token or compute budget. A plan can fit in
-memory and still be too slow for the current latency contract.
+where $\mathcal S$ is the plan's set of requests and $q_{\mathrm{free}}$ counts
+free blocks after any eviction the policy allows. Decodes ask for little. In a
+batch of a hundred, each crosses a 64-token boundary once every 64 steps, so
+together they need about 1.6 new blocks per step. One new 8,000-token prompt
+asks for 125 at once.
 
-The allocator needs a reserve, execute, and commit protocol. It reserves all
-new blocks atomically before launching model work. Successful execution commits
-the mappings and token state. Cancellation or failure rolls uncommitted
-reservations back. One useful conservation check is
+The GPU runs the plan asynchronously, and requests are canceled while it runs.
+So the allocator reserves every new block in one atomic step before launching
+the work, commits when the work succeeds, and rolls back when it fails. Suppose
+an engineer closes the panel while the iteration that gives their request a new
+block is running. Freed at once, the block could go to another request while
+the kernel still writes into it, and forgotten, it leaks. The cancel therefore takes
+effect when the iteration ends, and only then are the request's blocks freed.
+Every transition keeps one sum:
 
 $$
 q_{\mathrm{free}}
@@ -264,49 +212,54 @@ q_{\mathrm{free}}
 =q_{\mathrm{capacity}}.
 $$
 
-The four terms are free blocks, blocks reserved for a planned iteration,
-committed blocks referenced by live or cached state, and total pool capacity.
-No referenced block may be reassigned, and every state transition must preserve
-the equality.
+A block is free, reserved for the iteration in flight, or committed to live or
+cached state. The sum cannot see a reservation that is never closed, so two
+checks run between iterations: nothing is still reserved, and every committed
+block is referenced by a request or the prefix index. Speculative decoding
+(@sec-faster-decoding), where a small model drafts several tokens for the
+served model to check, adds one rule: reserve room for every drafted token and
+commit only the accepted ones.
 
 ```{figure}
 //| figure: kv-block-lifecycle
 //| label: fig-memory-block-lifecycle
-//| fig-cap: "Five illustrative requests on a pool of 4-token blocks, one allocator transition per step. R1, R2 and R3 begin with the same 8-token system prompt; once its first copy is committed, the prefix index holds it, and later requests with that prefix reference the cached blocks instead of computing their own. The state row shows each physical block as free, reserved for the iteration in flight, or committed, with the share of its 4 slots that holds KV; the rows below mark which requests and whether the prefix index reference it, and the bottom row is its reference count $r_p$. Outlined columns changed in this step. The request table gives each request's $T_i$ and $q_i$ and, for the current plan, $s_i$ and $\Delta q_i$; the accounting checks $q_{\mathrm{free}}+q_{\mathrm{reserved}}+q_{\mathrm{committed}}=q_{\mathrm{capacity}}$ after every transition. An injected execution failure or cancellation rolls reservations back. A smaller pool makes plans infeasible more often: requests wait, the cached prefix is evicted once no live request holds it, and a running request can be preempted."
+//| fig-cap: "Five illustrative requests on a pool of 4-token blocks, one allocator transition per step. R1, R2 and R3 begin with the same 8-token system prompt; once its first copy is committed, the prefix index, a table of cached prefixes, holds it, and later requests with that prefix reference the cached blocks instead of computing their own. The state row shows each physical block as free, reserved for the iteration in flight, or committed, with the share of its 4 slots that holds KV; the rows below mark which requests and whether the prefix index reference it, and the bottom row is its reference count $r_p$, the number of holders, which frees the block at zero. Outlined columns changed in this step. The request table gives each request's $T_i$ and $q_i$ and, for the current plan, $s_i$ and $\Delta q_i$; the accounting checks $q_{\mathrm{free}}+q_{\mathrm{reserved}}+q_{\mathrm{committed}}=q_{\mathrm{capacity}}$ after every transition. An injected execution failure or cancellation rolls reservations back. A smaller pool makes plans infeasible more often: requests wait, the cached prefix is evicted once no live request holds it, and a running request can be preempted."
 ```
 
 ## Sharing a prefix changes block ownership
 
-Two requests may share a physical prefix block when their corresponding KV
-state is identical. Equal visible text is not enough. A cache identity normally
-includes at least the token IDs, model weights or revision, active adapters
-(small trained weight sets that specialize a base model), position treatment
-(how token positions are encoded), attention and cache format, and any
-multimodal state that affects the prefix. Tenant and isolation policy may forbid sharing even when the
-mathematics matches.
+Every request opens with the same 2,000 tokens, whose cache is 250 MiB. A
+hundred private copies take about 26 GB, nearly half the pool.
+@gls-prefix-caching keeps one copy and points every block table at it. The
+system prompt's first 31 blocks become shared, and its last 16 tokens land in
+each request's first private block, because vLLM caches only full blocks
+[@vllm2026prefixcaching]. A typical request then ends its reply in 37 private
+blocks instead of 68, and the pool holds about 180 requests.
 
-Here $\mathcal B_i\subseteq\mathcal P$ denotes the physical blocks referenced
-by request $i$, and $\mathcal R$ denotes the resident-request set. The live
-physical-block count is
+Sharing a block requires identical keys and values, not just equal text. A
+block's contents depend on every token before it, and also on the
+model's weights, on any active adapter (a small set of trained weights that
+specializes the model), and on how positions and numbers are encoded. So vLLM
+names each full block by a hash of its tokens, the previous block's hash, and
+extra keys for adapters and other inputs, and reuse stops at the first block
+that differs [@vllm2026prefixcaching]. @sec-serving-stack runs that hash chain.
 
-$$
-q_{\mathrm{live}}
-=
-\left|\bigcup_{i\in\mathcal R}\mathcal B_i\right|,
-\qquad
-q_{\mathrm{live}}\le q_{\mathrm{capacity}},
-$$
+A hit can also be observed, since it returns the first token sooner. Song and
+colleagues used that difference against SGLang to recover system prompts and
+other users' prompts token by token [@song2024earlybird]. vLLM accepts a
+per-tenant salt in the hash, which confines sharing to requests that carry the
+same salt [@vllm2026prefixcaching]. A salt per engineer would end the system
+prompt's sharing and return the pool to about 100 requests, and a salt per team
+keeps it.
 
-where the union counts a shared block once. For each physical block $p$, a
-reference count $r_p$ records all live and retained-cache owners. A block is
-reclaimable only after its relevant references are removed and $r_p=0$.
-
-@gls-prefix-caching adds an index from compatible token prefixes to those
-blocks. SGLang's RadixAttention stores prefixes in a radix tree, matches the
-longest reusable prefix, tracks references to live nodes, and evicts reusable
-leaf state under memory pressure [@zheng2024sglang]. Full shared blocks remain
-immutable. Divergent suffixes receive different blocks; an implementation that
-shares a writable partial block needs copy-on-write or an equivalent rule.
+A reference count $r_p$ on physical block $p$ counts the live requests and cache
+entries that point at it, and the block returns to the free list only at zero.
+Admission counts live blocks, $q_{\mathrm{live}}$, with each shared block once.
+Summing table entries instead would call the pool full at about 100 requests
+while it holds 180. SGLang's RadixAttention (2024)
+keeps cached prefixes in a radix tree, counts the running requests on each
+node, and evicts the least recently used leaf whose count is zero
+[@zheng2024sglang].
 
 ```{figure}
 //| figure: kv-block-lifecycle
@@ -316,53 +269,50 @@ fault: none
 order: r2
 ```
 
-Prefix caching creates four operational questions:
+Shared blocks are read-only, and a block a request must write is copied first.
+When a request sampled several answers to one prompt, as in
+@sec-inference-time-scaling, the 2023 vLLM pointed every candidate's table at
+all of the prompt's blocks, even the partly filled last one that the prefix
+cache keeps private. That block was copied when a candidate first wrote into
+it, and each candidate paid only for its own tokens [@kwon2023pagedattention].
 
-1. **Identity:** Which model, adapter, position, cache-format, modality, and
-   tenant fields form the cache namespace?
-2. **Ownership:** Which live requests and retained index entries reference each
-   block?
-3. **Value:** How many prefill tokens and how much time would a hit save?
-4. **Eviction:** Which unpinned prefix should leave when live work needs space?
+A hit rate counted in requests hides what each hit is worth. A hit on the team's
+1,984 shared tokens saves about 33 ms of prefill, and a hit on eight tokens
+almost nothing, so the useful count is matched tokens.
 
-A request-level hit rate can hide most of the value. Report matched prefix
-tokens or bytes as well, because a hit on eight tokens and a hit on eight
-thousand tokens do not save the same work.
+::: {.callout-tip}
+## Lower-layer constraint
+
+The attention kernel, more than the allocator, sets the block size. In the vLLM
+paper, blocks that were too small left the GPU's parallelism unused when the
+kernel read the cache, and blocks too large raised tail waste and cut sharing.
+Good sizes ran from 16 to 128 tokens on one trace [@kwon2023pagedattention].
+Because vLLM shares only full blocks, that choice decides how much of the
+team's system prompt is shared. At 64 tokens per block its last 16 tokens are
+recomputed for every request. At 16 all 2,000 would be shared, if the kernel
+read small blocks as fast.
+:::
 
 ### Hybrid models keep per-request state beside per-token KV
 
-The accounting so far assumes that every layer stores keys and values for every
-retained token. A hybrid model replaces some attention layers with recurrent
-layers, which fold the prefix into a fixed-size state that each new token
-updates in place (@sec-moe-ssm-hybrids). Let $\kappa_{\mathrm{attn}}$ be the
-per-token payload counted over the attention layers only, and let $\sigma$ be
-the recurrent state summed over the recurrent layers. Request $i$ then holds
-$T_i\kappa_{\mathrm{attn}}+\sigma$ bytes. The first term grows with every
-retained token; the second is the same for a ten-token request and a
-million-token one.
+The accounting so far assumes that every layer caches keys and values for every
+token. A hybrid model replaces some attention layers with recurrent layers,
+which fold the prefix into a fixed-size state updated in place
+(@sec-moe-ssm-hybrids). Request $i$ then holds $T_i\kappa_{\mathrm{attn}}+\sigma$
+bytes, with $\kappa_{\mathrm{attn}}$ the cache per token over the attention
+layers and $\sigma$ the recurrent state, the same for ten tokens or a million.
+If every layer type draws on one pool of interchangeable blocks, a block must
+hold one recurrent state, an attention block then covers many token positions,
+and the tail-waste bound $w_i<B$ grows with it.
 
-One block pool must now serve both terms. An allocator that gives every layer
-type the same physical block size must make a block large enough for one
-recurrent state, and an attention block of that size then covers many token
-positions. The tail-waste bound $w_i<B$ grows with it, so a hybrid model can
-waste more memory per request in its attention layers than a pure attention
-model with small blocks.
-
-Prefix sharing changes as well. The components of a hybrid model share one
-token prefix but not one reusable boundary [@huang2026unifiedradix].
-Full-attention KV for a matched prefix is valid at every length. A
-sliding-window layer, which attends only to a fixed number of recent tokens,
-needs only the trailing window of the match. A recurrent state is valid only at
-the exact position where it was saved, because later tokens overwrite it in
-place, so the engine keeps copies of the state, called checkpoints, at chosen
-positions such as block boundaries. A cache hit extends to the deepest
-position that every component accepts, which is usually the last checkpoint
-inside the matched prefix. A request that resumes from a shared checkpoint
-copies it into a private slot before its first update, which is the
-copy-on-write rule above applied to recurrent state. Eviction also works per
-component: removing one component's data at a prefix can leave another
-component's data there valid, so the index records which components each
-prefix still holds.
+Sharing changes too, because the components share a token prefix but not a
+reuse boundary [@huang2026unifiedradix]. Full-attention cache is valid at any
+prefix length, and a sliding-window layer, which attends only to recent tokens,
+needs only the window at the end of the match. A recurrent state is valid only
+at the position where it was saved, because later tokens overwrite it. The
+engine therefore saves copies, called checkpoints, at positions such as block
+boundaries, and a hit reaches only the last checkpoint that every component
+accepts.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -384,12 +334,16 @@ prefix still holds.
   [@huang2026unifiedradix].
 :::
 
-## Memory pressure needs an explicit policy
+## When the pool runs out
 
-Dynamic allocation admits more work than maximum-length reservation, but it
-does not guarantee that every admitted sequence can grow to its declared
-limit. Here memory pressure means that the free pool cannot satisfy
-$\sum_i\Delta q_i$; the system must choose among distinct actions:
+Paging admits more requests than reserving the maximum, and gives up the
+guarantee that each can grow to its limit. Suppose that at 9 a.m. a team starts
+a refactoring and replies run to 2,000 tokens instead of 300. The scheduler
+admits a request while the pool can hold it at its typical final size, 37
+private blocks, so it had admitted about 180. At 2,000-token replies each needs
+63, and the pool holds about 105. Long before the replies end, a decode step
+asks for a block nobody has free, and the server must choose whose state to give
+up:
 
 | Action | State affected | Cost when work resumes |
 |---|---|---|
@@ -399,12 +353,25 @@ $\sum_i\Delta q_i$; the system must choose among distinct actions:
 | Offload and reload | Live or cached blocks | Transfer, storage queueing, and synchronization |
 | Reject or fail explicitly | Waiting or active request, according to contract | Lost request; must be visible in service metrics |
 
-The actions differ in which state they discard. Evicting an unpinned cache
-entry leaves live requests untouched, whereas preempting live work discards
-state that a running request still needs. Offloading preserves state but adds
-a data path that can become slower than recomputation. Priority can
-protect interactive traffic while starving an older batch request, so victim
-selection needs age or fairness constraints as well as a memory score.
+Evicting a prefix that no request holds costs nothing until it is wanted again.
+A running request preempted 1,000 tokens into its reply recomputes about 3,000 tokens when it
+returns, some 55 ms of arithmetic that stalls every stream in that step. vLLM
+in 2023 chose a simple policy. It served requests in arrival order and preempted
+the newest first, taking all of its blocks at once, and later recomputed them or
+copied them back from host memory [@kwon2023pagedattention]. Priority classes
+would protect interactive traffic, but a class that always loses starves, so
+choosing a victim needs age as well as size.
+
+Operating systems met this failure in the 1960s. Peter Denning described
+thrashing in 1968: programs that together need more pages than memory holds
+spend their time moving pages, which "turns a shortage of memory space into a
+surplus of processor time" [@denning1968thrashing]. His cure was to run a
+program only while free memory can hold its working set, the pages it is
+actively using. A scheduler that admits requests until the pool is full, then
+preempts and recomputes, thrashes the same way. Admission control cures it only
+as far as its estimate of each request's final size holds. The 9 a.m. estimate
+fails, so about 75 of the 180 requests are preempted as replies grow. Blocks
+held back against such bursts cost some of paging's gain.
 
 ```{figure}
 //| figure: paged-kv-batching
@@ -414,24 +381,36 @@ rate: 0.5
 pool: 448
 ```
 
-The pressure policy must also bound how many times a plan is retried after one
-of these actions. If capacity cannot be recovered, the scheduler must defer,
-reject, or surface a failure. An invisible retry loop converts a known allocation
-failure into unbounded queueing.
+When no action frees enough blocks, the scheduler defers or rejects visibly,
+because a silent retry loop turns an allocation failure into a queue that never
+drains.
 
-Offload becomes a hierarchy when the engine keeps evicted blocks in slower tiers
-instead of discarding them. One design sends all offloaded state through host
-DRAM. A block is copied from the accelerator to host memory, the accelerator
-block returns to the free pool as soon as that copy completes, and storage or
-peer tiers receive the data from the host copy. The host tier is a cache with
-its own eviction policy rather than a staging buffer. Reload runs in the
-opposite direction, and the engine reserves accelerator blocks only after the
-data is back in host memory. A reload in flight therefore holds no accelerator
-capacity, and a plan that needs it waits for a later iteration under the retry
-bound above [@ozeri2026tieredkv]. A reload pays off when moving the blocks up
-from their tier takes less time than recomputing the same prefix, which
-depends on the tier's latency and bandwidth and on how much of the reused
-working set fits in the faster tiers.
+### While an agent's tool runs
+
+An agent mode would add a pause the chat panel never has. Each call of an agent
+session resends the whole conversation. In one trace of GitHub Copilot's agents
+the median call carried 61,000 tokens, which here is 8 GB of cache, a seventh of
+the pool. Then the model calls a tool and the session waits. In that trace, 90
+percent of a call's prompt was already cached within a turn, but only 52 percent
+across turn boundaries, where the session waits for its user
+[@liu2026copilottraces].
+
+Suppose the test suite takes 30 seconds. InferCept (2024) priced the server's
+three choices [@abhyankar2024infercept]. Keeping the cache leaves a seventh of
+the pool idle for the pause. Dropping it costs about 2 s of prefill on return,
+twice the TTFT target and a stall for every stream in that step. Copying it to
+host memory costs the transfer twice: suppose the copy runs at 25 GB/s, about a
+third of a second each way. InferCept chose for each request by the GPU memory
+each option wastes over time, and reported 1.6 to 2 times the throughput of the
+systems it was compared with. For the team's test suite the copy wins.
+
+Copying becomes a hierarchy when evicted blocks go to slower tiers. One design
+routes everything through host memory (@gls-dram). A GPU block returns to the
+free pool once its host copy completes, storage and peer tiers fill from the
+host copy, and on reload GPU blocks are reserved only after the data is back in
+host memory, so a reload in flight holds no GPU capacity [@ozeri2026tieredkv].
+A reload pays off when moving the blocks up takes less time than recomputing
+them.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -447,52 +426,49 @@ the storage tier more than doubled throughput compared with the alternatives
 [@ozeri2026tieredkv]. NVIDIA Dynamo v1.5.0 deprecated its own KV Block Manager
 (KVBM), which v1.0.0 had enabled by default, and directs users to "the
 engine's native KV offloading for host and disk tiering"; removal was targeted
-for v1.6.0 [@nvidia2026dynamo150; @nvidia2026dynamo100]. v1.6.0 did not remove
-it. Dynamo v1.7.0 (24 November 2026) stopped building and shipping KVBM, kept its
+for v1.7.0 [@nvidia2026dynamo150; @nvidia2026dynamo100]. Dynamo v1.7.0
+(24 November 2026) stopped building and shipping KVBM, kept its
 source and `--connector kvbm` for the KVBM owners, and moved the prefill-decode
 connector for LMCache and FlexKV to `dynamo.vllm.pd_connector`
 [@nvidia2026dynamo170]. On AMD Instinct MI355X GPUs, AMD and Embedded LLM
-report (23 November 2026) that a MoRI UMBP KV pool on NVMe matched the
-throughput of a DRAM pool of the same size within 1% on Kimi-K3 under vLLM, in
-two sets of runs on different machines [@amd2026umbpnvme].
+report (23 November 2026) that a MoRI UMBP KV pool on NVMe, with a 64 GB DRAM
+write buffer in front, matched the throughput of a DRAM pool of the same size
+within 1% on Kimi-K3 under vLLM, in two sets of runs on two pairs of machines.
+Without the buffer, one run at 96 sessions fell 6.7% behind [@amd2026umbpnvme].
 :::
 
 ## Chunked prefill shares an iteration budget
 
-A long prefill can occupy an iteration long enough to widen inter-token gaps for
-active decodes. Sarathi-Serve splits a prefill into chunks and coalesces those
-chunks with decode work [@agrawal2024sarathi]. Here $\mathcal D$ denotes the
-selected decode requests, $d_i$ their scheduled decode positions, $\mathcal P_f$
-the selected prefill requests, $c_j$ their chunk sizes, and $K$ a profiled
-iteration token budget. A simplified constraint is
+Paging decides whether a prompt fits, not how long its prefill stalls everyone
+else. @sec-serving-problem showed an 8,000-token prompt stopping ten streams for
+about 150 ms. Sarathi-Serve (2024) splits a prefill into chunks and adds one
+chunk to each iteration beside the running decodes [@agrawal2024sarathi]. Each
+iteration has a token budget: every decode counts one token, and the chunk takes
+the rest.
 
-$$
-\sum_{i\in\mathcal D}d_i
-+
-\sum_{j\in\mathcal P_f}c_j
-\le K.
-$$
+Beside a hundred decodes the chunk is nearly free. By the bound of
+@sec-serving-problem, such a step waits about 20 ms on memory while its
+arithmetic takes 2, so a 1,000-token chunk fits inside the memory time. The
+8,000-token prompt prefills over eight steps of 20 to 22 ms, finishes after
+about 170 ms instead of 150, and no stream stalls. Beside ten decodes a step
+reads memory for only 6 ms, so every chunk lengthens it. Chunks of 512 tokens
+stretch steps to about 10 ms, and larger ones finish the long prompt sooner at
+the decodes' expense.
 
-Without multi-token decoding, the methods in @sec-faster-decoding that emit more
-than one token per model pass, $d_i$ is usually one. Token count is only a proxy
-for execution time: context length, kernels, phase mix, parallel layout, and
-hardware change the work per token.
+The cost moves elsewhere. The long prompt's first token comes later, each chunk
+rereads the cache of the chunks before it, and small chunks run less efficient
+kernels.
 
-Chunking bounds how much prefill work enters one plan; it does not remove all
-prefill-decode interference. Small chunks can add launches, repeated scheduling,
-and less efficient kernels. Decode-first policies can protect token cadence but
-starve new prefills and worsen time to first token. The scheduler therefore
-needs per-class queue age and latency measurements in addition to a target
-batch size.
+## When moving KV state pays for itself
 
-## Move KV state only when the data path earns its cost
-
-Prefill/decode disaggregation gives each phase its own device pool. It removes
-colocated kernel contention and uncouples some resource and parallelism choices,
-but a request cannot begin decoding until its KV state reaches the decode pool.
-Here $\tau_{\mathrm{fixed}}$ denotes setup and synchronization latency, $S$ the
-transferred KV payload in bytes, and $\beta$ the path's achieved bandwidth. The
-isolated transfer time obeys
+The other answer gives each phase its own devices. DistServe (2024) sized
+separate prefill and decode pools to TTFT and TPOT targets and reported serving
+7.4 times as many requests within them as the systems it compared
+[@zhong2024distserve]. Splitwise (2024) found in Azure's traces that decode
+underused the GPU's arithmetic, so it could run on cheaper hardware
+[@patel2024splitwise]. The price is a transfer before decoding starts. With
+$\tau_{\mathrm{fixed}}$ the setup and synchronization time, $S$ the bytes moved,
+and $\beta$ the bandwidth the path achieves,
 
 $$
 \tau_{\mathrm{transfer}}
@@ -500,37 +476,29 @@ $$
 \tau_{\mathrm{fixed}}+\frac{S}{\beta}.
 $$
 
-The bound uses achieved rather than advertised link bandwidth. End-to-end delay
-also includes source and destination queues, contention, retries, and
-backpressure. Transfer can overlap other work, but the consumer still needs a
-clear readiness and ownership protocol.
+The team needs two or three H100s at the morning peak. Suppose it splits them
+into a prefill pool and a decode pool joined by a link that achieves 50 GB/s. A
+typical prompt's 0.5 GB of cache then crosses in about 10 ms, small against the
+1 s TTFT target, and an agent call's 8 GB in about 160 ms, before queues and
+contention.
 
-DistServe optimizes separate prefill and decode resources under chosen
-attainment targets, the fraction of requests that must meet a limit on time to
-first token (TTFT) and on time per output token (TPOT) [@zhong2024distserve]. Mooncake extends the same state
-movement problem across GPU memory, CPU @gls-dram, SSD, and network links
-[@qin2024mooncake]. These systems demonstrate particular designs and measured
-workloads. They do not establish disaggregation or tiering as the universal
-choice.
+The transfer is also a new place to fail. The decode worker reserves blocks for
+a cache that may never arrive, and a failed transfer rolls them back like any
+failed plan. The router then sends the cache again, prefills again on the decode
+worker, or moves the request to a device that runs both phases. Mooncake, which
+serves the Kimi chatbot, turns this movement into a cluster-wide cache store
+that trades storage for prefill computation [@qin2024mooncake].
 
-Phase is one axis for placing work on separate devices; two other layouts
-divide the work of a single step. Tensor parallelism divides the KV cache by
-attention head, so a group with more devices than the model has KV heads holds
-duplicate copies, and a model whose attention stores one shared latent vector
-per token has a single head to split and replicates its whole cache across the
-group [@lee2026vllmdcp]. Decode context parallelism divides each sequence's
-cache by token position instead: every device scores the current query against
-its own slice, and a collective step in every attention layer merges the
-partial results into the exact attention output [@bhatia2025helix].
-Attention-FFN disaggregation divides each layer of a mixture-of-experts model,
-whose feed-forward blocks route each token to a few of many expert
-subnetworks, between an attention pool that holds the KV cache and an expert
-pool that holds the expert weights. Hidden states cross between the pools
-twice per layer, and the system pipelines micro-batches so that each pool
-computes while the other's results are in transit [@zhu2025megascaleinfer].
-Both layouts add a data path to every step, so the rule of this section
-applies to them: the memory saved or the better-matched parallelism must
-outweigh the added communication.
+Three other layouts divide a single step across devices, for models larger
+than the team's. Tensor parallelism splits the cache by attention head, so
+devices beyond the number of KV heads hold duplicates, and a latent-attention
+model, with one head to split, copies its whole cache to every device. Decode
+context parallelism splits the cache by token position instead and merges the
+devices' partial attention results [@lee2026vllmdcp; @bhatia2025helix].
+Attention-FFN disaggregation puts a mixture-of-experts model's attention, with
+the cache, on one pool and its expert feed-forward layers on another
+[@zhu2025megascaleinfer]. Each adds a data path to every step, which the memory
+or parallelism gained has to outweigh.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -544,11 +512,14 @@ replaced by a forced balanced cycle, which changes model outputs
 [@vllm2026afdplugin].
 :::
 
-Cache-aware routing also needs both locality and load. Here $Q_j$ denotes the
-predicted queue delay on worker $j$, $P_i$ the prompt length, $H_{ij}$ the
-compatible cached-prefix length, $C_{\mathrm{prefill}}(u;j)$ the predicted time
-to compute $u$ uncached tokens there, and $X_{ij}$ the transfer and routing
-overhead. One illustrative completion-time estimate is
+### Choosing a worker for each request
+
+With several workers, where a request goes decides how much of its prompt is
+already cached. Let $Q_j$ be the predicted queue delay on worker $j$, $P_i$ the
+prompt length, $H_{ij}$ the compatible prefix that worker $j$ holds,
+$C_{\mathrm{prefill}}(u;j)$ the time to compute $u$ uncached tokens there, and
+$X_{ij}$ the transfer and routing overhead. One estimate of request $i$'s
+completion on worker $j$ is
 
 $$
 \widehat C_{ij}
@@ -558,88 +529,59 @@ Q_j
 +X_{ij}.
 $$
 
-Choosing the lowest estimate is only a starting point. Capacity, fairness,
-fault domains, prediction error, and tenant isolation can override it.
+For an agent call of 61,000 tokens, a worker holding the first 55,000 prefills
+the rest in about 0.3 s, against 2 s on a cold worker, so up to about 1.7 s of
+extra queue there still pays. Sending whole sessions there piles load onto that
+worker, which the queue term catches.
 
-The same estimate can decide whether a request needs the prefill pool at all.
-When a decode worker already holds most of the prompt, $P_i-H_{ij}$ is small,
-and prefilling that suffix there can cost less than a remote prefill followed
-by a transfer; @sec-serving-problem describes routers that make this choice per
-request.
+The estimate leaves out the slowdown a prefill causes the worker's running
+decodes. With that cost added, it also decides whether a request needs the
+prefill pool at all. In a multi-turn session the decode worker still holds the
+last turn's cache, and
+prefilling only the new tokens there, an append-prefill, slows its other decodes
+about an order of magnitude less than a full prefill and skips a transfer. PPD
+(2026) makes this choice for each later turn. Its authors found that no fixed
+rule met every target at once, and their router cut later turns' time to first
+token by about 68 percent while keeping TPOT competitive [@li2026ppd]. Such a
+router turns the crossover into parameters, such as a limit on the uncached
+prompt length, and those need measuring on the real traffic.
+
+::: {.callout-note .dated}
+## As of November 2026
+
+NVIDIA Dynamo v1.0.0 (13 March 2026) made enforced disaggregation its router
+default: a request in a disaggregated deployment goes through a prefill worker
+unless the operator enables fallback to aggregated mode
+[@nvidia2026dynamo100]. Dynamo v1.5.0 (21 September 2026) added conditional
+disaggregation, which sends selected requests straight to a decode worker for
+local prefill and decode [@nvidia2026dynamo150]. Its documentation labels the
+feature experimental and off by default, and the page for v1.7.0
+(24 November 2026) still does [@nvidia2026conditionaldisagg170]. The default policy bypasses the
+prefill pool when the uncached prompt, the prompt minus the chosen decode
+worker's cached prefix, is under 2,048 tokens and under 70 percent of the full
+prompt; other policies add a prefill-load condition. The router needs KV-cache
+events from the decode workers, which the vLLM and TensorRT-LLM backends
+publish and the SGLang backend does not yet support
+[@nvidia2026conditionaldisagg; @nvidia2026conditionaldisagg170]. Dynamo v1.7.0
+also made the disaggregated router return a retryable HTTP 503, instead of
+forwarding a request to a decode-only worker, while prefill workers are being
+activated [@nvidia2026dynamo170].
+:::
 
 ::: {.callout-important}
 ## What's contested
 
-No allocation or placement policy dominates every workload. Small blocks bound
-tail waste more tightly but create more table entries. Prefix retention helps
-only when compatible reuse arrives before eviction. Recomputation can be
-faster than offload when the storage path is slow; offload can cost less when
-compute is scarce. Colocation avoids KV transfer, while disaggregation can
-isolate phase queues and size pools independently. Prompt and output
-distributions, offered load, service-level objectives (SLOs), parallelism,
-topology, and failure policy determine the crossover.
+Whether to separate prefill from decode is unsettled, and the evidence divides
+by workload. DistServe and Splitwise argue for separate pools, because decode
+leaves arithmetic idle and each pool can be sized and equipped for its own
+phase [@zhong2024distserve; @patel2024splitwise]. The Sarathi-Serve authors keep
+both phases on one device and bound their interference with chunks, reporting
+2.6 times vLLM's serving capacity for Mistral-7B on one A100 without moving any
+cache [@agrawal2024sarathi]. PPD's finding that no fixed rule met every target
+points to deciding per request [@li2026ppd]. For the team, prompts of a few
+thousand tokens leave room for either design, while agent calls of 61,000
+tokens make the 8 GB transfer the deciding term.
 :::
-
-## Verify the allocator and scheduler together
-
-Correctness tests should exercise more than successful completion:
-
-1. Cancel a request between reservation and commit; every reserved block must
-   return to the pool.
-2. Share a prefix across requests, finish them in different orders, and prove
-   that the block is reclaimed only after its final reference disappears.
-3. Inject execution and transfer failures; committed mappings must remain valid
-   and uncommitted mappings must roll back.
-4. Exhaust the pool; the configured eviction, preemption, deferral, rejection,
-   and fairness rules must occur explicitly rather than through a retry loop.
-5. Change model revision, adapter, position, modality, or tenant namespace; an
-   incompatible prefix must miss the cache.
-
-Under load, report four groups of measurements:
-
-- **Pool state:** free, reserved, committed, and uniquely referenced blocks;
-  tail waste; allocation failures; and high-water marks.
-- **Reuse and reclamation:** matched prefix tokens, hit and eviction rates,
-  reuse distance, recomputed tokens, offloaded bytes, and reload latency.
-- **Scheduling:** queue age by request class, prefill chunk sizes, decode batch
-  composition, preemptions, rejections, and fairness outcomes.
-- **Service result:** TTFT, inter-token gaps, TPOT, goodput (completed
-  requests that meet their latency objectives), acceptance rate (the share of
-  arriving requests admitted rather than rejected), KV transfer bytes and
-  latency, accelerator time, and cost.
-
-@sec-serving-problem gives the matched-load evaluation protocol. The additional
-requirement here is conservation: reconcile every scheduled token and every
-physical block from admission through release.
-
-::: {.callout-tip}
-## Constraint arrow
-
-The architecture in @sec-transformer-architecture fixes logical KV bytes per
-token through layer count, KV-head count, head dimension, and cache precision.
-The allocator and scheduler in this chapter determine how that state is
-allocated, shared, reclaimed, and moved. The decoding methods in
-@sec-faster-decoding change how many accepted tokens a model pass can produce,
-which changes the token plan and future block demand. The formats and kernels in
-@sec-quantization-kernels can reduce cache bytes or change attainable kernel
-performance. A memory policy must be remeasured when any of those lower-level
-facts change.
-:::
-
-## Payoff and boundary
-
-Block allocation gives the scheduler an exact feasibility test. Reference
-counts make prefix sharing safe. Pressure policies state which work may be
-discarded, moved, delayed, or refused. Chunk budgets control colocated phase
-interference, and transfer-time estimates show the cost of separating state
-from compute.
-
-These mechanisms are independently useful and often combined. The allocator
-preserves memory and ownership invariants, and the scheduler chooses among the
-plans that satisfy them according to the workload's latency, fairness,
-acceptance-rate, and cost contract. A design that mixes the two responsibilities
-can run fast under steady load and then break at the first cancellation, cache
-miss, burst, or exhausted block pool.
 
 ## Further reading
 
