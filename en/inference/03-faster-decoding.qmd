@@ -1,71 +1,60 @@
 # Faster Decoding {#sec-faster-decoding}
 
-The previous two chapters separated request timing from memory allocation. They
-also established a rule for execution: reserve the state required by a token
-plan before launching it. Faster decoding changes that plan. Instead of asking
-the target model, the model whose outputs the service returns, for exactly one
-new token, a proposer (often a smaller draft model) supplies several candidates
-and the target scores them together. One round of proposing and scoring is a
-cycle. A successful cycle can return more than one token, but it also consumes
-proposal time, verification work, and temporary KV state.
+@sec-serving-problem followed a platform team that serves an internal coding
+assistant from an open-weight model with the shape of Llama 3.1 8B on one 80 GB
+H100. A typical prompt is 4,000 tokens and a typical reply 300. That chapter
+found the decode step mostly waiting: to produce one token for one request, the
+H100 streams all 16 GB of weights from memory, about 5 ms, while the token's
+arithmetic takes 0.02 ms.
 
-This trade is attractive when target decoding is underutilizing the
-accelerator, as low-batch dense decoding often does when weight traffic,
-reading the model's weights from memory at every step, is the main cost. Other
-regimes shift that balance. Long contexts add KV traffic; model parallelism
-adds communication; and larger batches may make verification compute-bound.
-The proposal must therefore be judged as part of the measured serving regime.
+Suppose it is evening and one engineer asks for a change to a function. The
+reply is 300 tokens of code, so it streams for about 1.5 s, and the arithmetic
+units sit idle for more than 99 percent of that time. Running the model over
+five tokens at once would read the same 16 GB and add less than a tenth of a
+millisecond. The obstacle is that the five tokens are not known in advance,
+since each depends on the token before it.
 
-Two 2023 papers established exact versions of this idea, which leave the output
-distribution identical to the target model's own: speculative decoding by
-Leviathan, Kalman, and Matias [@leviathan2023fast], and speculative sampling by
-Chen and colleagues [@chen2023accelerating]. Later work changed where
-candidates come from and how they are arranged. Medusa and Hydra add draft
-heads, extra output layers on the target that predict tokens further ahead
-[@cai2024medusa; @ankner2024hydra]; the EAGLE family learns a feature or token
-drafter, a small model that drafts from the target's internal features
-[@li2024eagle; @li2024eagle2; @li2025eagle3]; lookahead decoding builds
-candidates through iteration [@fu2024lookahead]; multi-token prediction
-trains future-token modules with the model [@gloeckle2024multi]; and parallel
-drafters propose a whole block of tokens in one forward pass. A parallel
-drafter can be a small block diffusion model (@sec-nar-lm), which fills every
-masked position of a block together instead of one position after another
-[@chen2026dflash],
-or a semi-autoregressive design, which adds a light sequential module to a
-parallel backbone so that later positions can depend on earlier ones
-[@cheng2026dspark]. These are design choices, not stages in a required lineage.
+## Checking a guess in one pass
 
-## Verification can be parallel even when generation is sequential
+Suppose for now that the assistant always emits the most likely token, called
+greedy decoding, and that something cheap has guessed the next four tokens. The
+8B model, called the target since the service returns its outputs, can run over
+the last real token and the four guesses in one pass. A model scores the next
+token after every position it reads, though plain decoding keeps only the last
+score. Under the causal mask, which lets each position attend only to the
+positions before it, each score is the one the target would give had decoding
+reached that position. A guess that matches the target's most likely token
+there, after guesses that all did, is the token greedy decoding would have
+produced. The server keeps that run of matches and takes one more token from the
+target, at the first mismatch or after the last guess, so a pass emits between
+one and five tokens.
 
-Autoregressive generation still has a sequential dependency: token $i+1$
-depends on token $i$. A proposed suffix makes those dependencies available as
-inputs. Under a causal mask, which lets each position attend only to the
-positions before it, one target pass can then score every position in that
-suffix in parallel. The target still decides which tokens are emitted, and the
-proposal determines only which continuations the target checks.
+Mitchell Stern, Noam Shazeer, and Jakob Uszkoreit published this scheme in 2018
+as blockwise parallel decoding [@stern2018blockwise], with extra output layers
+trained to look several positions ahead making the guesses. Between late 2022
+and early 2023, two groups moved the guessing into a separate small model and
+extended the check to sampling. Yaniv Leviathan, Matan Kalman, and Yossi Matias
+called the method @gls-speculative-decoding [@leviathan2023fast], and Charlie
+Chen and colleagues called it speculative sampling [@chen2023accelerating].
 
-Here $\gamma$ is the length of a linear proposal, a single chain of candidate
-tokens. Define $A_k$ as the event that draft position $k$ is accepted after
-every earlier position was accepted, and let
+Suppose the team's model is Llama 3.1 8B itself, or a fine-tune that keeps its
+tokenizer, and the team picks Llama 3.2 1B as its draft model. It has 1.23
+billion parameters and the 8B model's tokenizer [@meta2024llamamodels], so its
+guesses are tokens the target can score, and a draft step reads its 2.5 GB of
+weights in about 0.8 ms. Drafting $\gamma$ tokens and verifying them in one
+target pass is a cycle, and the team starts with $\gamma=4$.
 
-$$
-s_k=\Pr(A_1\cap\cdots\cap A_k),\qquad s_0=1.
-$$
-
-If a cycle emits the accepted prefix plus one token from the target (a
-corrected token after a rejection, or a bonus token when every candidate is
-accepted), and no stop condition truncates that output, its token yield $Y$
-satisfies
+How many tokens does a cycle yield? Let $s_k$ be the probability that the first
+$k$ drafts are all accepted, with $s_0=1$. Draft $k$ adds a token exactly when
+it and every draft before it are accepted, and the target always adds one, so
+the yield $Y$ of a cycle that no stop condition cuts short satisfies
 
 $$
 \mathbb E[Y]=1+\sum_{k=1}^{\gamma}s_k.
 $$
 
-This expectation means that an aggregate accepted-token rate does not determine
-prefix survival. Early positions may be easier than later ones, and acceptance
-events may be correlated. Only under the additional assumption of a constant
-conditional acceptance probability $\alpha$ at every position does
-$s_k=\alpha^k$, giving
+If every draft is accepted with the same probability $\alpha$ once the earlier
+ones were, then $s_k=\alpha^k$ and
 
 $$
 \mathbb E[Y]
@@ -74,30 +63,36 @@ $$
 \qquad \alpha\ne1,
 $$
 
-with $\mathbb E[Y]=\gamma+1$ when $\alpha=1$. This is expected tokens per
-verification cycle, not a latency speedup. It says nothing yet about the time
-or memory spent on that cycle.
+with $\mathbb E[Y]=\gamma+1$ when $\alpha=1$. Suppose the team measures
+$\alpha=0.7$ on code, where the next token is often a bracket or a name already
+in the prompt, and $0.4$ on prose explanations. Four drafts then yield about 2.8
+tokens per cycle on code and 1.65 on prose. Changing the sampling setting or
+quantizing either model (@sec-quantization-kernels) moves both rates. Where
+acceptance changes with position, the geometric form at the average rate can
+miss either way, and in the runnable below it falls short.
 
-The runnable after @fig-faster-decoding-cycle measures that difference on a
-draft whose acceptance falls with depth.
+## Sampling without changing the distribution
 
+The assistant in fact samples its replies, with a temperature and top-$p$
+truncation that keeps only the most likely tokens, and then matching no longer
+defines a correct guess. If the target would write `for` six times in ten and
+`while` four, a draft that guessed `while` was neither right nor wrong.
+Leviathan's and Chen's rule accepts guesses at random so that every emitted
+token is distributed as the target would have sampled it.
 
-## Modified rejection sampling preserves the target distribution
-
-@gls-speculative-decoding is proposal-and-verification with a correction rule
-that leaves the target model's output distribution unchanged. Consider one
-position after applying the intended decoding policy, including temperature,
-logit constraints, and any top-$k$ or top-$p$ truncation, which keeps only the
-most likely tokens before sampling. Here $p$ denotes the target distribution,
-$q$ the proposal distribution, and $\mathcal V$ their common token space. A
-candidate $X\sim q$ is accepted with probability
+Take one position. Let $p$ be the target's distribution and $q$ the draft's,
+both after the full decoding policy, including temperature, truncation, and any
+grammar mask, over the token space $\mathcal V$. A drafted token $X\sim q$ is
+accepted with probability
 
 $$
 a(v)=\min\!\left(1,\frac{p(v)}{q(v)}\right).
 $$
 
-The denominator is defined for a sampled candidate because such a token has
-$q(v)>0$. On rejection, sample from the residual distribution
+A token the draft makes less likely than the target does is always kept, and a
+token it overrates is kept in proportion. On rejection, the target samples a
+correction from the residual distribution, the probability the draft left
+uncovered:
 
 $$
 Z=\sum_{u\in\mathcal V}[p(u)-q(u)]_+,
@@ -105,20 +100,22 @@ Z=\sum_{u\in\mathcal V}[p(u)-q(u)]_+,
 r(v)=\frac{[p(v)-q(v)]_+}{Z},
 $$
 
-where $[z]_+=\max(0,z)$. The rejection probability is $Z$. For any token $v$,
-the probability mass contributed by acceptance and correction is
+where $[z]_+=\max(0,z)$. A guess is rejected with probability
+$1-\sum_v\min(p(v),q(v))$, which equals $Z$ because $p$ and $q$ each sum to
+one, so for any token $v$ the mass from acceptance and correction together is
 
 $$
 q(v)a(v)+Zr(v)=\min(p(v),q(v))+[p(v)-q(v)]_+=p(v).
 $$
 
-If $Z=0$, the rejection probability is zero and the residual is never sampled.
-This one-position identity is applied left to right: stop at the first
-rejection, emit a corrected token, and discard the remaining proposal. If all
-$\gamma$ candidates are accepted, sample one bonus token from the target
-distribution at the next position. The target pass must therefore provide
-distributions for all candidate positions and for that bonus position
-[@leviathan2023fast; @chen2023accelerating].
+If $Z=0$, nothing is rejected and $r$ is never sampled. A cycle applies the
+rule left to right: it stops at the first rejection, emits the correction, and
+discards the later drafts. If all $\gamma$ drafts are accepted, it samples a
+bonus token from the target's distribution at the next position, so the target
+pass computes $\gamma+1$ distributions
+[@leviathan2023fast; @chen2023accelerating]. With the same $p$ and $q$ at every
+position, the acceptance probability $\sum_v\min(p(v),q(v))$ is the $\alpha$
+above.
 
 ```{figure}
 //| figure: speculative-sampling
@@ -126,19 +123,13 @@ distributions for all candidate positions and for that bonus position
 //| fig-cap: "One seeded run of 1,000 speculative-sampling cycles over a six-token vocabulary. The distributions are illustrative: every position has the same target $p$ and draft $q$, built so that the acceptance probability $\sum_v \min(p(v), q(v))$ equals $\alpha$ at every position. The first three cycles are shown one operation at a time, later cycles whole. For each draft position the strip shows the drafted token $x \sim q$, its $q(x)$ and $p(x)$ from one target pass, and the test that accepts it when the uniform draw $u$ (the tick) falls inside the shaded $a = \min(1, p(x)/q(x))$. The first rejection emits a correction from the residual $r$ and discards the later drafts; full acceptance emits a bonus token from $p$. The histogram compares the share of cycles that emit $Y$ tokens with $\alpha^{Y-1}(1-\alpha)$, or $\alpha^\gamma$ at $Y = \gamma + 1$, whose mean is $\mathbb E[Y]$. The token panel stacks the emitted tokens by source against $p$ and $q$."
 ```
 
-@fig-faster-decoding-cycle checks the identity at one position, with the same
-$p$ and $q$ at every position. The following runnable runs whole cycles on a
-bigram target, where $p$ depends on the previous token, with a draft whose blur
-`lam` grows with depth, so later draft positions are accepted less often. It
-emits 40,000 tokens twice, once with the residual $r$ and once with a plausible
-mistake that resamples a rejected position from $p$, and measures how far the
-emitted transition frequencies lie from $p$ in standard errors: the residual
-rule stays within sampling noise, and resampling from $p$ does not. It then
-checks the measured tokens per cycle against $\mathbb E[Y]=1+\sum_k s_k$,
-computed exactly from products of $\min(p,q_k)$ over the draft positions, and
-reports the IID estimate at the mean acceptance rate. Set every entry of `lam`
-to 0.5: acceptance no longer falls with depth, and the IID estimate meets the
-measurement.
+The runnable below runs whole cycles on a bigram target, where $p$ depends on
+the previous token, with a draft whose blur `lam` grows with depth. Over 40,000
+tokens it asserts that the residual rule stays within sampling noise of $p$ and
+that a plausible mistake, resampling a rejected position from $p$, does not. It
+then checks the measured yield against $\mathbb E[Y]=1+\sum_k s_k$ beside the
+geometric estimate, labeled IID in the cell. Set every entry of `lam` to 0.5
+and all three agree.
 
 :::: {.runnable}
 ```python
@@ -213,53 +204,71 @@ print(f"tokens per cycle: measured {measured:.3f}, exact {exact[starts].mean():.
 ```
 ::::
 
-"Exact" here means equal output distributions, not identical sampled token
-sequences for the same seed. Floating-point kernels, batching, and random-number
-consumption can change a particular realization. Exactness also requires the
-same sampling transformation and stopping policy on the distributions being
-compared: temperature, truncation, constraints, and token mapping cannot be
-silently different. EOS, stop sequences, and maximum length may shorten a
-cycle and suppress the bonus token.
+Exact here means equal distributions. Floating-point kernels, batching, and the
+order of random draws can still change a particular reply. The guarantee also
+covers only the $p$ it was computed on, so temperature, truncation, and stop
+rules have to match plain decoding's.
 
-Exact sampling is one output contract, a stated guarantee about what the
-service returns. Greedy verification is a separate deterministic contract for
-greedy decoding, which always takes the target's most likely token. It can
-accept the longest run that matches the target's greedy tokens and then take
-the target's first mismatch. Relaxed rules, such as a typical-acceptance mode
-that accepts any candidate the target rates as sufficiently likely,
-deliberately trade distribution equality for another quality or speed
-criterion. A system must label these contracts separately.
+A grammar mask (@sec-structured-long-context) also changes $p$. The rule stays
+exact with $p$ taken after the mask, which at each scored position follows the
+grammar through the guesses before it, so a forbidden guess has $p=0$ and is
+always rejected. The draft is masked the same way, or it wastes positions, and
+both grammar states return to the end of the accepted prefix on a rejection.
 
-## Proposal source, candidate topology, and acceptance policy are separate choices
+The rejection rule guarantees the target's distribution. Stern's check
+guarantees the target's greedy output, and only for greedy decoding. Relaxed
+rules, such as Medusa's typical acceptance, keep any candidate the target rates
+as likely enough and do not try to match the target's distribution
+[@cai2024medusa]. They accept more guesses, but a relaxed service can be tested
+only for quality, while the other two can be checked against plain decoding.
 
-Implementations make three independent choices: who proposes candidates, how
-candidates are arranged, and which rule authorizes output. A proposal mechanism
-does not by itself make sampling exact.
+## Where the guesses come from
 
-| Proposal source | Added artifact or state | Natural candidate shape | Important condition |
+Each source of guesses trades acceptance against drafting time and what the
+deployment holds.
+
+| Proposal source | What the deployment adds | Shape of the guesses | Condition |
 |---|---|---|---|
-| Separate autoregressive model [@leviathan2023fast; @chen2023accelerating] | Draft weights, draft KV, and draft scheduling | Linear suffix | Target and draft need compatible token spaces and sampling probabilities. |
-| Attached draft heads [@cai2024medusa; @ankner2024hydra] | Learned heads; Hydra conditions later heads on earlier candidates | Linear or tree | The training and acceptance recipe determines whether the result is exact, greedy, or relaxed. |
-| Feature or token drafter [@li2024eagle; @li2024eagle2; @li2025eagle3] | A learned module beside the target | Linear or dynamic tree | Target verification still determines which proposed tokens may be committed. |
-| Prompt lookup [@saxena2023prompt] | An index or search over repeated prompt and output spans | One or more retrieved suffixes | It helps only when the workload contains useful repetition; verification supplies the correctness contract. |
-| Lookahead decoding [@fu2024lookahead] | A Jacobi window, n-gram pool, and custom masks | Multiple n-gram continuations | It removes a learned drafter, not proposal compute or temporary state. |
-| Multi-token prediction module [@gloeckle2024multi; @deepseek2024deepseekv3] | Future-token heads trained with the base model | Linear or branched proposals | The training objective supplies candidates; it is not an acceptance theorem. |
-| Parallel block drafter [@chen2026dflash; @cheng2026dspark] | A small drafter conditioned on target features; DSpark adds a sequential module | Linear block from one forward pass | Positions drafted together do not see each other's sampled tokens, so acceptance falls along the block unless the drafter models those dependencies. |
+| Separate small model [@leviathan2023fast; @chen2023accelerating] | Draft weights, a draft KV cache, and draft scheduling | Chain | Shares the target's tokenizer |
+| Extra heads on the target [@stern2018blockwise; @cai2024medusa; @ankner2024hydra] | Trained output heads for later positions; Hydra conditions each head on the earlier guesses | Chain or tree | Trained for one target |
+| Feature drafter [@li2024eagle; @li2024eagle2; @li2025eagle3] | A small trained module that reads the target's internal features, the vectors its layers compute for each token | Chain or dynamic tree | Trained for one target |
+| The target's early layers [@elhoushi2024layerskip] | Nothing at serving time | Chain | The target was trained so that its early layers can already predict tokens |
+| Multi-token prediction modules [@gloeckle2024multi; @deepseek2024deepseekv3] | Future-token modules trained with the model | Chain | Exists only if the model was trained with them |
+| Prompt lookup [@saxena2023prompt] | A search over spans already in the prompt and output | One or more copied spans | Helps only where text repeats |
+| Lookahead decoding [@fu2024lookahead] | A Jacobi window, in which the target refines guesses for several future positions at once, and a pool of the n-grams it yields | Several n-gram continuations | Removes a trained drafter, not the proposal work or its temporary state |
+| @gls-parallel-block-drafter [@chen2026dflash; @cheng2026dspark] | A small drafter on the target's features; DSpark adds a light sequential module | A block from one pass | Positions drafted together do not see each other's tokens, so acceptance falls along the block unless the drafter models that |
 
-Which row fits depends on the deployment. A deployer may already have a
-compatible small model, while another model may ship with useful heads.
-Proposal quality can also change with domain, context length, sampling
-settings, and quantization. The proposal to prefer is the one that most reduces
-measured target-cycle cost for the actual workload.
+The 1B model costs the team memory, a second cache of 32 KiB per token beside
+the target's 128 KiB, and four draft steps per cycle. Heads, a feature drafter,
+or the target's early layers cost less, but each is trained for one target.
+Prompt lookup suits the assistant's edits, since a reply that changes a function
+repeats most of it: lookup finds the last few tokens in the prompt and proposes
+what followed them. On prose it rarely finds anything to copy. The 2026 parallel
+drafters shorten drafting itself by filling a whole block in one pass, DFlash
+with a small block diffusion model (@sec-nar-lm) [@chen2026dflash].
 
-### Linear chains and candidate trees spend work differently
+::: {.callout-tip}
+## Lower-layer constraint
 
-A linear suffix contains $\gamma$ candidate positions. If an early token is
-rejected, its later positions cannot be emitted in that cycle. A candidate tree
-carries several continuations, so one early rejection does not end every path
-in the cycle. A tree attention mask packs branches
-into one target operation while ensuring that each node attends only to its own
-ancestry.
+Whether a cheap, accurate drafter exists is decided in training. The 1B model
+can draft for the 8B because both use one tokenizer. Meta also pretrained it on
+the logits of Llama 3.1 8B and 70B, the scores those models give each possible
+next token [@meta2024llamamodels], which pulls $q$ toward $p$, and $\alpha$
+measures their overlap. Multi-token prediction modules are trained with the
+model: DeepSeek-V3 trained them as an extra objective and notes that kept
+modules can draft [@deepseek2024deepseekv3]. Without them, deployers train a
+drafter afterward or bring a second model.
+:::
+
+### Chains and trees
+
+A chain of four guesses ends at its first rejection. If the draft is torn
+between `for` and `while`, a tree carries both, so rejecting one branch can
+leave the other alive. SpecInfer (2023, ASPLOS 2024) arranged small models'
+guesses as a token tree that the target verifies in one pass
+[@miao2024specinfer]. A tree attention mask packs the branches into one
+operation and lets each node attend only to the context and its own ancestors.
+@fig-faster-decoding-tree draws a draft torn between `mat` and `sofa`.
 
 ```{figure}
 //| figure: candidate-tree
@@ -267,20 +276,20 @@ ancestry.
 //| fig-cap: "Greedy verification of a four-node linear chain and a six-node candidate tree that extend the same context, for a chosen target continuation; the tokens are illustrative. At each depth the verifier accepts the child whose token matches the target's and stops at the first depth with no match, where the target's token is emitted as a correction; reaching a leaf emits the target's next token as a bonus. The masks pack each proposal into one target pass: a node's row attends to the context and its own ancestors only, and nodes at the same depth share a position id. Every scored node costs verification work, including the ones discarded."
 ```
 
-The mask makes joint scoring possible; it does not make a verifier exact.
-Greedy tree search, distribution-preserving tree sampling, and relaxed tree
-acceptance are different algorithms. Tree width can improve the chance of
-finding a useful path, but every scored node, including those on branches that
-are later rejected, adds verification time and temporary KV.
+The figure checks greedily. Under sampling, SpecInfer tests a node's children
+one at a time with the rule above. After a rejection it replaces $p$ with the
+normalized residual before testing the next child, and if every child fails it
+samples from what remains, which its authors prove keeps the target's
+distribution [@miao2024specinfer]. Width has a price: every scored node costs
+verification time and temporary KV, including the discarded branches.
 
-## Speedup is a wall-clock measurement
+## When a cycle beats a step
 
-Here $t_1$ denotes the measured time for one baseline target decode step,
-$t_{\mathrm{propose}}(\gamma)$ the proposal time,
-$t_{\mathrm{verify}}(\gamma,m)$ the target time for a proposal containing
-$m$ scored candidate nodes, and $t_{\mathrm{reconcile}}$ the acceptance,
-synchronization, and state-management time. For a chain, $m=\gamma$. A useful
-first-order latency ratio is
+Let $t_1$ be the measured time of one plain decode step,
+$t_{\mathrm{propose}}(\gamma)$ the drafting time,
+$t_{\mathrm{verify}}(\gamma,m)$ the target pass over $m$ scored candidates
+($m=\gamma$ for a chain), and $t_{\mathrm{reconcile}}$ the time to accept,
+synchronize, and update state. The speedup in time per token is roughly
 
 $$
 S_{\mathrm{latency}}
@@ -291,35 +300,49 @@ S_{\mathrm{latency}}
  +t_{\mathrm{reconcile}}}.
 $$
 
-The denominator represents $t_{\mathrm{cycle}}$. In words, speculation improves
-average token time only when
+The denominator is the cycle time $t_{\mathrm{cycle}}$, so speculation pays only
+when
 
 $$
 \frac{t_{\mathrm{cycle}}}{\mathbb E[Y]}<t_1.
 $$
 
-Verification time grows with candidate positions, tree nodes, context length,
-KV traffic, batch composition, kernels, and communication. In a low-batch,
-weight-bandwidth-bound regime, that growth may be small enough that the saved
-target synchronizations lower average token time. At higher utilization,
-rejected candidate work can compete with other requests. Compute-bound
-operation can reduce the advantage; whether a given proposal still pays off
-then depends on proposal placement, overlap, kernels, and synchronization.
+The table applies it to the case with @sec-serving-problem's lower bounds,
+leaving out reconciliation. At the peak about 75 requests fit beside the draft's
+weights and cache, against 100 without it, and the draft's cache reads grow with
+the batch.
 
-Paper results demonstrate feasibility in their evaluated settings, not portable
-multipliers. Leviathan and colleagues reported twofold to threefold improvement
-on their T5 experiments [@leviathan2023fast], while EAGLE reported 2.7 to 3.5
-times lower latency on its evaluated LLaMA2-Chat configurations
-[@li2024eagle]. DFlash reported more than sixfold lossless acceleration across
-its evaluated models and tasks, and up to 2.5 times the speedup of EAGLE-3
-[@chen2026dflash]. Those numbers used different models, hardware, software,
-sampling settings, and baselines, so comparing them requires reproducing each
-configuration.
+| Time | Evening, 1 request | Peak, 75 requests |
+|---|---|---|
+| Plain decode step, $t_1$ | 5.0 ms | 16.5 ms |
+| Four draft steps | 3.1 ms | 14.7 ms |
+| Verifying pass | 5.0 ms | 16.5 ms |
+| Cycle | 8.1 ms | 31.2 ms |
+| Per token on code, 2.8 per cycle | 2.9 ms | 11.3 ms |
+| Per token on prose, 1.65 per cycle | 4.9 ms | 18.9 ms |
 
-Benchmark results raise the same question once their rules admit speculation.
-The reported throughput then depends on acceptance on the benchmark's own
-prompts, so a comparison has to state whether speculation was enabled and which
-proposal source it used.
+In the evening five positions read the same weights as one, so the verifying
+pass costs a plain step. On code the engineer's reply arrives 1.7 times as fast,
+in 0.9 s instead of 1.5. On prose the draft's time uses up the gain, and one
+draft per cycle would do better, 1.2 times as fast. The draft length belongs to
+the traffic, so the team measures each class under load (@sec-serving-stack).
+The draft step is the term to measure first, since launching each GPU operation
+weighs most in so short a step. At 2 ms, code would take about 6 percent less
+time per token than plain decoding, and prose more.
+
+Five positions cost one step only for a dense target. A mixture-of-experts
+target sends each token through a few of its many expert subnetworks
+(@sec-moe-ssm-hybrids), so five positions may need five sets. Serving one
+request at a time, Anish Saxena and colleagues measured verification 2 to 3
+times as long as a plain step and decoding with speculation up to 1.5 times as
+long as without, and their Cascade switches it off when it stops paying
+[@saxena2025cascade].
+
+Published speedups, from two to three times on Leviathan's T5 models
+[@leviathan2023fast] and 2.7 to 3.5 times for EAGLE on LLaMA2-Chat models
+[@li2024eagle] to more than six for DFlash [@chen2026dflash], come from other
+models, hardware, and baselines. A benchmark result has to say whether
+speculation was on and with which drafter.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -330,44 +353,56 @@ proposal source it used.
   [@mlcommons2026inferencev61]. The announcement does not list the benchmarks.
 :::
 
-## The scheduler must plan speculative work
+## At the morning peak
 
-The reserve, execute, and commit protocol from @sec-memory-scheduling applies
-directly. Before a cycle begins, the scheduler should reserve candidate
-positions and workspace. A linear proposal needs room for its candidate suffix;
-a tree needs room for all scored nodes. Admission must use that planned maximum,
-not the expected accepted length.
+Prose loses to plain decoding of the same 75 requests. Code gains, and its
+smaller batch costs nothing, since 75 slots at 11 ms a token finish more replies
+a second than 100 slots at 20 ms.
 
-After verification, commit target KV only for the accepted draft prefix and
-release every rejected tail or branch. Draft and target caches are separate
-namespaces: their tensors come from different models or modules and are not
-interchangeable. The corrected or bonus token becomes input to the next target
-cycle, where its own target KV is materialized. The scheduler must roll
-reservations back on cancellation or failure before the same blocks are
-offered elsewhere.
+What the peak cannot spare is arithmetic. Chunked prefill
+(@sec-memory-scheduling) fills the arithmetic a decode step leaves idle with
+pieces of new prompts, and @sec-serving-problem's estimate of 13 requests a
+second per H100 assumed that. A verifying pass for 75 requests spends about 7 of
+its 16.5 ms on arithmetic, and draft steps carry no target prompts, so in a
+second, cycles leave about a third of the idle arithmetic plain steps leave. The
+draft must also prefill every prompt, about 15 percent more arithmetic. Plain
+decoding already meets the 50 ms target at the peak, so speculation would take
+prompt intake the arrivals need and buy nothing the targets ask for.
 
-Different requests accept different prefix lengths, so the next batch is
-ragged: its requests sit at different sequence positions. The scheduler must
-preserve each request's positions, masks, stop state, and cache ownership while
-repacking work. Under memory pressure or rising concurrency, it may shorten
-$\gamma$, narrow a tree, select a cheaper proposal, or fall back to ordinary
-one-token decoding. No universal batch cutoff chooses among those policies.
+The scheduler therefore stops drafting for the whole batch as load rises, since
+a request that stopped alone would still wait through its batchmates' draft
+steps. Dropping the draft caches returns their memory, and the draft must reread
+each context before drafting resumes.
 
-A scheduler can instead make that choice for each request at every step, using
-the prefix survival $s_k$ defined at the start of this chapter. DSpark trains a
-small confidence head that predicts, for each draft position, the probability
-that its token survives verification given that every earlier position did; the
-running product of these estimates approximates $s_k$ [@cheng2026dspark]. The
-scheduler pools the candidate positions of all active requests, ranks them by
-estimated survival, and admits them to the verification batch while expected
-system throughput still rises. That throughput is the expected number of
-accepted tokens times the engine's profiled steps per second at the resulting
-batch size. At low load the rule admits long blocks; at high load it admits
-mostly early positions, whose survival is high, and leaves batch capacity to
-other requests. Exactness still holds under two conditions the paper states:
-verification uses the rejection rule above, and the decision to stop admitting
-a request's positions depends only on the prefix examined so far, not on the
-candidates after it.
+## What the scheduler holds for a cycle
+
+@sec-memory-scheduling allocates the KV cache in blocks as requests grow, and a
+cycle writes entries for positions it may throw away. Before a cycle starts, the
+scheduler reserves target cache for every position the pass will score: the
+previous cycle's correction or bonus token, which gets its entry now as this
+cycle's input, and the $\gamma$ guesses of a chain or every node of a tree. The
+pass writes keys and values for all of them before any guess is accepted. A
+chain of four for each of 75 requests reserves about 50 MB, and a 64-node tree
+about 640 MB. After verification the scheduler keeps the accepted entries and
+frees the rest, the draft drops its entries for rejected guesses and takes in
+the correction, and a cancel or failure returns the reserved blocks before
+another request gets them. Only committed entries may enter the prefix cache, or
+another request would reuse the keys and values of a rejected guess.
+
+Each pass also commits a different number of positions per request, and a lost
+count places the next pass's tokens at the wrong positions. Per-request counts
+allow per-request draft lengths, which DSpark sets at every step. Its drafter
+fills the block mostly in one pass, so a request's draft length changes how much
+the target verifies, not how many draft steps its batchmates wait through. A
+small confidence head predicts, for each draft position, the probability that it
+is accepted given that every earlier one was, and the running product estimates
+$s_k$. The scheduler admits all requests' candidate positions in order of that
+estimate and keeps the cut that maximizes expected accepted tokens times the
+steps per second the engine's profile gives at that batch size
+[@cheng2026dspark]. Since each admitted position makes a shared step costlier,
+the average draft shrinks as load rises. Exactness needs two conditions the
+paper states: verification uses the rejection rule above, and admission does not
+depend on future candidate tokens.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -388,95 +423,22 @@ candidates after it.
   [@nvidia2026trtllm130].
 :::
 
-## Choose from workload evidence
-
-A deployment decision starts with a contract and ends with a load test.
-
-1. **Fix the output contract.** Decide whether the service promises exact
-   sampling, greedy sequence equality, or a documented relaxed rule. Confirm
-   the target, tokenizer, vocabulary mapping, model revision, adapters,
-   sampling transforms, constraints, and stopping behavior. The sampling
-   transforms include top-$k$ and top-$p$.
-2. **Profile proposal budgets.** Sweep chain length or tree-node budget across
-   representative context lengths, output types, batch shapes, and sampling
-   settings. Include low-acceptance workloads rather than tuning only on the
-   easiest prompts.
-3. **Measure the whole cycle.** Record the accepted-prefix length distribution,
-   proposed, verified, accepted, corrected, and bonus tokens; target cycles per
-   output token; proposal, verification, and reconciliation time; and temporary
-   KV and workspace high-water marks.
-4. **Evaluate as a service.** Compare at matched admitted load and report TTFT,
-   TPOT, inter-token latency, end-to-end latency, output throughput, goodput,
-   rejection rate, cost, and energy. Inspect both medians and tails.
-5. **Keep a fallback.** Disable speculation when its predicted cost exceeds
-   baseline decoding, when capacity cannot be reserved, or when compatibility
-   checks fail. Record when and why fallback occurs.
-
-No single acceptance rate or paper speedup answers whether speculation helps a
-deployment. For example, two systems can accept the same fraction of candidates
-but place rejections at different positions, producing different
-$\mathbb E[Y]$. They can also have the same yield but different target
-verification times.
-
-### Correctness and failure tests
-
-Test the sampler and the memory protocol independently, then together.
-
-- On a tiny vocabulary, compare empirical output frequencies with the target
-  distribution for $p=q$, partial overlap, and disjoint support. Partial
-  overlap means that only part of the proposal's probability mass matches the
-  target. Force first rejection, later rejection, and full acceptance.
-- Compare greedy output token for token with baseline decoding. Exercise EOS,
-  stop sequences, and maximum length, including full acceptance at a boundary.
-- Repeat under temperature, top-$k$, top-$p$, grammar constraints, and logit
-  processors. Reject a tokenizer, adapter, or constraint mismatch before work
-  begins.
-- Batch requests with mixed accepted-prefix lengths. Verify positions, masks,
-  output order, and per-request random state after repacking.
-- Cross a cache-block boundary, reject a wide tree, cancel during verification,
-  and inject a target failure. Reconcile every reservation, committed block,
-  reference count, and released branch.
-- Compare numerical distributions within a stated tolerance across batch and
-  kernel configurations. Do not require bitwise-identical stochastic samples.
-- Drive acceptance low and memory pressure high. Confirm bounded queueing and
-  a clean return to baseline decoding.
-
 ::: {.callout-important}
 ## What's contested
 
-There is no universal best proposal source, tree shape, draft length, or batch
-cutoff. Exact stochastic sampling, exact greedy sequences, and quality-tolerant
-acceptance are also different product contracts. Cross-paper speedups are not
-comparable without the target and draft models, hardware, parallelism, batch,
-context, sampling policy, baseline, and load. The open operational question is
-where the full speculative cycle outperforms ordinary decoding for a particular
-service.
+Whether speculation pays at high load is unsettled. Ranajoy Sadhukhan and
+colleagues (MagicDec, 2024) find that it does once contexts are long, since
+cache reads then dominate a step and verification reads each request's cache
+once, however many positions it scores. On Llama 3.1 8B, a dense model,
+speedups appeared past about 4,000 tokens of context on eight A100s and grew
+with the batch, with drafts that read a sparse KV cache
+[@sadhukhan2024magicdec; @grattafiori2024llama]. The DSpark authors find that a
+static multi-token drafter loses aggregate throughput under high concurrency and
+speculate under load only with lengths set per request [@cheng2026dspark]. The
+case sits near MagicDec's threshold and needs its idle arithmetic for prefill.
+Each finding holds for its own target, context length, and load, so a service
+measures its own cycle.
 :::
-
-::: {.callout-tip}
-## Constraint arrow
-
-Faster decoding raises the useful tokens returned by some target cycles, while
-also widening the scheduler's temporary token plan. It composes with continuous
-batching, paged KV allocation, prefix reuse, and disaggregated serving only if
-their reservation and ownership rules include speculative state. A change in
-batching or memory policy changes the latency inequality, so reprofile the
-combination rather than multiplying isolated speedup factors.
-:::
-
-## Payoff and boundary
-
-Proposal-and-verification keeps generation autoregressive. It supplies
-candidate dependencies so the target can verify several positions in parallel,
-then commits only output authorized by an explicit acceptance contract. Its
-payoff is fewer expensive target cycles per output token; its price is proposal
-work, wider verification, temporary memory, and more complex reconciliation.
-
-The next chapter changes a complementary quantity. Quantization reduces the
-bytes used to represent model state, while fused kernels reduce data movement
-and launch overhead inside a cycle. Those changes can alter both baseline time
-and proposal acceptance, so faster decoding, quantization, and kernels should
-be measured together rather than treated as independent multipliers.
 
 ## Further reading
 
