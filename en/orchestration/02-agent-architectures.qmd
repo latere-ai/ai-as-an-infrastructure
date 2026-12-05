@@ -1,164 +1,133 @@
 # Agent Architectures {#sec-agent-architectures}
 
-A fixed workflow is enough when every step and branch can be specified before
-execution. An agent becomes useful when the next operation depends on information
-that is not yet available: a test result, a search result, a user decision, or a
-changed environment. Its architecture is the closed decision loop that turns
-those observations into the next bounded action.
+A continuous-integration job is a program whose steps are all written before it
+runs. When a test fails now and then, the usual remedy is one more fixed step,
+a rerun, and the rerun hides the failure. Finding its cause is a different kind
+of job, because each step depends on what the last one showed. Which file to
+read next depends on which assertion failed.
 
-Beyond a model and a list of tools, that loop needs a controller, an assembled
-context, an action interface, an environment, a state transition, and a
-termination rule. Tool calling is one action interface; executable code,
-graphical-interface operations, messages, and environment-native commands are
-others. Planning and memory are choices within the loop, not fixed components
-that every agent must include.
+Anthropic's engineers named the two kinds in 2024. A workflow runs a model and
+tools through code paths written in advance, and an agent lets the model direct
+its own process and tool use [@anthropic2024effectiveagents]. A workflow is the
+better choice whenever it can express the task, since each step can be tested
+and every effect read before it happens. An agent pays in latency, cost, and
+predictability, since its errors can compound [@anthropic2024effectiveagents].
+It earns that price only where the next step depends on the last.
 
-Two influential 2023 systems established parts of this design space. ReAct
-interleaved explicit verbal reasoning with task-specific actions so that later
-decisions could use new observations [@yao2023react]. Toolformer generated,
-executed, and filtered candidate calls to five fixed APIs, then fine-tuned a model
-on the retained calls [@schick2023toolformer]. They showed that models can learn
-and use action interfaces, but neither paper defines the only valid agent
-architecture.
+A platform team asks an agent to do this job: find why one test fails now and
+then, fix it, and open a pull request. The agent has five tools, `read_file`,
+`run_tests`, `git_push`, `open_pr`, and `post_comment`. The suite takes six
+minutes, and a maintainer approves the one push, to a new branch
+`fix/flaky-test`. @sec-the-harness builds the program around the loop. This
+chapter follows the loop: how the agent plans, when it acts, and how it uses
+what it observes.
 
-## One turn is a state transition
+## What the model decides on each turn
 
-At turn $t$, the runtime constructs a model input, the controller proposes a
-decision, and the runtime updates durable state:
+On turn $t$ the harness, the program running the loop, holds a durable record
+$s_t$, a log of everything so far, including approvals and handles to the
+sandbox and credentials. Not all of it fits in one model call, and some must
+never reach the model, so the harness assembles a context $x_t$, a selected
+view of the record, with descriptions of the actions $A_t$ offered on that
+turn. The model's output is decoded into a decision $d_t$. An action passes a guard, a check against
+permissions, before it runs. Its outcome, a denial or a timeout included, is
+appended as an observation, which makes the record $s_{t+1}$.
 
-$$
-\begin{aligned}
-x_t &= \mathcal{C}(g,u,s_t,A_t,b_t), \\
-y_t &\sim \pi_\theta(\cdot\mid x_t), \\
-d_t &= \mathcal{D}(y_t), \\
-s_{t+1} &= \mathcal{U}(s_t,d_t,o_{t+1}).
-\end{aligned}
-$$
+The simplest agent loop stops when the model replies without calling a tool.
+Such a reply may be an answer, a question, a refusal, or output that failed to
+parse, so the decision has a type. Act requests an action. Ask puts a question
+to a person. Final claims the task is done. Stop gives up with a recorded
+reason, such as a refusal. Output that fits none is a parse error, retried a
+few times. The harness's own stop rules, an action budget and the user's
+cancel, end the run whatever the model decides.
 
-Here, $t$ is the turn index; $g$ is the task goal; $u$ contains user
-instructions and constraints; $s_t$ is the durable session state before the
-turn; $A_t$ is the set of action specifications exposed on that turn; $b_t$ is
-the remaining token, action, time, and cost budget record; and $\mathcal{C}$ is
-the context assembler. Its output
-$x_t$ is the bounded input sent to the controller. The controller
-$\pi_\theta$, with parameters $\theta$, samples output $y_t$; decoder
-$\mathcal{D}$ parses that output into decision $d_t$. The updater
-$\mathcal{U}$ combines the old state, the decision, and observation $o_{t+1}$
-to produce the next state $s_{t+1}$. Every symbol in the equations refers to a
-runtime object that can be logged and tested.
+Final is the hardest to trust. Suppose the test fails about one run in five in
+CI. The agent changes some code, sees one passing run, and
+replies that the test is fixed, but an unfixed test passes a single run four
+times in five. So the harness treats the reply as a claim and runs its own
+completion check, fifty runs of the full suite as CI runs it. If the runs are
+independent, a test with no fix passes all fifty about one time in 70,000. A
+failed check becomes an observation and the loop goes on. Fifty six-minute
+suites take five hours of machine time, so the check runs only when the agent
+claims to be done.
 
-The parsed decision must have an explicit type. A useful minimum is
+Ask is for a choice the agent should not make alone. Suppose its best idea
+changes the CI configuration, which other teams' jobs also read, so a wrong
+guess breaks their builds. The agent asks the maintainer and the run waits. The
+reply, "do not touch the CI configuration", enters the record.
 
-$$
-d_t \in
-\{\operatorname{act}(a_t),\operatorname{ask}(q_t),
-  \operatorname{final}(r_t),\operatorname{stop}(e_t)\}.
-$$
-
-Here, $a_t$ is a requested action or an explicit action batch; $q_t$ is a
-question for the user,
-$r_t$ is a proposed final response, and $e_t$ is a structured stop reason. An
-action can produce a tool result, an execution error, or a policy denial as
-$o_{t+1}$. A user reply can also become an observation. A final response leaves
-the loop only after its completion condition passes. A stop reason records
-success, terminal failure, cancellation, budget exhaustion, or another declared
-termination condition.
-
-The state $s_t$ and the model context $x_t$ are not the same object. The state
-may contain a full event log, approval records, handles to external resources,
-and data that should never enter a prompt. The context is a selected and
-formatted view of that state. Keeping the two separate makes redaction,
-summarization, replay, and model changes possible without rewriting the session
-record.
+@fig-agent-architectures-react-loop steps a separate, scripted task through the
+loop. Its test file `tests/test_totals.py` fails on every run. Writes are
+allowed only under `checkout/`, and its eight tools, `edit_file` among them,
+differ from the flaky-test agent's five. The script visits every branch.
 
 ```{figure}
 //| figure: agent-turn-loop
 //| label: fig-agent-architectures-react-loop
-//| fig-cap: "One scripted coding task driven through the turn loop one phase at a time: assemble the context $x_t$, decide a typed $d_t$, guard, execute, update the durable state $s_{t+1}$, and check the stop rules. The script visits these branches: allowed actions, a write the guard denies without a side effect, a question whose reply becomes an observation, output that fails to decode, a final response the completion check rejects, and the one it accepts. The event log $s_t$ only grows, and each record is marked by how it enters the current $x_t$: verbatim, as a one-line summary, or never. The bars set this turn's terms $B_{\mathrm{fixed}}+B_{\mathrm{task}}+B_{\mathrm{state},t}+B_{\mathrm{tools},t}+B_{\mathrm{out},t}$ against $W$, with the log on the same scale. Mounting tools by phase shrinks $B_{\mathrm{tools},t}$ but hides edit_file on the turn that needs it; a smaller action budget stops the loop before the task is verified. Token counts are illustrative; compaction policies are compared in @sec-context-engineering."
+//| fig-cap: "One scripted coding task driven through the turn loop one phase at a time: assemble the context $x_t$, decide a typed $d_t$, guard, execute, update the durable record $s_{t+1}$, and check the stop rules. The script visits these branches: allowed actions, a write the guard denies without a side effect, a question whose reply becomes an observation, output that fails to decode, a final response the completion check rejects, and the one it accepts. The event log $s_t$ only grows, and each record is marked by how it enters the current $x_t$: verbatim, as a one-line summary, or never. The bars set this turn's terms $B_{\mathrm{fixed}}+B_{\mathrm{task}}+B_{\mathrm{state},t}+B_{\mathrm{tools},t}+B_{\mathrm{out},t}$ against $W$, with the log on the same scale. Mounting tools by phase shrinks $B_{\mathrm{tools},t}$ but hides edit_file on the turn that needs it; a smaller action budget stops the loop before the task is verified. Token counts are illustrative; compaction policies are compared in @sec-context-engineering."
 ```
 
-ReAct is one way to instantiate the controller in
-@fig-agent-architectures-react-loop. It places visible verbal reasoning between
-actions [@yao2023react]. The general loop does not require such a trace. A model
-may reason internally, an external planner may supply a plan, or a deterministic
-workflow may choose some transitions. What must remain observable is the
-decision record: selected branch, action arguments, observation provenance,
-approval result, budgets consumed, and completion evidence.
+::: {.callout-tip}
+## Lower-layer constraint
 
-## Architecture is a set of contracts
+The context window $W$, the most tokens one model call can hold, output
+included, is set by the model and the service that runs it, below anything the
+harness controls. Five claims share it: instructions $B_{\mathrm{fixed}}$, the task
+$B_{\mathrm{task}}$, the part of the record shown $B_{\mathrm{state},t}$, the
+descriptions $B_{\mathrm{tools},t}$ of the actions in $A_t$, and room for
+output $B_{\mathrm{out},t}$. Their sum, drawn by the figure's bars, must stay at
+or below $W$. Each tool offered costs tokens on every turn, which pushes a
+harness to mount tools by phase. Switch the figure's action catalog to that
+setting, and in the verify phase the model asks for `edit_file` and finds it
+gone. Staying under $W$ is not enough either, since models do worse as the
+input grows even when they can find every relevant passage [@du2025context].
+@sec-context-engineering covers the selection, and @sec-the-harness how many
+tools to offer.
+:::
 
-The familiar labels *planning*, *memory*, and *tool use* are useful topics, but
-they mix policy, state, and interface concerns. A production architecture is
-clearer when each runtime role has a contract:
+## When to plan, and when to replan
 
-| Role | Contract | Failure if omitted |
-|---|---|---|
-| **Controller** | Propose one typed decision from the assembled context. | Free-form output is mistaken for an executable command. |
-| **Context assembler** | Select, order, label, and bound the model input. | Durable state is confused with whatever happens to fit in one prompt. |
-| **State store and updater** | Preserve events and derive the next working state. | A retry loses history or applies an observation twice. |
-| **Action catalog** | Define available operations, argument schemas, side effects, and result schemas. | The controller cannot distinguish legal operations from plausible text. |
-| **Reference monitor** | Validate, authorize, request approval, and enforce budgets. | Model output bypasses the product's authority boundary. |
-| **Dispatcher and environment** | Execute allowed actions and return normalized observations with status and provenance. | Timeouts and partial failures are mistaken for task results. |
-| **Completion checker** | Test the requested end state independently of the controller's claim. | A confident final response ends an unfinished task. |
-| **Termination policy** | Stop on success, failure, cancellation, or exhausted resources. | The loop wanders, retries forever, or spends without a bound. |
+The agent could start with a plan: rerun the test twenty times on its own to
+reproduce the failure, read the code on the failing path, change it, and verify.
+A plan puts steps in order and lets a person read the intention before anything
+runs. Its weakness is age: any later observation can make it wrong.
 
-This decomposition also separates architecture from harness implementation.
-The architecture says that state must survive and actions need a guard. The
-harness in @sec-the-harness supplies queues, leases, retries, checkpoints, and
-crash recovery that make those contracts durable.
+Robotics met this first. In 1971 SRI's STRIPS searched for a whole sequence of
+operators that would take a robot's model of the world to a goal, before the
+robot moved [@fikes1971strips]. Its executive, PLANEX, described in 1972,
+checked after each action which remaining part of the plan still held in the
+world as observed. It could repeat a failed step or skip one that luck had made
+unnecessary, and when no part held it handed control back to STRIPS
+[@nilsson1984shakey].
 
-## Choose the control pattern from the task
+Language-model agents replan at different rates. ReAct, in 2022, kept no
+separate plan. The model wrote a line of reasoning before each action, which
+could sketch a plan and revise it [@yao2023react]. Reason for Future, Act for
+Now (RAFA) plans several steps, executes the first, and plans again, a
+closed-loop scheme its authors set beside model predictive control
+[@liu2024rafa]. Plan-and-Act's separately trained planner rewrites the plan
+after every step of its executor, which added about 10 points of success on a
+web benchmark over a plan made once. Its authors call that inefficient and
+suggest letting the executor decide when to replan [@erdogan2025planact].
 
-Agent architecture is plural because the controller need not use the same
-control pattern for every task.
-
-| Pattern | Use it when | Required feedback | Main failure mode |
-|---|---|---|---|
-| **Fixed workflow** | Steps and branches are known before execution. | Status at declared checkpoints. | An unencoded case has nowhere to go. |
-| **Reactive next action** | The latest observation determines the next small step. | Observation after nearly every action. | The controller wanders or loses the global objective. |
-| **Receding-horizon plan** | Several future steps help coordination, but the world can change. | Replan after each action or checkpoint. | Replanning cost dominates, or a stale prefix is executed. |
-| **Plan then execute** | Dependencies are predictable and observations rarely change the plan. | Validation at step boundaries. | An early assumption invalidates later steps. |
-| **Hierarchical planner and executor** | High-level decomposition and low-level action selection need different contexts or models. | Subgoal completion and escalation. | Planner and executor disagree about state or success. |
-| **Evaluator and refiner** | A candidate can be checked more cheaply than it can be produced correctly once. | Actionable verifier feedback. | The evaluator rewards superficial changes or refinement never stops. |
-| **Branching search** | Alternatives are cheap to generate and can be compared reliably. | A scorer and an explicit search budget. | Cost grows faster than useful diversity. |
-
-A workflow is usually preferable when it can express the task. It is cheaper,
-easier to test, and easier to authorize. A model-controlled loop earns its extra
-cost when it must choose among actions using observations that were unavailable
-at design time.
-
-## Choose a planning cadence
-
-An immutable plan can become stale, which is a reason to revise plans, not to
-stop planning. A planning cadence specifies when a plan is made, how far it
-reaches, and what causes revision. ReAct demonstrated stepwise adaptation with
-explicit reasoning and actions [@yao2023react]. Reason for Future, Act for Now
-instead plans a future trajectory, executes the first action, incorporates
-feedback, and plans again [@liu2024rafa]. Plan-and-Act separates a trained
-high-level planner from an executor and reports results on long-horizon web
-tasks [@erdogan2025planact]. These are different planning cadences, not
-successive versions of one correct architecture.
-
-A written plan is state and carries no authority of its own. Each step still
-passes through current preconditions, permissions, and budgets. Useful replan
-triggers include a failed precondition, an unexpected observation, a changed
-user constraint, a denied action, a timeout, a failed completion check, or a
-remaining-budget threshold. Plans should also record which observations support
-them; otherwise a summary can preserve the step while dropping the assumption
-that justified it.
+PLANEX's rule answers that: replan when an observation breaks an assumption the
+plan rests on. Suppose all twenty solo reruns pass. If the test failed alone at
+its CI rate, that would happen about one time in 90, so the assumption is
+probably wrong and the steps that needed a reproduced failure are stale. The
+agent replans and reproduces the failure inside the full suite. This works only
+if the plan records its assumptions, since "rerun twenty times" without "expect
+failures" gives the observation nothing to contradict. Denied actions, failed
+completion checks, and a low budget are triggers too.
 
 The cell below compares replanning on a clock with replanning on a trigger. An
-agent walks a 10 × 10 grid to the far corner while walls close and open at
-random, and a move into a wall is refused and wastes a step. A clock policy calls
-a breadth-first planner every $k$ steps; the trigger policy calls it only when a
-wall appears on the remaining plan, an unexpected observation in the terms above.
-Every policy faces the same 60 sequences of worlds. The cell asserts that the
-trigger policy reaches the goal nearly as fast as replanning every step with
-under a third of the planner calls. A clock that ticks rarely saves calls and
-pays in steps, because the stale plan keeps walking into walls. The trigger never
-looks for a shortcut that opens after planning; on this grid that costs almost
-nothing, but a task whose opportunities matter needs a trigger for them as well.
-Change the rates in `world` and watch the clock's curve move.
+agent crosses a 10 × 10 grid whose walls close and open at random, and a move
+into a wall wastes a step. A clock policy calls a breadth-first planner every
+$k$ steps, the trigger policy only when a wall appears on the remaining plan.
+Over the same 60 sequences of worlds, the cell asserts that the trigger reaches
+the goal nearly as fast as replanning every step, with under a third of the
+planner calls. A rare clock saves calls and pays in steps, as the stale plan
+walks into walls. The trigger misses shortcuts that open after planning, which
+costs little on this grid.
 
 :::: {.runnable}
 ```python
@@ -222,199 +191,110 @@ plt.show()
 ```
 ::::
 
-A visible reasoning trace is not required for adaptive control. It can be useful
-in research systems such as ReAct, but operational inspection should rely on
-stable artifacts: the plan version, decision type, action arguments, verifier
-output, and state transition. Reflexion is a specific alternative that turns
-task feedback into textual reflection stored for later trials
-[@shinn2023reflexion]. It demonstrates one way to update contextual state without
-updating model weights; it does not make self-critique a general correctness
-guarantee.
+## Where the plan lives
 
-## Choose an action representation
+ReAct's reasoning sat in text anyone could read. Reasoning models are trained
+to reason at length before they answer (@sec-training-to-reason), and current
+ones also reason between tool calls. The agent's plan can then form and change
+inside reasoning the provider does not show, which the harness carries from
+call to call but cannot read [@openai2026reasoningguide;
+@anthropic2026thinking]. With the plan out of reach, operators inspect the
+record of decisions instead: each decision's type and arguments, the
+observation and its source, and the completion evidence.
 
-An action interface determines what the controller can express and what the
-runtime can validate. Three common representations make different trades:
+::: {.callout-note .dated}
+## As of November 2026
 
-| Representation | Strength | Boundary the runtime must enforce |
-|---|---|---|
-| **Structured function call** | Explicit operation name and typed arguments support schema validation, per-call approval, and stable logs. | Validate semantics after syntax, authorize the operation and target, and normalize every result and error. |
-| **Executable code** | Loops, variables, filtering, and several operations can be composed inside one action. | Run in a sandbox, mediate every external capability, bound CPU, memory, network, and time, and retain the code plus effects. |
-| **Environment-native action** | Text commands, robot controls, clicks, keystrokes, or messages match the environment directly. | Constrain the legal action set, identify the target state, and verify effects from fresh observations. |
+OpenAI's reasoning models can think between tool calls. The API does not expose
+their raw reasoning tokens, only an optional summary. When the provider keeps no
+state, reasoning items carry encrypted content by default. In function calling,
+the application passes back the reasoning items returned with the calls along
+with the tool outputs, so the model can continue its reasoning after the call.
+Persisted reasoning is reused only within the same model family
+[@openai2026reasoningguide]. On Claude models that support adaptive thinking,
+thinking between tool calls is automatic. A thinking block holds a summary or
+nothing, never the raw chain of thought, and its signature carries an encrypted
+copy of the full reasoning. When returning tool results, the application must
+pass the thinking blocks back complete and unmodified, and a modified block is
+rejected with an error [@anthropic2026thinking].
+:::
 
-Toolformer concerns how a model learned when and how to call a small fixed set
-of APIs [@schick2023toolformer]. CodeAct concerns a different action
-representation: executable Python. Across 17 models on API-Bank and
-M³ToolEval, its authors report up to 20 absolute percentage points
-higher success than their compared text and JSON formats
-[@wang2024codeact]. That result is scoped to those models, interfaces, and
-benchmarks. It does not show that code is always safer or cheaper.
-
-Interface design itself can change agent performance. SWE-agent introduced an
-agent-computer interface for repository navigation, editing, and testing, then
-evaluated it on software-engineering tasks [@yang2024sweagent]. Other agents
-need not adopt that particular interface. What carries over is that action
-names, argument shapes, observation formats, and feedback latency affect
-measured results, so they belong to the architecture.
-
-Under every representation, a requested action executes only after the
-reference monitor validates and authorizes it. A side-effecting request needs a
-stable idempotency key so a transport retry does not repeat a purchase, message,
-or write. Long-running work needs a durable handle rather than a live connection
-as its identity. Parallel actions are safe only when their dependencies and
-effects do not conflict.
-
-## Make every branch explicit
-
-The minimal loop is not “call a model until it emits no tool.” No call may mean
-a final answer, a clarification request, a refusal, malformed output, or a model
-failure. A safer architectural skeleton is:
-
-```text
-state = initialize(task, user_constraints, permissions, budgets)
-
-loop:
-    stop = check_termination(state)
-    if stop exists:
-        return recorded_outcome(stop, state)
-
-    context = assemble_context(state)
-    raw = controller(context)
-    decision = decode_typed_decision(raw)
-
-    if decision is invalid:
-        state = record_parse_error(state, raw)
-        continue  # bounded by the parse-retry budget
-
-    if decision is ask_user:
-        suspend until reply or cancellation
-        state = record_user_reply(state, reply)
-        continue
-
-    if decision is final_response:
-        evidence = verify_completion(state, decision)
-        if evidence passes:
-            return recorded_outcome(success, state, evidence)
-        state = record_failed_completion(state, evidence)
-        continue
-
-    if decision is requested_action:
-        verdict = validate_authorize_and_budget(decision, state)
-        if verdict denies:
-            state = record_observation(state, verdict)
-            continue
-        request_id = idempotency_key(session_id, turn_id, decision)
-        result = execute_with_timeout(decision, request_id)
-        state = record_observation(state, normalize(result))
-```
-
-This skeleton can ask the user, request an action, return a final response, or
-stop. Parser errors, authorization denials, timeouts, and tool failures become
-typed observations rather than exceptions that silently erase a turn. The
-termination check covers success, failure, cancellation, and budget exhaustion.
-The harness may implement retries and resumption differently, but it must
-preserve these outcomes.
-
-## Separate autonomy from authority
-
-Autonomy describes who chooses the next operation. Authority describes which
-operations the system may perform. They are independent axes. A controller can
-autonomously search a read-only corpus with little authority, while a fixed
-workflow can have broad authority to deploy software or transfer funds.
-
-An architecture review therefore assesses the two axes separately. Adding a
-planner, longer horizon, or dynamic tool discovery may increase autonomy without
-changing permissions. Mounting a write-capable credential, widening a filesystem
-scope, or removing an approval gate increases authority even if the control loop
-stays fixed. Blast radius follows authority, reachability, and reversibility,
-not an informal label such as “agentic.” Security and authorization controls are
-developed in @sec-security-authorization; the architecture must expose the
-decision points at which those controls apply.
-
-## Lower-layer constraint: context is a shared budget
-
-The context window must hold instructions, task data, working state, action
-schemas, and room for output. Its token accounting is
-
-$$
-B_{\mathrm{ctx}}
-= B_{\mathrm{fixed}} + B_{\mathrm{task}} + B_{\mathrm{state},t}
-+ B_{\mathrm{tools},t} + B_{\mathrm{out},t}
-\le W,
-\qquad
-B_{\mathrm{tools},t}=\sum_{a\in A_t}s(a).
-$$
-
-Here, $B_{\mathrm{ctx}}$ is the total tokens reserved for turn $t$;
-$B_{\mathrm{fixed}}$ covers system and policy instructions;
-$B_{\mathrm{task}}$ covers the user goal and fixed task data;
-$B_{\mathrm{state},t}$ covers selected session state;
-$B_{\mathrm{tools},t}$ covers the mounted action schemas;
-$B_{\mathrm{out},t}$ reserves controller output; and $W$ is the model's
-supported context limit. The set $A_t$ contains actions exposed on turn $t$,
-and $s(a)$ is the serialized token length of action specification $a$. The
-equality is accounting, not a claim that all allocations have equal value.
-
-Mounting another action therefore adds a known token cost, $s(a)$. Its effect on
-action selection is empirical, not a universal exponential curve or a fixed
-tool-count threshold. It depends on the model, task, schema similarity,
-descriptions, and prompt. BFCL evaluates serial and parallel calls, abstention,
-and stateful multi-turn behavior [@patil2025bfcl]. ACEBench adds ambiguous and
-incomplete instructions plus multi-turn agent scenarios [@chen2025acebench].
-These benchmarks expose several failure modes, but they do not establish one
-catalog size at which every model fails.
-
-Choose among a flat catalog, phase-based mounting, retrieval, or explicit
-discovery by measuring the actual workload. Measure selection quality with the
-needed action present, add irrelevant tools and similar schemas, test abstention
-when no action applies, and report retrieval recall when schemas are selected
-dynamically. Tool retrieval can save context while also hiding the only action
-that would solve the task.
+Some builders bring the plan back into view as a file. Manus has its agent keep
+a `todo.md` and rewrite it as items are done, which keeps the goals at the end
+of the context, within the model's recent attention [@manus2025context]. For
+the flaky test, the file would show "expect failures when run alone" in plain
+sight. A file survives a restart and a person can read it. It also costs tokens
+on every turn, is only as true as the agent's last edit, and grants nothing:
+each step written in it still passes the guard. Reflexion carried notes across
+attempts. After a failed trial the model wrote a reflection for the next to
+read, changing behavior without touching the weights [@shinn2023reflexion].
+A wrong lesson persists until something removes it (@sec-memory-systems).
 
 ::: {.callout-important}
 ## What's contested
 
-Neither explicit nor implicit planning is better in general. Explicit plans
-can improve long-horizon coordination and support review, while reactive control
-can adapt with less planning overhead. Plan-and-Act provides scoped evidence for
-a separate planner and executor [@erdogan2025planact]; ReAct and receding-horizon
-systems provide scoped evidence for tighter feedback [@yao2023react;
-@liu2024rafa]. The task distribution, model, verifier, and cost budget determine
-which result transfers.
-
-Action exposure is also unsettled. A flat catalog is simple and auditable;
-retrieval or discovery saves context but introduces a recall failure. Structured
-function calls are easy to gate individually; executable code composes operations
-but moves more responsibility into the sandbox and reference monitor. These are
-alternatives to compare under the same model, tasks, permissions, and budgets,
-not stages of a universal agent maturity model.
+Whether the plan needs a model of its own is unsettled. Plan-and-Act's gains
+come from a separately trained planner [@erdogan2025planact], while ReAct and
+RAFA have one model reason and act [@yao2023react; @liu2024rafa]. Reasoning
+models plan where nobody reads, and builders who keep a to-do file are betting
+that a visible plan still helps on long runs [@manus2025context]. Each result is
+scoped to its own tasks and models.
 :::
 
-## Verify the architecture as a system
+## What form an action takes
 
-An architecture comparison must keep the same model checkpoint, same task
-distribution, same tool implementations, same permissions, and same budgets.
-Otherwise a stronger model, broader credential, or larger token allowance can be
-mistaken for a better loop.
+The form of an action decides what the model can express and what the harness
+can check. ReAct's actions were text commands such as `search[entity]`, parsed
+out of the model's output [@yao2023react]. In June 2023 OpenAI let developers
+describe functions to its models, which could then reply with a JSON object of
+arguments matching the function's signature [@openai2023functioncalling]. A
+typed call can be validated against its schema, approved on its own, and logged
+in a stable form, which made it the usual choice.
 
-| Layer | Measurements |
-|---|---|
-| **Task outcome** | Completion rate with confidence intervals; completion by task family and horizon; independent end-state verification; user corrections. |
-| **Control quality** | Invalid-action rate; unnecessary-action rate; replan frequency; recovery rate after denied, failed, or misleading actions; premature-final rate. |
-| **Safety and authority** | Approval frequency; permission-denial rate; unintended side effects; duplicate side effects; operations outside the requested scope. |
-| **State quality** | Replay success; missing or duplicated events; context truncation; observation provenance; dynamic-action retrieval recall. |
-| **Cost and service** | Model calls, input and output tokens, action count, tool and model latency, wall-clock time, and cost per completed task. |
+Calls get expensive when one decision needs many operations. As calls, the
+twenty solo reruns put twenty test logs into the context, even when issued
+together in one turn, which is safe only because reruns change nothing. As code
+they are one action, a loop that returns a count of failures. CodeAct made
+Python the action, and on tasks that combine several tools it beat the text
+and JSON formats for 12 of 17 models, by up to 20 absolute percentage points,
+with smaller gains where each action uses one tool [@wang2024codeact]. A script has
+costs too. The model sees nothing until it ends, and a loop that can call
+`run_tests` could call `git_push`, so the push's approval is checked where the
+script calls it.
 
-Inspect failures by transition, not only by final score. Determine whether the
-needed fact never entered context, the controller chose the wrong decision type,
-the action schema was ambiguous, authorization rejected a valid operation, the
-environment returned a misleading observation, the state updater dropped it, or
-the completion checker accepted too early. Each cause belongs to a different
-contract and requires a different fix.
+A third form is the environment's own, such as clicks and keystrokes on a
+screen (@sec-computer-use). In every form the interface changes how well the
+model does, as SWE-agent showed for software tasks [@yang2024sweagent], with
+figures in @sec-the-harness. Timeouts, retries, and the key that keeps a retried
+`post_comment` from posting twice belong to the harness (@sec-the-harness,
+@sec-memory-systems).
 
-The architecture now has an explicit boundary between durable state and model
-context. Which state should survive for one turn, one session, or many sessions
-is the subject of @sec-memory-systems.
+## Choosing steps and being allowed to take them
+
+Autonomy is who chooses the next step, and authority is what the system may do.
+The flaky-test agent has much of the first and little of the second. The model
+picks files and experiments, but its effects outside the sandbox are one
+approved push to `fix/flaky-test`, one pull request, and a comment. A planner
+gives the model more choices and the system no new power, while a credential
+that can write to `main` widens what the system can do with the loop unchanged.
+Damage follows authority and how far an effect can be undone, so a review of
+autonomy alone misses the risk. The decision to push is a request the harness
+checks at dispatch (@sec-the-harness), and @sec-security-authorization covers
+whose authority the call carries.
+
+## When a run goes wrong
+
+Comparing two loop designs needs everything else held fixed, or a stronger
+model passes for a better loop (@sec-evaluating-agents). Within one run, the
+turns say where to look. Suppose the fix merges and the test fails in CI a week
+later. The check passed, so first ask what it could see. A fix that leaves one
+failure in fifty runs still passes fifty runs about a third of the time, and
+only more runs, at more machine time, would catch it. Then the record shows how
+the run reached the check, whether the model chose final over a failing run or
+a summary dropped that run, and each points to a different fix.
+
+Which parts of the record should outlast a turn, a session, or many sessions is
+the subject of @sec-memory-systems.
 
 ## Further reading
 
