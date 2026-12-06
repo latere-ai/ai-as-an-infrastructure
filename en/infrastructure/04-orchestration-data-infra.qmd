@@ -1,57 +1,10 @@
 # Orchestration and Data Infrastructure {#sec-orchestration-data-infra}
 
-A distributed training program becomes a run when an operational system can
-start it, identify its state, recover it, and prove what it consumed. The
-**control plane** holds the desired run and reconciles it with the observed run.
-The **data plane** supplies identified training examples under a declared order
-and mixture contract. Checkpointing joins them: it commits model state and data
-progress at one logical boundary so recovery does not combine incompatible
-histories. The practical questions are how often to save, how data order and
-coverage are defined, what survives a restart, and how operators distinguish a
-slow step from a damaged run.
+In one step of the Llama 3 405B run, the 16,384 H100s hold 128 copies of the model, and each copy reads 16 of the step's 2,048 sequences. The step lasts about six seconds and ends in a collective that waits for every GPU (@sec-accelerators-networking). The job is stopped and restarted every few hours (@sec-machine-breaks). This chapter asks what must be written down, and when, so that a stop at any moment resumes with the same weights, the same optimizer state, and the same next batch.
 
-These mechanisms have separate histories. Young derived a first-order
-checkpoint-interval approximation in 1974, long before accelerator training
-[@young1974first]. Cluster managers such as Borg, Omega, and Kubernetes later
-made desired-state reconciliation a standard control-plane pattern
-[@burns2016borg]. Machine-learning input runtimes such as tf.data then treated
-loading, transformation, parallelism, buffering, and iterator recovery as one
-dataflow problem [@murray2021tfdata]. Modern training infrastructure combines
-those ideas, but each run must still declare its own semantics and failure
-budget.
+## The run as a record a controller reconciles
 
-This chapter specifies how checkpointing, the data plane, and observability fit
-inside an orchestration protocol with explicit identities, state transitions,
-commit rules, and recovery objectives.
-The parallel algorithms being controlled come from @sec-training-at-scale; the
-accelerators and interconnect are described in @sec-accelerators-networking;
-compiler and kernel artifacts come from @sec-compilers-kernels; and source
-selection and mixture design begin in @sec-data-curation.
-
-## A run is a reconciled state machine
-
-The durable input to orchestration is an **immutable run specification**, not a
-shell command remembered by one scheduler process. It should bind at least:
-
-| Contract area | Required identity or policy |
-|---|---|
-| Program | Source revision, container digest, entry point, dependency and compiler versions |
-| Training | Model configuration, optimizer and schedules, precision policy, seeds, global batch, stopping rule |
-| Data | Dataset manifest, tokenizer version, mixture policy, transforms, packing policy, access policy |
-| Resources | Accelerator type and count, fixed world size or elasticity range, roles, topology and placement constraint |
-| Recovery | Checkpoint schema, cadence, retention, retry classes, recovery point and recovery time objectives |
-| Outputs | Artifact namespace, evaluation policy, publication gate, owner, budget and cancellation authority |
-
-The control plane keeps a **durable run record** beside this specification. The
-record contains the current run generation, state, admission decision, worker
-membership, last progress heartbeat, latest committed checkpoint, data cursor,
-failure history, and terminal result. A controller repeatedly compares the
-desired run with the observed run and attempts to **reconcile** the difference.
-Retries are safe only when controller effects are idempotent or guarded by a
-unique operation identifier.
-
-@fig-orchestration-control-loop shows the state machine. “Running” means that
-membership, health, and progress invariants hold for the current generation.
+A command line remembered by one scheduler process disappears with that process. So the durable input is an immutable run specification: the code revision and container digest, the model and optimizer configuration, the dataset manifest and mixture policy, the world size or the range it may take, and the recovery policy. Beside it the control plane keeps a run record with the current run generation, state, worker membership, and the latest committed checkpoint. The data cursor lives inside that checkpoint, so the two can never disagree. A controller compares the desired run with the observed one and acts on the difference. The cluster managers Borg, Omega, and Kubernetes made this loop the usual shape of a control plane [@burns2016borg].
 
 ```{figure}
 //| figure: run-lifecycle
@@ -59,87 +12,25 @@ membership, health, and progress invariants hold for the current generation.
 //| fig-cap: "One run reconciled through the control plane's state machine, one transition per step. The immutable run spec creates the durable run record; the controller moves the run through Pending, Starting (admission, preflight, rendezvous), and Running, loops through Checkpointing or Recovering, and ends in a terminal state. Any live state inside the dashed region can be canceled. The record's generation is the fencing token: admission and each recovery advance it, cancellation revokes it, and a write carrying an older token is rejected. The scenarios are illustrative sequences of these transitions, not measurements."
 ```
 
-### Leases are not enough without fencing
+Every write to shared state carries the run generation, and a metadata service or a conditional write at the store accepts it only if it equals the record's current value. A rank that froze, was replaced, and woke up later is refused (the fencing token of @sec-the-harness). That covers checkpoint shards, progress updates, and final artifacts. Cancel records the terminal state and revokes the generation before it asks workers to stop, so cleanup can be retried.
 
-A worker may pause, lose its lease, and later resume after a replacement has
-started. Stopping its heartbeat does not stop its process. Every effect that can
-mutate shared state therefore carries a monotonically increasing **fencing
-token**, usually the run generation. Checkpoint publication, progress updates,
-and final artifact writes are accepted only when the token equals the generation
-in the durable run record. A stale worker can still compute, but its writes are
-rejected.
+The specification also chooses a membership contract. With a fixed world size, a lost member is a group failure, and the controller replaces capacity, rebuilds a group of the same size, and restores a checkpoint. An elastic range allows a different size, but only if sharding, optimizer state, batch semantics, data assignment, and schedules all support it. Even elastic launchers do not hot-swap one rank into a live collective. TorchElastic stops the surviving workers, forms a new group, and loads committed state [@pytorch2026elastic]. Because rank changes across that rendezvous, sample ownership and checkpoint keys use logical identifiers. 
 
-The same rule applies to cancellation. The controller first records a canceled
-terminal state and advances or revokes the generation, then asks workers to
-stop. Cleanup can be retried because outputs are generation-scoped and garbage
-collection ignores committed artifacts.
+The scheduler admits the whole worker group at once (gang scheduling, @sec-training-stack) [@gu2019tiresias; @kueue2026gang].
 
-## Scheduling and worker membership are separate contracts
+## What a checkpoint holds
 
-Synchronous training commonly benefits from **gang scheduling**: the scheduler
-admits the resources for a worker group together so a partial allocation does
-not sit idle waiting for the rest. Gang scheduling is an admission policy, not a
-property of a collective. Once launched, a collective blocks because every
-member of its process group must issue compatible operations. Topology-aware
-placement adds another condition: enough devices may be free in aggregate while
-no valid placement fits the required local or scale-up domain
-[@gu2019tiresias; @kueue2026gang].
+A file of weights is enough to serve a model and too little to continue training, because the next update depends on everything that shaped the last one. A recoverable checkpoint holds the numerical state, which is the weights, any FP32 master copy, and the optimizer's moments and counters. It holds the schedule position: the global step, the tokens consumed, and where the learning rate stands. It holds the loss scaler and any low-precision scale history, since a different scale changes the next update. It holds the random-number generator state on every device, since a restart without it draws different dropout masks and diverges from the run it continues.
 
-The run specification must choose a membership contract:
+It also holds the data state, meaning dataset identity, cursor, shuffle and mixture counters, and any packer residue. Last come the logical name, shape, and sharding of every tensor, so a different layout can read the files, and provenance, meaning the generation, the code and data digests, and the format version.
 
-- A **fixed world size** keeps the number of worker processes constant and
-  treats any lost member as a group failure. The controller aborts
-  communication, replaces or requeues capacity, rebuilds the same-sized group,
-  and restores a checkpoint.
-- An **elastic range** permits a membership change, but only if model sharding,
-  optimizer state, global-batch semantics, data assignment, and schedules all
-  support the new size.
-- Role-specific or local repair is a separate system capability. It must state
-  which communicator and state can be rebuilt without restarting the rest.
+Take the size of the numerical state for the case. The 16 bytes per parameter of @sec-training-at-scale, less the 2-byte gradient that a checkpoint does not save, come to 14 bytes. For 405 billion parameters that is about 5.7 TB, against 0.8 TB for the BF16 weights a server needs. Spread across 16,384 ranks it is about 350 MB each, which sits inside the report's range of 1 MB to 4 GB of state per GPU [@grattafiori2024llama].
 
-For example, TorchElastic stops all surviving workers after a worker failure or
-membership change and forms a new group; it does not hot-swap one rank into a
-live collective. The system must restart the worker group, rendezvous again,
-and restore committed state. Rank is not a stable identity across that
-rendezvous, and an elastic world-size change can assign both a new rank and a
-new world size [@pytorch2026elastic]. Stable sample ownership, checkpoint keys,
-and output identity must therefore use logical identifiers rather than a rank
-number alone.
+The cleanest moment to save is after an optimizer step has committed and before the next one consumes data. At that step boundary no partial gradient exists. A save in the middle of a step would also have to hold each replica's accumulated gradients, its position among 16 micro-batches, and every pipeline stage's in-flight work. Sharding changes where the bytes live and leaves the rule alone. Each rank may write only its part, but all parts must describe one generation and one step. PyTorch Distributed Checkpoint coordinates that and can load supported sharded tensors into a different layout, while state it does not know about needs its own save and restore code [@pytorch2026dcp].
 
-## A checkpoint is a distributed commit
+### Why the manifest goes last
 
-A parameter file is useful for inference, but it is not necessarily a training
-checkpoint. A recoverable checkpoint captures every state variable that changes
-future updates:
-
-| State family | Examples |
-|---|---|
-| Numerical state | Model parameters, master or exponential-moving-average weights when used, optimizer state and counters |
-| Schedule state | Global step, consumed tokens, learning-rate and weight-decay schedule position |
-| Precision state | Gradient scaler, FP8 scaling history, skipped-update counters |
-| Random state | Python, host framework, and per-device random-number generator state |
-| Data state | Dataset ID, committed data cursor, shuffle and mixture state, packer residuals, per-source counters |
-| Distribution state | Logical tensor names, shapes, dtypes, sharding metadata, parallelism and supported resharding schema |
-| Provenance | Run generation, code and configuration digests, tokenizer and data manifests, checkpoint-format version |
-
-The cleanest snapshot boundary is after a global optimizer step has committed
-and before the next step consumes data. At that **step boundary**, no partial
-gradient accumulation remains. If a system saves mid-step, it must also persist
-the accumulated gradients, microbatch cursor, pipeline state, and any pending
-collective semantics.
-
-Sharding changes where bytes live, not the consistency rule. Each rank or
-storage worker may write part of the state, but all parts must describe one
-checkpoint generation and one logical step. PyTorch Distributed Checkpoint, for
-example, coordinates distributed state and can load supported sharded tensors
-into a different layout; custom state still has to supply its own compatible
-save and restore contract [@pytorch2026dcp].
-
-### Publish the manifest last
-
-@fig-orchestration-checkpoint-commit gives a storage-independent commit
-protocol. The word “atomic” refers to checkpoint visibility: a reader sees the
-previous complete generation or the new complete generation, never a mixture.
+Suppose rank 3,071 dies while the others are writing. The directory now holds 16,383 shard files for step k, and a restart that treats a directory listing as proof of completeness loads half a model. Chandy and Lamport showed in 1985 that locally plausible pieces of a distributed state do not add up to a valid global one unless all pieces describe the same cut [@chandy1985distributed]. The step boundary gives every rank the same cut. The manifest, written last, says that the pieces of that cut are all present, and @fig-orchestration-checkpoint-commit gives the order.
 
 ```{dot}
 //| label: fig-orchestration-checkpoint-commit
@@ -147,361 +38,105 @@ previous complete generation or the new complete generation, never a mixture.
 digraph {
   bgcolor="transparent";
   rankdir=TB;
-  nodesep=0.35; ranksep=0.42;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9,
-        color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
+  nodesep=0.12; ranksep=0.17;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, margin="0.07,0.045", color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1"];
+  edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280", arrowsize=0.55];
 
-  boundary [label="optimizer-step boundary\ngeneration g, step k"];
-  stage [label="stage immutable local state"];
-  write [label="write each temporary shard\nbytes + checksum"];
+  boundary [label="step boundary\ngeneration g, step k"];
+  stage [label="stage immutable\nlocal state"];
+  write [label="write temporary shards\nbytes + checksum"];
   verify [label="verify all expected shards\nkeys + sizes + checksums"];
-  commit [label="publish manifest + commit record last\nconditional on fencing token", color="#3b82f6", fontcolor="#3b82f6"];
+  commit [label="publish manifest\nand commit record last\nonly if token is current", color="#3b82f6", fontcolor="#3b82f6"];
   restore [label="eligible for restore"];
-  partial [label="incomplete checkpoint\nignore; later garbage collection"];
+  partial [label="incomplete\nignore, then collect"];
 
   boundary -> stage -> write -> verify -> commit -> restore;
   write -> partial [label="failure"];
-  verify -> partial [label="missing / invalid"];
+  verify -> partial [label="missing"];
 }
 ```
 
-One concrete protocol is:
+Each rank copies its state so training cannot change the bytes being written, writes its shards with their keys, sizes, and checksums, and reports. Only when every expected shard is present does one process publish the manifest and a commit record, and only then does the "latest" pointer move, conditional on the fencing token. A reader sees the previous complete checkpoint or the new one, never a mixture. A checksum catches damage in storage or transfer.  Incomplete generations are debris that bounded garbage collection removes.
 
-1. Allocate a new checkpoint generation under the current fencing token.
-2. At one step boundary, stage an immutable copy of the local state. Training
-   must not mutate the bytes being persisted.
-3. Write every temporary shard with its logical keys, byte count, and checksum.
-4. Verify all expected shards and the global key coverage. A checksum detects
-   storage or transfer damage; it cannot prove that a tensor was numerically
-   correct before hashing.
-5. Publish one immutable manifest and commit record last. Update “latest” only
-   after that record is durable and only if the fencing token is current.
-6. Restore only committed manifests. Treat every incomplete checkpoint as
-   staging debris and remove it through bounded garbage collection.
+Saving takes the training job's time, so systems copy the state to host memory and write it out in the background. The pause is the staging copy, and the background write leaves a durability lag between the newest staged step and the newest recoverable one. The queue of staged snapshots must be bounded. If snapshots arrive faster than the writer drains them, the system skips one under a declared rule instead of allocating memory without limit. CheckFreq pipelines the write with computation and checkpoints at iteration granularity [@mohan2021checkfreq].
 
-The manifest is the transaction boundary. Directory listing, the presence of
-one rank's file, or a timestamp is not evidence that a checkpoint is complete.
-The consistent-global-state problem predates machine learning; Chandy and
-Lamport's distributed snapshot work formalized why locally plausible pieces do
-not automatically form one valid global state [@chandy1985distributed].
+The bytes are small for the storage. The report gives its Tectonic file system 2 TB/s sustained and 7 TB/s peak, about a second of peak for 5.7 TB. The trouble it names is that checkpoint writes are bursty and saturate the storage fabric for short stretches [@grattafiori2024llama]. How often to save is the first-order interval of Young and Daly [@young1974first; @daly2006higher], which @sec-machine-breaks derives.
 
-## Cadence is a model with assumptions
+### Where the copies live
 
-Young's first-order model balances visible checkpoint cost against expected
-recomputation [@young1974first]. Here, including detection and restoration as
-terms that do not change the first-order optimum, the expected waste fraction is
+A storage tier protects against a failure only if the copy lies outside it. A copy in host memory survives a crashed process and dies with its host. A copy on a peer survives one host but not a rack. Remote durable storage survives the cluster yet may share credentials, a metadata service, or a region with the thing that failed. Gemini keeps checkpoint replicas in host memory and schedules their traffic to shorten recovery [@wang2023gemini]. The price is host memory and network bandwidth that training would otherwise use.
 
-$$
-W(T)=\frac{C}{T}+\frac{T}{2M}+\frac{R+D}{M},
-$$
+Two objectives say how much protection is enough. The recovery point objective is the largest gap acceptable between the newest committed step and the newest recoverable one. The recovery time objective is the longest acceptable time from an interruption to validated progress. Take the illustrative values @sec-machine-breaks uses for this run, a save about every 19 minutes and two minutes to detect and restore. A failure just before the next save loses up to 19 minutes of work, about 190 steps, and the two-minute recovery leaves all 16,384 GPUs idle for the equivalent of 20 steps.
 
-and the minimizing interval is
+Cadence and replication must meet the first objective across every failure domain the run claims to survive, and replacement, load bandwidth, and validation must meet the second. A restore drill under the intended failure is stronger evidence than a fast write benchmark. 
 
-$$
-T_{\text{Young}}=\sqrt{2CM}.
-$$
+## What a restart does
 
-where:
+Suppose a rank hangs inside an all-reduce at 3 a.m. Nothing has crashed, and the group simply stops. The restart sequence for a fixed-membership job has six steps, each with its reason:
 
-- $W(T)$ is the expected fraction of elapsed time lost to checkpoint exposure,
-  replay, detection, and recovery;
-- $T$ is useful computation time between completed checkpoints, in seconds;
-- $C$ is the measured exposed cost of one blocking checkpoint, in seconds;
-- $M$ is mean time between interruptions for the synchronized job, in seconds;
-- $R$ is rendezvous, restore, and validation time per interruption, in seconds;
-- $D$ is detection, fencing, and requeue delay per interruption, in seconds;
-- $T_{\text{Young}}$ is the first-order minimizing interval.
+1. Detect that progress has stopped or that state is invalid. With a six-second step, a rank with no progress for a few minutes is a hang, and a watchdog timeout on the collective says so. Per-rank phase times show a slow rank, which a cluster-wide mean hides.
+2. Abort the collectives, stop the entire worker group, and fence the old generation. The survivors are blocked in the same collective and cannot be repaired in place.
+3. Capture diagnostics and quarantine the suspect node, image, data shard, or storage generation, since evidence disappears when the job is killed. Restarting on the same bad host just fails again.
+4. Bring in replacement capacity, or requeue with bounded backoff, and preflight it. Warm spare machines cost idle GPUs and save the minutes a cold replacement takes.
+5. Rendezvous, rebuild the rank map, and load the latest committed checkpoint that passes validation and is old enough to predate whatever damaged the run, a window set by how late the damage can be detected (@sec-machine-breaks).
+6. Restore every state family and the data cursor, run a step or two, and only then call the run healthy. A restart that skips this check can resume on corrupt state and look fine.
 
-The model assumes a long-running job, independent failures with an exponential
-interruption-time distribution, constant costs, successful restart, and a
-failure uniformly distributed within each interval. It also assumes a blocking
-checkpoint, $C\ll T\ll M$, and no failure while checkpointing. Daly derived a
-higher-order Poisson model that refines this approximation [@daly2006higher].
-A measured job-level interruption rate should replace a sum of component rates
-when software failures, preemption, storage incidents, or correlated failure
-violate independence.
+What step 3 and the response afterward call for depends on what failed.
 
-The cell below simulates the process the model approximates. Interruptions arrive
-as a Poisson process with mean interval $M$; an interval of $T$ useful seconds
-commits only if no interruption strikes its work or its checkpoint, and an
-interruption discards the uncommitted work and costs $R+D$. The cell sweeps $T$
-for a six-hour and a thirty-minute $M$ with $C=30$ seconds and $R+D=180$ seconds,
-asserts that the simulated waste matches the closed form of the same renewal
-process, in which each commit costs $(M+R+D)(e^{(T+C)/M}-1)$ seconds of wall time
-in expectation, and draws $W(T)$ beside it. At six hours the two agree. At thirty
-minutes, where $C\ll T\ll M$ no longer holds, $W(T)$ overstates the waste by
-several points, yet the true optimum still lies within about six percent of
-$\sqrt{2CM}$: the interval is more robust than the waste estimate. Change `C`,
-`DR`, or the two values of `M`.
-
-:::: {.runnable}
-```python
-import numpy as np
-import matplotlib.pyplot as plt
-
-C, DR = 30.0, 180.0  # blocking checkpoint cost; detection plus restore per interruption (s)
-rng = np.random.default_rng(0)
-
-def simulate(T, M, segments=20000):
-    """Run until `segments` intervals of T useful seconds commit; return the wasted share of wall time."""
-    L = T + C  # an interval commits only if no failure strikes its work or its checkpoint
-    fails = rng.geometric(np.exp(-L / M), size=segments) - 1  # failed attempts before each commit
-    u = rng.random(fails.sum())
-    lost = -M * np.log1p(-u * -np.expm1(-L / M))  # when each failure struck: Exp(M) truncated at L
-    return 1 - segments * T / (segments * L + lost.sum() + fails.sum() * DR)
-
-exact = lambda T, M: 1 - T / ((M + DR) * np.expm1((T + C) / M))  # the same process in closed form
-young = lambda T, M: C / T + T / (2 * M) + DR / M  # the first-order model
-
-fig, axes = plt.subplots(2, 1, figsize=(6.2, 6.6))
-for ax, M in zip(axes, (6 * 3600, 30 * 60)):
-    T = np.geomspace(60, 6 * np.sqrt(2 * C * M), 60)
-    sim = np.array([simulate(t, M) for t in T])
-    assert np.allclose(sim, exact(T, M), atol=0.01)  # the simulation reproduces the closed form
-    grid = np.geomspace(T[0], T[-1], 2000)
-    t_y, t_x = np.sqrt(2 * C * M), grid[np.argmin(exact(grid, M))]  # Young's interval, the true optimum
-    gap = young(t_y, M) - exact(t_y, M)
-    assert abs(t_x / t_y - 1) < 0.15  # the interval survives where the waste estimate does not
-    ax.plot(T / 60, 100 * sim, ".", color="#5b8def", ms=4, label="simulated")
-    ax.plot(T / 60, 100 * exact(T, M), color="#5b8def", lw=1, label="exact")
-    ax.plot(T / 60, 100 * young(T, M), "--", color="#ff7a66", label="first order")
-    ax.axvline(t_y / 60, color="#ff7a66", lw=1, ls=":"); ax.axvline(t_x / 60, color="#5b8def", lw=1, ls=":")
-    ax.set_xscale("log"); ax.set_ylim(0, 100 * min(1, 2.5 * exact(t_x, M)))
-    ax.set_xlabel("checkpoint interval T (min)"); ax.set_ylabel("wall time wasted (%)")
-    ax.set_title(f"M = {M / 3600:g} h: optimum at {t_x / t_y:.2f}·√(2CM), W(T) off by {100 * gap:+.1f} points", fontsize=9)
-axes[0].legend(fontsize=8)
-fig.tight_layout(); plt.show()
-```
-::::
-
-Asynchronous checkpointing keeps the commit protocol above and changes how its
-cost is measured. It first stages immutable state, often into host memory, then
-drains it in the background. The staging pause and training interference belong in $C$; the
-background duration creates **durability lag** between the staged step and the
-latest recoverable step. Host-memory use, network traffic, and storage traffic
-remain real costs. The **writer backlog**, the staged snapshots not yet durable,
-must be bounded. If a new snapshot arrives faster than the writer drains the old
-one, the system delays or skips the new snapshot under a declared policy rather
-than allocating buffers without limit. CheckFreq demonstrates a two-phase,
-resumable design in its evaluated settings [@mohan2021checkfreq].
-
-Sharded checkpointing can reduce bytes handled by one writer and exploit
-parallel storage bandwidth, but total durable bytes remain the full logical
-state. Scaling stops when storage bandwidth, metadata, network contention, or a
-coordinator becomes the bottleneck. Cadence must therefore consider state size,
-step duration, staging memory, sustained and burst bandwidth, checkpoint
-failure, writer lag, and retention in addition to hardware MTBF.
-
-## Storage tiers implement recovery objectives
-
-A tier is useful only relative to a protected **failure domain**. Local memory
-may survive a worker-process crash but not host loss. A peer copy may survive one
-host loss but not a rack outage. Remote durable storage may protect against a
-cluster loss yet still share a regional, credential, metadata, or control-plane
-failure.
-
-| Tier | Typical strength | Typical limitation |
+| Failure class | Evidence | Response |
 |---|---|---|
-| Device or local memory | Low staging and restore latency | Lost with the device or host; consumes training memory |
-| Host-local storage | Fast sequential persistence and reload | Shares the host or rack failure domain unless replicated |
-| Peer-replicated memory or storage | Protects against declared member failures | Consumes network and replica capacity; correlated loss remains |
-| Remote durable storage | Long retention and broader failure isolation | Higher latency; burst and metadata contention; external dependency |
+| Fail-stop of a process, node, or preemption | Exit, lost heartbeat, eviction | Abort, fence, replace or requeue, restore |
+| Hang or omission | No progress, process alive | Dump diagnostics, time out, fence and restart |
+| Straggler | Persistent per-rank tail in phase times | Find the cause, quarantine if needed |
+| Deterministic code, configuration, memory, or data error | Same signature after a clean replacement | Stop retrying and fail for repair |
+| Storage or transfer corruption | Missing bytes, checksum mismatch | Reject that generation, try a replica, fall back to an older committed one |
+| @gls-sdc | Independent recomputation or hardware test disagrees | Quarantine the hardware, roll back to a known-good checkpoint |
+| Rack, storage, or control-plane fault | Shared by replicas or by other jobs | Recover from an independent domain, or requeue when the service returns |
 
-The policy starts from two objectives:
+Two rows decide whether a restart helps. A fault that returns after a clean replacement sits in something the replacement shares with the old node: the program, the data, a common image, or a shared service. Another attempt only burns allocation, so the run stops for a person.
 
-- **Recovery point objective (RPO):** the maximum acceptable gap between the
-  current committed training step and the latest recoverable step.
-- **Recovery time objective (RTO):** the maximum acceptable time from an
-  interruption to validated resumed progress.
+Silent corruption is the hardest row. It raises no error, can change the weights the run converges to [@ma2025understanding], and can be written into a checkpoint that passes its checksum. Catching it takes a detector that is independent of the checkpoint and a retained checkpoint older than the detection delay, and @sec-machine-breaks measures both.
 
-Replication, retention, and cadence must meet the RPO across the named failure
-domains; admission, diagnosis, replacement, load bandwidth, and validation must
-meet the RTO. Recent multi-level systems explore different tradeoffs, including
-in-memory copies [@wang2023gemini]. A restore drill under the intended failure
-domain is stronger evidence than a successful write benchmark.
+## Which data does the run read?
 
-## Recovery begins with classifying the fault
+Restoring weights restores half the run. The other half is knowing what the next batch is. A path such as `corpus/latest` is a location, so before launch the run resolves it into an immutable dataset manifest. The manifest lists each object's digest, size, and record count, a stable sample identifier or a rule to derive it, the tokenizer version, the transforms and packing policy, and the mixture. The dataset identity can be the digest of that manifest.
 
-Checkpoint/restart repairs lost process state only when the fault's cause has
-been removed or bypassed. Different failures require different action:
+A cache keyed by a mutable path would serve an old file for a new identity, so cache entries are keyed by content and verified before they are used. The same lineage is what lets a checkpoint later say which data and which transformations it consumed [@moreau2013prov].
 
-| Failure class | Evidence | Safe response |
+Logical assignment and physical delivery are separate. The logical side fixes which samples make global batch k and how they are split among the 128 data-parallel replicas, while the tensor- and pipeline-parallel ranks inside a replica share its samples. The physical side picks object placement, remote reads, node caches, and decoding. Packing samples into large archive shards is one practical streaming layout [@aizman2020high], and tf.data shows how interleaving, parallel maps, caching, and prefetch compose into one input dataflow [@murray2021tfdata].
+
+The input path is a bounded queue. The run needs 2,048 sequences every six seconds, about 340 a second, which is small. What hurts is the tail: one slow read late in a step stalls 16,384 GPUs.
+
+So the pipeline reads ahead, and every queue gets a memory bound and a rule for what the producer does when it is full. Unbounded prefetch turns an input stall into memory pressure, and a deeper queue means more uncommitted data to fetch again after every restart. The metric that shows a stall is the time to deliver a batch, its tail against the step time. Plumber finds input bottlenecks automatically and tunes parallelism, prefetching, and caching, since the slow stage is often a software setting [@kuchnik2022plumber].
+
+### Shuffle and mixture
+
+An instruction to shuffle the data does not fix a distribution. A full permutation, a seeded shuffle of shards, and a bounded shuffle buffer differ in randomness, memory, and the state they must save to resume. A deterministic design computes, rather than stores, a versioned pseudorandom permutation over stable sample identifiers from the dataset identity, the epoch, and the run seed. It defines global batch k as one fixed range of that permutation, issues reads in parallel with sequence numbers, and releases them through a bounded reorder buffer. Randomness in a transform comes from the sample's identity, not from which worker finished first.
+
+A stream with no random access uses a seeded shard order and a shuffle buffer instead, and the specification names that algorithm because its order is not a uniform permutation.
+
+A mixture sampler draws each example's source by weight. Suppose a source has weight $w_i=0.05$. Over $H$ draws it contributes $Hw_i$ examples on average, and one step of $H=2{,}048$ draws gives about 102, give or take 10 from chance alone. The drift averages out over many steps. It matters when a rare source must appear in every batch or a window must match a recipe, and then the sampler assigns integer quotas under a stated rounding rule, carries the rounding forward, and interleaves them deterministically. The policy also says what a unit is, documents, sequences, or tokens, and what happens when a source runs out: stop, repeat, or fail.
+
+A mixture can also change during the run. Meta raised the share of non-English and mathematical data, added newer web data late, and downsampled subsets found to be low quality [@grattafiori2024llama]. A change like that is a new version of the mixture with the token count at which it starts, so the checkpoint can name the one it was drawing from. It stores the realized per-source counts beside the target weights, because they show whether the run followed its recipe.
+
+## What a resumed run can promise
+
+"Resume" can mean four different promises, and the specification has to say which one.
+
+| Promise | Meaning | What it requires |
 |---|---|---|
-| Fail-stop process, node, or preemption | Exit, lost heartbeat, explicit eviction | Abort communication, fence generation, replace or requeue, restore |
-| Hang or omission | No progress while process remains live | Capture diagnostics, time out, quiesce group, fence and restart |
-| Straggler | Persistent per-rank phase-time tail | Diagnose data, thermal, link, host, or kernel cause; quarantine if needed |
-| Deterministic code, configuration, OOM, or bad data | Same signature recurs after clean replacement | Stop bounded retries and fail for repair |
-| Storage or transfer corruption | Missing bytes or checksum mismatch | Reject generation, retry a replica, restore an older committed generation |
-| Silent data corruption | Independent recomputation, invariant, or hardware test disagrees | Quarantine suspect hardware and roll back to a known-good checkpoint |
-| Correlated rack, storage, or control-plane incident | Shared failure across replicas or jobs | Recover from an independent domain or requeue after service restoration |
+| Exact replay | The same samples, packed tensors, and batch boundaries after the committed cursor | Dataset and algorithm identity, sampler and packer state, the same partitioning |
+| Trajectory-exact replay | Exact replay plus identical random draws and updates | All RNG state, deterministic kernels, the same topology |
+| Coverage-equivalent resume | The same data coverage and source counts, with order or batch assignment allowed to change | Stable sample identifiers, committed counts and cursor, a stated duplicate and skip policy |
+| Distributional resume | Sampling continues from the same declared distribution | A versioned mixture and statistical checks |
 
-Among these classes, @gls-sdc lets the run continue while producing subtly
-wrong numbers without an explicit crash; it can also cause a nonfinite spike, a
-different optimization trajectory, or persistent divergence
-[@ma2025understanding]. Ordinary
-checkpointing neither detects nor corrects silent data corruption and may
-faithfully preserve it. Recovery is possible when independent detection occurs
-within the **rollback window** and a retained known-good checkpoint still
-exists. Checksums provide byte integrity; semantic or numerical SDC requires
-end-to-end integrity checks such as replicated computation, invariant checks,
-active hardware diagnostics, or evaluated canary steps.
+Bit equality is the strongest of these, and it breaks as soon as the reduction order or the world size changes.
 
-A fixed-membership recovery normally follows this order:
+Suppose the job comes back on 127 replicas because one replica's capacity is not available. The step's 2,048 sequences do not divide by 127, so a replica cannot run the same 16 micro-batches. The report lists a 64-replica configuration of the same 16M-token batch, with 32 sequences per replica on 8,192 GPUs [@grattafiori2024llama].
 
-1. Detect and classify lack of progress or invalid state.
-2. Abort communicators, stop the worker group, and fence its run generation.
-3. Capture diagnostics and quarantine a suspect node, image, data shard, or
-   storage generation.
-4. Allocate and preflight replacement capacity, or requeue with bounded
-   backoff. Warm spare capacity is an optional cost policy, not a scheduler
-   invariant.
-5. Rendezvous, rebuild the role and rank map, and choose the latest committed,
-   validated checkpoint within the rollback window.
-6. Restore every state family and the data cursor, resharding where the
-   checkpoint format supports it, then validate one or more steps before
-   marking the run healthy.
+A count that divides the batch, such as 64, keeps the same samples, but each replica now runs 32 micro-batches and sums the gradients in a different order, so the numbers differ in the last bits and only coverage is kept. A count that does not divide it must change the batch. Either way the weaker promise is chosen on purpose and recorded in the checkpoint schema.
 
-## The data plane begins with immutable identity
-
-A path such as `corpus/latest` is a location, not a dataset identity. Before
-launch, resolve mutable aliases into an immutable **dataset manifest**. The
-manifest should record:
-
-- a dataset and schema version;
-- each object's immutable version or digest, byte size, record count, and
-  logical range;
-- a stable sample identifier or derivation rule;
-- format, compression, split, filtering, deduplication, and provenance;
-- tokenizer version, vocabulary digest, transforms, and packing policy;
-- mixture policy, replacement and source-exhaustion behavior;
-- the access policy and authorization scope used to read the data.
-
-The dataset ID can be the digest of a canonical manifest. Cache keys should use
-content identity rather than a mutable URI, and a cache fill should verify the
-digest before publication. General provenance models represent artifacts,
-executions, and derivations explicitly; that same lineage is what lets a later
-checkpoint name the exact data and transformation graph it consumed
-[@moreau2013prov].
-
-Logical sample assignment and physical delivery are separate. The logical plane
-maps global positions to samples, transformations, packed sequences (several
-shorter examples concatenated into one fixed-length training sequence), and
-data-parallel replicas. Tensor-, sequence-, context-, and pipeline-parallel
-ranks may cooperate on the same logical sample. The physical plane chooses
-object placement, remote reads, node caches, parallel decoding, and prefetch.
-Cache hits and worker completion order may change latency, but they should not
-silently change the declared logical sequence.
-
-Map-style and streaming are access interfaces, not memory-size labels. A
-map-style dataset is key- or index-addressable even when its bytes live on
-remote storage. An iterable dataset is useful when random access is unavailable
-or expensive. Sequential archive formats are one practical streaming design
-[@aizman2020high], while tf.data shows how interleave, parallel mapping, caching,
-and prefetch form a composable input dataflow [@murray2021tfdata].
-
-### Throughput is a bounded-queue contract
-
-Here the minimum average supply rate needed to hide the input pipeline is
-
-$$
-R_{\text{req}}=\frac{N_{\text{tok}}}{T_{\text{step}}},
-$$
-
-where:
-
-- $R_{\text{req}}$ is required delivered throughput in loss-bearing tokens per
-  second, counting only tokens whose predictions enter the training loss;
-- $N_{\text{tok}}$ is the number of loss-bearing tokens consumed by one global
-  optimizer step;
-- $T_{\text{step}}$ is the target duration of that optimizer step in seconds.
-
-Meeting the average is not sufficient when service time has a long tail. Track
-time-to-batch quantiles, input wait, read and decode throughput, queue depth and
-age, cache hit rate, retry count, and prefetch lead. Every queue needs a memory
-bound and **backpressure** policy. A producer blocks or sheds only under an
-explicit rule at the high watermark; adding unbounded prefetch converts
-an input stall into memory pressure and a larger replay window. Plumber's
-pipeline analysis illustrates why bottlenecks move among I/O, CPU transforms,
-memory, and parallelism rather than having one fixed “data bandwidth” answer
-[@kuchnik2022plumber].
-
-## Shuffle and mixture are versioned algorithms
-
-“Shuffle the data” does not specify a reproducible distribution. A full uniform
-permutation, a seeded shard permutation, and a bounded shuffle buffer have
-different randomness, locality, memory use, and restart state. A deterministic
-finite-data design can:
-
-1. derive a versioned pseudorandom permutation over stable sample IDs from the
-   dataset ID, epoch, and run seed;
-2. define global batch $k$ as one fixed range of that logical permutation;
-3. slice the global batch among data-parallel replicas while sharing samples
-   with cooperating tensor or pipeline ranks;
-4. issue physical reads in parallel with sequence numbers, then emit through a
-   bounded reorder buffer;
-5. derive stochastic-transform randomness from stable sample context rather
-   than worker arrival order.
-
-A streaming source without random access may instead use a seeded shard order
-plus a bounded shuffle buffer. The run specification should record that
-algorithm by name; its order is not a uniform global permutation.
-
-Mixtures need an equally precise contract. For independent source sampling,
-
-$$
-I_t\sim\operatorname{Categorical}(w_1,\ldots,w_m),
-\qquad
-\mathbb{E}[N_i(H)]=Hw_i,
-$$
-
-where:
-
-- $I_t$ is the source chosen at logical draw $t$;
-- $m$ is the number of sources;
-- $w_i\geq0$ is source $i$'s target probability and
-  $\sum_{i=1}^{m}w_i=1$;
-- $N_i(H)$ is the realized number of draws from source $i$ in a window of $H$
-  draws;
-- $H$ is the declared measurement window;
-- $\mathbb{E}$ denotes expectation over the sampler's random draws.
-
-Weights give expected proportions, not exact counts. If exact quotas are
-required per batch or window, allocate integer quotas with a declared rounding
-rule, carry rounding debt, and deterministically interleave them. The policy
-must also define its unit: documents, examples, packed sequences, raw tokens, or
-loss-bearing tokens. It must state what happens when a source is exhausted: stop, repeat,
-renormalize, or fail. Sampling weight and loss weight are different controls.
-Checkpoint both target policy and realized per-source counts.
-
-## Resume semantics must be named
-
-“Reproducible” can describe four different promises:
-
-| Resume contract | Promise | Additional requirements |
-|---|---|---|
-| Exact replay | Identical logical samples, packed tensors, masks, and batch boundaries after the committed cursor | Dataset and algorithm identity, sampler and packer state, compatible partitioning |
-| Trajectory-exact replay | Exact replay plus identical random draws and numerical updates | All RNG state, deterministic kernels and libraries, compatible topology |
-| Coverage-equivalent resume | Same immutable data coverage and declared source counts, with permitted order or batch changes | Stable IDs, committed counts and cursor, explicit duplicate/skip policy |
-| Distributional resume | Continued sampling from the same declared distribution, without exact item continuity | Versioned mixture and bounded statistical checks |
-
-The last row is the **distributional resume** contract; it is appropriate only
-when the training claim permits that weaker guarantee. A world-size change may
-preserve coverage while changing rank-local order, and some samplers can derive
-an exact global sequence independently of physical worker count. The chosen
-contract belongs in the run specification and checkpoint schema.
-
-The durable cursor advances only after the optimizer step that consumed those
-examples commits. A producer may have fetched and transformed later examples,
-but those prefetched items are uncommitted. After failure they are discarded
-or reconstructed from the committed cursor unless the queue itself is part of
-the checkpoint. Physical bytes may be read twice; the goal is that recovered
-training state reflects each logical position according to the declared
-duplicate and skipped-sample policy.
-
-@fig-orchestration-data-resume restores the model and the data cursor to separate points. Rolling the
-model back without rolling the cursor back creates a skip; rolling the cursor
-back farther than the model creates a duplicate contribution.
+The cursor is what the contract rests on, and it advances only after the optimizer step that consumed those samples commits. The input pipeline may have fetched and packed the next ten steps, 20,480 sequences. They are uncommitted, and after a failure they are dropped and fetched again from the committed cursor. Reading bytes twice is harmless because only the cursor decides what the model has trained on. @fig-orchestration-data-resume shows a cursor that is ahead of the weights and one that is behind.
 
 ```{figure}
 //| figure: resume-cursor
@@ -509,118 +144,18 @@ back farther than the model creates a duplicate contribution.
 //| fig-cap: "The committed model and the data cursor restored to chosen points on one illustrative run of 12 optimizer steps, with global batches of 4 samples and checkpoints committed after steps 4 and 8; the failure arrives while batch 10 is in flight and batches 11 and 12 are prefetched. Restoring the cursor that the model's own checkpoint saved gives every batch one contribution. A cursor ahead of the model skips the batches between them, and a cursor behind it trains them twice. The in-flight and prefetched batches were never committed, so they count only if the restored cursor reaches them again."
 ```
 
-Sampler state may be compact when order is a pure function of dataset ID,
-algorithm version, seed, epoch, and cursor. Stateful shuffle buffers, adaptive
-mixtures, randomized transforms, and sequence packers require more. In
-particular, a document cursor is insufficient when a partially filled packed
-sequence, boundary mask, or residual document will affect the next batch.
+The cursor is counted in tokens, not steps. The batch grew from 4M to 8M tokens after 252M tokens and to 16M after 2.87T [@grattafiori2024llama], so the same step number lies at different places in the data before and after. The tokens consumed, with the batch schedule in the specification, locate the position wherever the batch size stands. When order is a pure function of dataset identity, algorithm version, seed, and cursor, the sampler's state is small. A packer that carries a half-filled sequence needs more, since a document cursor alone is wrong if the next batch begins with the residue of the last one.
 
-## Observability verifies each contract
-
-Loss alone cannot localize an operational fault, and a smooth loss curve does
-not prove data continuity or hardware correctness. Telemetry should retain the
-run ID, generation, global step, data identity, topology, and software versions
-needed to join evidence across systems.
-
-| Question | Signals |
-|---|---|
-| Is the group progressing? | Per-rank heartbeat and step, step-time distribution, phase timeline, timeout and restart count |
-| Is the device path healthy? | Collective wait, link and retransmit counters, hardware error and throttling events, active diagnostic result |
-| Is input ready? | Input wait, queue depth and age, cache hit rate, read/decode throughput, retries and checksum failures |
-| Is checkpoint protection current? | Staged and durable step, checkpoint queue and writer backlog, age, bytes, manifest result, restore validation |
-| Is training numerically plausible? | Loss, pre- and post-clip gradient norm, nonfinite tensors, skipped updates, periodic evaluations and independent checks |
-| Is the data contract holding? | Committed cursor, duplicate and skipped IDs, realized mixture by loss-bearing token, dataset and tokenizer digest |
-
-Per-rank distributions matter more than a cluster average: one straggler can
-hide inside a normal mean while setting the collective's pace. A trace should
-connect admission, input, compute, collective, checkpoint, and recovery spans.
-Alerts need an owner, threshold or invariant, severity, and runbook action.
-“No alert” means no configured detector fired; it is not evidence that silent
-corruption was impossible.
-
-Operational efficiency should include failures rather than reporting only
-steady-state tokens per second. One useful measure is the effective training
-time ratio,
-
-$$
-\operatorname{ETTR}=\frac{T_{\text{productive}}}{T_{\text{allocated}}},
-$$
-
-where $T_{\text{productive}}$ is elapsed time spent on accepted optimizer steps
-and $T_{\text{allocated}}$ includes productive time plus checkpoint exposure,
-replay, recovery, stalls, and idle allocated capacity. Goodput, the effective
-useful throughput, is accepted loss-bearing tokens divided by end-to-end elapsed
-time. Cost per accepted token should also charge replay, optional spare
-capacity, storage, network, and control-plane use.
-
-## Operating the run lifecycle
-
-A long run should pass the same recovery contract at small scale before it
-receives the full allocation:
-
-1. **Freeze the specification.** Resolve code, images, model and optimizer
-   state, data and tokenizer manifests, topology, resume semantics, RPO/RTO,
-   budgets, retry classes, and cancellation authority.
-2. **Preflight the path.** Verify device and link health, software compatibility,
-   collectives, storage credentials, checkpoint bandwidth, data access, cache
-   integrity, and telemetry on the intended topology.
-3. **Run a canary.** Exercise representative shapes, input transforms, packing,
-   mixture accounting, checkpoint staging and commit, evaluation, and output
-   publication.
-4. **Use fault injection.** Kill a worker during compute and checkpointing;
-   create a hang, straggler, storage timeout, truncated shard, stale worker,
-   missing data object, and supported topology change. Verify fencing, bounded
-   retry, quarantine, fallback, and cursor continuity.
-5. **Perform a restore drill.** Restore the latest and an older generation into
-   every supported layout; reject incomplete or corrupted manifests and measure
-   RPO and RTO.
-6. **Gate continuous execution.** Alert on progress, per-rank tails, input wait,
-   checkpoint lag, mixture deviation, corruption evidence, budget burn, and
-   repeated failure signatures. Escalate deterministic repeats instead of
-   creating a retry storm.
-7. **Exercise cancel and completion.** Fence stale writers, stop workers,
-   preserve committed evidence, release resources, and run bounded garbage
-   collection for temporary shards and caches.
-8. **Publish a post-run manifest.** Bind the terminal state, accepted model
-   artifacts, full provenance, data and token counts, evaluations, incidents,
-   cost, and retained recovery artifacts.
-
-@sec-training-stack writes this lifecycle down for a concrete stack: a JobSet
-specification admitted through Kueue, Megatron-LM's checkpoint flags, and the
-run identity that every metric and checkpoint carries.
-
+::: {.callout-tip}
 ## Lower-layer constraint
 
-The orchestration system cannot create state that the training program does
-not expose. If the framework omits a gradient scaler, RNG stream, packer
-residual, or logical tensor identity, the checkpoint cannot reconstruct it. If
-the parallelism scheme cannot reshard, the scheduler cannot safely claim elasticity.
-If storage, host memory, or the interconnect cannot absorb staging and data
-traffic without interfering with collectives, asynchronous work still lowers
-training goodput. Those limits come from @sec-training-at-scale and
-@sec-accelerators-networking; this chapter turns them into measurable admission,
-commit, and recovery rules.
-
-The next chapter, @sec-compute-frontier, follows the same system downward and
-forward: it asks which bandwidth, packaging, and fabric constraints are becoming
-the limiting resources for future runs.
+An orchestrator cannot save state the training program does not expose. If the framework hides a gradient scaler, an RNG stream, a packer's leftovers, or a logical tensor name, no checkpoint can bring it back. If the parallelism scheme cannot reshard, the scheduler cannot honestly offer an elastic range. These limits come from @sec-training-at-scale and @sec-accelerators-networking, and this chapter turns them into commit and recovery rules.
+:::
 
 ::: {.callout-important}
 ## What's contested
 
-Several choices remain workload- and system-dependent. Fixed membership makes
-recovery semantics simpler; elasticity can improve capacity use but requires
-reshardable model, optimizer, and data state. Exact replay gives strong forensic
-evidence; coverage-equivalent or distributional recovery permits more physical
-reordering and topology change. Local and peer tiers can reduce recovery time;
-remote durable tiers protect different failure domains. Full-group restart is
-widely supported, while role-local repair and hot replacement demand stronger
-communicator and state-isolation guarantees.
-
-Each choice is therefore evaluated per run, by whether a named run contract
-meets its measured recovery point objective, recovery time objective,
-data-continuity promise, numerical checks, goodput, and cost under the failures
-it claims to survive.
+Fixed membership makes recovery simple, since the group is rebuilt at its old size. Elasticity uses capacity better but requires model, optimizer, and data state that can be resharded. Local and peer tiers cut recovery time, and remote tiers protect against different failures. Full-group restart is widely supported, while repairing one role or replacing one rank in place demands stronger communicator and state-isolation guarantees. None of these has a winner in general. Each is judged per run, by whether its measured recovery point and time, data continuity, and cost meet the objectives for the failures it claims to survive.
 :::
 
 ## Further reading
