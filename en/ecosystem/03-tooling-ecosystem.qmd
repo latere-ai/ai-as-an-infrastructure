@@ -1,490 +1,108 @@
 # The Tooling Ecosystem {#sec-tooling-ecosystem}
 
-A tooling stack is a set of versioned contracts, not a framework list.
-@sec-model-artifacts ended with a verified model bundle. Making that bundle
-useful may involve a trainer, conversion tools, a serving runtime, a model
-gateway, an agent host, capability servers, sandboxes, policy engines, and
-telemetry. Whether those components agree on file formats, schemas, defaults,
-authority, cancellation, and failure recovery has to be established for each
-pair that exchanges data. The broad categories remain training frameworks,
-serving engines, agent frameworks, and the standards that let them
-interoperate. These categories group components by role, while each contract
-sits at the boundary between two particular components and is specified there.
+The help desk sorts incoming tickets with gpt-oss-120b, merged with the team's own triage adapter (a small set of extra weights from its fine-tune) and served by vLLM on the desk's machines (@sec-serving-stack, @sec-model-artifacts). A reply is about 200 tokens ending in a JSON object that names the support queue the ticket goes to. The client is a few lines. It sends the ticket as chat messages to an endpoint that speaks the OpenAI chat format, reads the queue from the end of the reply, and stores the model's stated reasoning in the audit log.
 
-The question to ask of a tooling choice is therefore what each boundary
-promises, under which version and workload, and how a failure of that promise
-will be detected. A component qualifies for the stack through explicit
-compatibility, failure containment, replaceability, and observed evidence, and
-each of these properties is measured on the composed system in which the
-component runs.
+Suppose a new minor version of the engine comes out and an engineer bumps the pin. The endpoint is the same, the request is the same, and the model files are the same bytes. Nothing in the API says that anything changed. The question is what that sameness promises, and the answer decides how much of a component a team can swap without retesting everything around it.
 
-```{dot}
-//| label: fig-tooling-planes
-//| fig-cap: "A production toolchain has three distinct planes. Control chooses versions and authority, execution performs model, tool, and task calls, and evidence records the resulting facts. Combining them in one framework does not remove the distinctions."
-digraph tooling_planes {
-  bgcolor="transparent";
-  rankdir=TB;
-  nodesep=0.15;
-  ranksep=0.28;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10,
-        color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1",
-        margin="0.12,0.08"];
-  edge [color="#6b7280", fontcolor="#6b7280", fontname="Helvetica",
-        fontsize=9, arrowsize=0.65];
-  C [label="Control plane\nversions + identity + authority"];
-  X [label="Execution plane\nmodel + tool + task calls"];
-  E [label="Evidence plane\ntraces + outcomes + cost"];
-  C -> X [label="governs"];
-  X -> E [label="observes"];
-}
-```
+## What does the same endpoint promise?
 
-## Execution, control, and evidence planes
+A chat template (@sec-sft-peft), a small program stored with the model, wraps each message in the control tokens the model was trained on. Hugging Face's documentation shows two models fine-tuned from one base that use different control tokens, and warns that with the wrong ones a model performs drastically worse [@hf2026chattemplates].
 
-Three concerns recur at every layer (@fig-tooling-planes):
+The template is one of the files in the desk's manifest, and vLLM requires one in the tokenizer files [@vllm2026onlineserving]. The engine also decides which arguments the template receives, since it has an option for default ones [@vllm2026serveargs]. A new version that passed a different default would change the text the model reads while every file stayed the same.
 
-- The **execution plane** executes the call. It loads a checkpoint, schedules
-  tokens, invokes a tool, runs code, or delegates a task.
-- The **control plane** decides whether that execution may happen and which
-  version, identity, budget, route, and policy apply.
-- The **evidence plane** records what happened: the resolved inputs, decision,
-  timing, output status, resource use, and effect.
+A request that names no sampling settings is answered under defaults, and someone chose them. vLLM by default loads the generation configuration that ships with the model, and it can be told to ignore that file and use its own values. If the file sets a limit on output tokens, the engine applies it to every request that names no limit of its own [@vllm2026serveargs]. Suppose the limit is below the length of a triage reply, and the new version honors it where the old one ignored it. The new version cuts the reply before its closing JSON, and the desk's parser finds no queue.
 
-A single process may implement all three, and each still establishes a
-different fact. An authorization decision establishes that a call was
-permitted; it says nothing about whether the tool then performed the intended
-operation. A successful tool response establishes that the tool reported
-success; it says nothing about whether the call was authorized. A trace
-preserves evidence about what the system observed and enforces neither
-property.
+The response can differ too. vLLM renamed the field that carries a reasoning model's reasoning from `reasoning_content` to `reasoning`, and its documentation warns that client code reading the old name silently gets an empty value even when the new one is filled [@vllm2026reasoning]. The desk's audit log would fill with empty reasoning. No test of the queue would notice, because the queue sits in a different field.
 
-Each control point must therefore be explicit and testable, while execution,
-policy, and evidence remain separate contracts.
+Only a test that runs both engines on the same requests sees these differences. The desk keeps a locked set of past tickets, each with the queue a person chose, and replays it through the old engine and the new one. Production sends no sampling settings, so the replay sends none either, because the defaults are part of what is under test.
 
-The layer boundaries are also different:
+Sampling makes two runs of one engine differ (@sec-reliability), so the replay also runs the old engine twice, and a difference counts only if it is larger than the spread between those two old runs, for example a parse rate that falls by more than the old engine's own runs differ.
 
-| Layer | Boundary contract | State that must survive | Characteristic failure |
-|---|---|---|---|
-| Training framework | program, data order, distributed layout, numerical policy, checkpoint schema | model, optimizer, scheduler, sampler, and progress | restart loads incomplete or incompatible state |
-| Serving runtime | verified bundle, backend, hardware, request semantics, scheduler configuration | loaded model, active requests, caches, adapter state | request succeeds under changed defaults or misses its service objective |
-| Model gateway | caller identity, model route, request policy, budget | attribution, quotas, routing decision | alias drift, partial retry, or spend without an accountable owner |
-| Agent host | model loop, context assembly, tool registry, approvals, budgets | task state, messages, effects, pending decisions | repeated or unauthorized side effect after retry or resume |
-| Capability server | authenticated operation, input schema, effect policy | resource transaction and idempotency record | schema-valid call performs the wrong or duplicate effect |
-| Peer agent | delegated objective, authority, task lifecycle, artifacts | independently managed task and delivery state | ambiguous completion, lost cancellation, or duplicated delivery |
+The replay compares four things. These are how many replies parse, how often the queue matches the person's choice, how often it matches the old engine's, and whether every field the desk's code reads is filled. A cut-off reply fails the first, a changed template would move the second and third, and the renamed field fails only the fourth. Checking the queue alone would pass the rename. The price is a second engine on a GPU for the length of the run, and because tickets are customer data the replay runs in the region they belong to.
 
-The table is a review checklist for interfaces, and it applies whichever vendor
-supplies each layer. If two boxes are supplied by one platform, test the boundary
-anyway. If they are supplied by different projects, record the adapter that
-joins them.
+## How did separate tool families come to share interfaces?
 
-## Make compatibility a reviewable claim
+The families formed apart, each around its own boundary, and only some boundaries ever got a specification. Training came first. Megatron-LM and ZeRO, both from 2019, made it practical to split a layer's computation across accelerators and to partition the training state that every data-parallel copy would otherwise hold in full [@shoeybi2019megatron; @rajbhandari2019zero]. Their mechanisms belong to @sec-training-at-scale. The tooling reading is that the layout of the distributed job and the checkpoint it writes became things a program and a cluster have to agree on.
 
-Represent component $i$ by the contract
+The Transformers library, described in a 2019 preprint, put many architectures behind one API and paired it with a collection of pretrained models people could download [@wolf2019transformers]. A model became a folder of files that one loader could read, which is the release the desk's manifest lists. The chat template later joined those files.
 
-$$
-C_i = (V_i, I_i, O_i, A_i, S_i, F_i, E_i).
-$$
+Serving has a different history. vLLM, presented at SOSP in 2023, added paging for the key-value cache (@sec-memory-scheduling) [@kwon2023pagedattention]. Its interface came from elsewhere. In March 2023 OpenAI offered gpt-3.5-turbo through a chat format, a sequence of messages with metadata [@openai2023chatgpt]. Servers for open models copied that format. llama.cpp ships a server for it [@llamacpp], and so does vLLM (@sec-serving-stack).
 
-Here $T=(C_1,\ldots,C_n)$ denotes the toolchain and $w$ the workload.
-Acceptance requires both component readiness and edge compatibility:
+Nobody specified the copy. Each copier followed the vendor's documentation and the others, so a client written once reaches every engine, and the behavior behind the shape is whatever each engine implemented. Copying buys portability of the call and gives up agreement on its meaning, which is the gap the opening fell into.
 
-$$
-\operatorname{accept}(T,w) =
-\bigwedge_{i=1}^{n}\operatorname{ready}(C_i,w)
-\;\land\;
-\bigwedge_{(i,j)\in E_T}
-\operatorname{compatible}(C_i,C_j,w).
-$$
+Agent tooling took the other path. ReAct, in 2022, was a method for the loop, with no protocol [@yao2023react]. MCP, announced by Anthropic in November 2024, and A2A, announced by Google in April 2025, appeared as specifications for two different edges [@anthropic2024model; @google2025a2a]. Both then moved to neutral homes. The Linux Foundation launched the A2A project in June 2025 [@linuxfoundation2025a2a]. MCP followed in December 2025, when Anthropic donated it to the Agentic AI Foundation, a Linux Foundation fund, and said the maintainers' governance model stayed the same [@anthropic2025aaif].
 
-Each symbol is defined as follows:
+A specification with a revision can be pinned. MCP's revisions are named by date, so a client can say which one it speaks [@mcp2026spec]. A copied API has no revision, so the only thing the desk can pin is the engine version. A neutral home answers a second question about every dependency, who maintains it and what happens if its owner changes the terms, and a foundation spreads that risk. It does not freeze the code.
 
-```text
-where:
-  C_i            : the versioned component contract for component i
-  i, j           : component indexes from 1 through n
-  V_i            : supported version and extension set
-  I_i            : accepted inputs, including formats and schemas
-  O_i            : produced outputs and their semantics
-  A_i            : authority requirements for identity, consent, and budget
-  S_i            : state semantics for persistence, retry, and cancellation
-  F_i            : failure semantics, timeouts, and recovery behavior
-  E_i            : emitted evidence, including logs, traces, metrics, and receipts
-  T              : the ordered set of n component contracts in the toolchain
-  n              : the number of component contracts in T
-  w              : the declared workload and operating environment
-  E_T            : the set of directed integration edges in T
-  (i, j)         : an edge from the output of component i to component j
-  ready(C_i, w)  : true when component i meets its own contract under workload w
-  compatible     : true when one edge preserves versions, schemas, authority,
-                   state, failures, and evidence under workload w
-  bigwedge       : logical AND across every listed component or edge
-  land           : logical AND between the two required groups of checks
-```
+## What does swapping a component cost?
 
-An API schema is only part of edge compatibility. Two runtimes can accept the
-same request while applying different chat templates (the rules that format a
-message list into the model's input text), sampling defaults, stop rules,
-tool-call encodings, retry policies, or cancellation semantics. These are
-semantic differences, and only contract tests that exercise the behavior can
-detect them.
+Suppose the desk retrains its triage adapter on a newer PyTorch than the one that wrote last month's checkpoint. PyTorch's Distributed Checkpoint can reshard, meaning reload the saved state when the number of trainers or the parallel layout differs, yet its documentation promises no compatibility of state dictionaries across PyTorch versions [@pytorch2026dcp]. A checkpoint is promised to survive a change in cluster shape and is not promised to survive a change in framework.
 
-The release record should pin at least the model-bundle digest, runtime image
-digest, exact configuration, dependency and compiler versions, hardware and
-driver class, protocol revisions and extensions, policy revision, and workload
-definition. A container digest is useful but incomplete: it does not identify
-the host driver, accelerator, mounted configuration, or remote services.
+Hardware adds its own ties. Triton Inference Server's documentation ties some model formats to a GPU's compute capability or to the version of a bundled runtime, so a file that loads today may not load after a hardware refresh (see the dated block) [@nvidia2026triton]. A format name says what a file holds and says little about where it loads. @sec-compilers-kernels follows the same dependence down to the CUDA libraries, where it is a large part of the cost of changing vendors.
 
-## The ecosystem grew around different boundaries
+KServe's V2 inference protocol shows how little a standard wire test covers. It standardizes health, metadata, and inference operations over HTTP or gRPC, and leaves optional behavior outside its minimum [@kserve2026v2]. A runtime that passes it can still differ in tokenization, templates, streaming, defaults, structured output, and tool calls.
 
-The major tool families arrived separately, each around its own boundary.
-Megatron-LM in 2019 made tensor-parallel training, which splits each layer's
-matrix operations across accelerators, practical within its evaluated PyTorch
-setup. ZeRO, published at SC in 2020 after its 2019 preprint, partitioned the
-states that ordinary data parallelism replicated on every device
-[@shoeybi2019megatron; @rajbhandari2019zero]. Their mechanisms belong to
-@sec-training-at-scale. For tooling, their effect was to make distributed layout
-and checkpoint state explicit interfaces between a training program and a
-cluster.
+The replay of the first section is the cheap half of an exit test. The full migration drill, which also times the restore and tests the rollback, belongs to @sec-market-structure, and @sec-economics prices what it turns up. The replay's result goes to the release record that @sec-deployment-lifecycle promotes and rolls back.
 
-Serving developed a different interface. The vLLM system presented at SOSP
-2023 used PagedAttention to manage the key-value cache, the attention state each
-request accumulates while generating, in blocks that do not require contiguous
-physical memory [@kwon2023pagedattention]. Its reported throughput
-gains belong to the complete evaluated system, models, workloads, and
-baselines, not to a universal property of one algorithm. @sec-serving-problem
-and @sec-memory-scheduling cover that mechanism; here it illustrates why a
-runtime contract must include scheduler policy and workload.
+::: {.callout-tip}
+## Lower-layer constraint
 
-Agent tooling exposed a third boundary. ReAct interleaved model reasoning with
-environment actions in 2023 experiments on question answering and interactive
-tasks [@yao2023react]. As a research method it made the repeated
-model-action-observation loop concrete, without defining a production framework
-or security model. MCP,
-introduced by Anthropic in November 2024, later standardized an
-application-to-capability-server interface [@anthropic2024model]. A2A,
-introduced by Google in April 2025, standardized messages and task lifecycles
-between independently operated agents [@google2025a2a]. These histories
-overlap in time. Training, serving, host-to-tool integration, and peer
-delegation are four separate problems, and the tool families that address them
-are not successive stages of one problem.
+The manifest of @sec-model-artifacts fixes what the model files say, the chat template among them, and the generation configuration is one more file in the bundle. The engine fixes what those files mean: its version, the option that decides whether the generation configuration is read, and the arguments the template receives. A release the desk can reproduce therefore names the engine as well as the bundle, and an engine bump is a new candidate that passes the replay before it serves a ticket. The constraint also runs upward. Any gateway or agent code that reads a field such as `reasoning` is bound to what the engine emits.
+:::
 
-Once a shared boundary is explicit, implementation choices that do not cross
-it move back into the layer itself, where the relevant chapters examine them.
+## Where do MCP and A2A sit?
 
-## Training and serving expose portability limits
-
-A training checkpoint is useful only if the intended loader can reconstruct
-the required state. PyTorch Distributed Checkpoint supports load-time
-resharding, including changes in trainer count or parallel layout. The same
-documentation gives no backward compatibility guarantee for state dictionaries
-across PyTorch versions [@pytorch2026dcp]. “Can reshard” therefore does not mean
-“can load in any future framework.” A training release should record:
-
-- canonical model and optimizer state and the code that maps it into the
-  running program;
-- scheduler, sampler, random-state, data-position, and progress state needed
-  for the promised form of resume;
-- distributed layout and resharding assumptions;
-- framework, extension, kernel, compiler, and checkpoint-schema versions;
-- a tested restore procedure that resumes on the target topology and compares
-  the next steps with the declared tolerance.
-
-Serving has a similar gap between model format recognition and behavior. NVIDIA
-Triton's model-repository documentation, for example, says TensorRT plans are
-tied to a CUDA compute capability, ONNX support depends on the bundled ONNX
-Runtime and operator set, and TorchScript compatibility can change with the
-PyTorch version [@nvidia2026triton]. Recognizing the model format is therefore
-only the first check; the serving contract also pins the hardware, runtime, and
-framework versions that loading depends on.
-
-KServe's V2 inference protocol standardizes health, metadata, and inference
-operations over HTTP or gRPC. Optional behavior remains outside its minimum
-conformance surface [@kserve2026v2]. A runtime that passes that wire-level test
-can still differ in tokenization, chat templates, streaming chunks, sampling
-defaults, structured output, tool calls, adapters (small sets of fine-tuned
-weights attached to a base model), or error mapping. Test those
-semantics against a locked corpus before replacing a serving runtime.
-
-Performance claims need the same discipline. Measure the production-shaped
-arrival process, prompt and output length distributions, concurrency,
-accelerator, runtime flags, failures, and tail latency. Report useful
-throughput only for requests that also satisfy the quality and latency gates.
-A benchmark that sends every request at time zero answers a different question
-from a bursty interactive service. Every result is workload-specific.
-
-## Agent hosts and the protocols at their edges
-
-An agent host chooses what enters the model's context, when the model runs, how tool calls
-are dispatched, which state persists, and when a person must approve an effect.
-That is the harness studied in @sec-the-harness and the model loop developed in
-@sec-agent-architectures. A protocol standardizes messages across one of the
-host's edges. A runtime or capability server decides which real effects are
-possible. Conflating these roles makes protocol support look like a safety or
-portability guarantee.
-
-The risk also changes when the caller stops being an application and becomes
-an agent: a model-generated request can depend on untrusted context and can be
-repeated after a partial failure. The host must still mediate that request.
-
-MCP and A2A occupy different edges (@fig-tooling-protocols):
-
-- A **tool server**, drawn as the capability server in the figure, exposes
-  operations or context to a host. Its schema may
-  describe a bounded operation, but the host must independently bound real
-  side effects.
-- A **peer agent** has independent task state and may manage its own model,
-  tools, policy, and lifecycle. Delegating to it crosses an accountability
-  boundary that an ordinary function call does not.
-- The **agent host** remains responsible for application state, policy,
-  context, approvals, and the interpretation of results received through
-  either protocol.
+Both protocols standardize messages at an edge of an agent host, and neither decides what the host allows (@fig-tooling-protocols). MCP connects the host's client to a tool server that exposes tools, resources, and prompts. Its mechanics are in @sec-agents-practice. A tool schema fixes only the shape of a call, so the host decides what the call may do, and the authority checks live in @sec-security-authorization.
 
 ```{dot}
 //| label: fig-tooling-protocols
-//| fig-cap: "MCP and A2A connect different roles. An application host uses an MCP client to reach a capability server, while an A2A client delegates a task to an independently operated peer agent. Discovery and message exchange do not supply trust or authorization."
+//| fig-cap: "MCP and A2A connect different roles. An application host uses an MCP client to reach a capability server, and an A2A client delegates a task to an independently operated peer agent."
 digraph tooling_protocols {
   bgcolor="transparent";
   rankdir=TB;
-  nodesep=0.14;
+  nodesep=0.12;
   ranksep=0.25;
   node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9,
         color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1",
-        margin="0.10,0.07"];
+        margin="0.07,0.045"];
   edge [color="#6b7280", fontcolor="#6b7280", fontname="Helvetica",
         fontsize=9, arrowsize=0.6];
   H [label="Application host\nstate + policy"];
   M [label="MCP client"];
-  S [label="Capability server\ntools + resources + prompts"];
+  S [label="Capability server\ntools + resources"];
   A [label="A2A client"];
   P [label="Peer agent\ntask + artifacts"];
-  H -> M [label="tool and resource calls"];
+  H -> M [label="tool calls"];
   M -> S [label="MCP"];
   H -> A [label="delegated tasks"];
   A -> P [label="A2A"];
 }
 ```
 
-### MCP: application host to capability server
+A2A is for a different counterpart, one that owns its own task state. A server publishes an Agent Card describing its skills and how to authenticate, a client sends a message, and the server may open a task that moves through states to a terminal one. The card is the peer's claim about itself. The server can also push progress notifications and may repeat one until it is acknowledged, so a notification can arrive more than once.
 
-The @gls-mcp [@anthropic2024model], a common protocol for connecting models to
-tool servers, is a host-client-server protocol. In the current
-`2026-07-28` specification, the base protocol uses JSON-RPC, is stateless, and
-performs per-request capability negotiation. The host owns application state;
-an open connection is not a protocol-level conversation or session. Servers
-can expose tools, resources, and prompts, while optional extensions add other
-facilities [@mcp2026spec].
+The consumer should handle each one idempotently (@sec-memory-systems), for instance by applying a refund once however often it is told [@a2a2026spec].
 
-MCP uses JSON Schema 2020-12 by default. Schema validation checks structure,
-not meaning, side effects, publisher identity, or truthfulness. The current
-specification also makes client and server implementation names self-reported
-metadata that must not drive security decisions. A production registry should
-therefore bind an authenticated server origin or package digest, tool name,
-canonical descriptor digest, protocol revision, and approved capability set.
-If discovery reports a changed descriptor, quarantine it and repeat review.
+Use a tool call when the other side performs a defined operation under the host's task, and A2A when it may ask for more input and returns artifacts to review. A function wrapped as an agent gains a task lifecycle it does not need. An independent agent presented as a tool hides task state the host cannot see. @sec-multi-agent-systems covers composing several peers.
 
-Discovering a tool through MCP does not grant permission to call it. Its HTTP
-authorization framework defines how protected resource servers and clients use
-OAuth, while local stdio deployments obtain credentials through their runtime.
-The surrounding application must still provide least privilege, explicit
-consent, effect-specific approval, and isolation. The specification treats tool
-descriptions and annotations as untrusted unless they came from a trusted
-server and notes that the protocol itself cannot enforce the required safety
-principles [@mcp2026spec; @mcp2026security].
+::: {.callout-note .dated}
+## As of November 2026
 
-### A2A: client to independent agent
-
-A2A v1.0 describes a longer-lived application interaction. An A2A server
-publishes an Agent Card that declares interfaces, skills, media types,
-capabilities, and authentication requirements. An A2A client sends a Message;
-the server may create a stateful Task; progress changes the task state; and
-results should be returned as Artifacts. Each request identifies wire version
-`1.0` with `A2A-Version`, and a tracked task eventually reaches a terminal state
-such as completed, failed, canceled, or rejected [@a2a2026spec].
-
-Those structures make delegation observable, but they do not prove that the
-remote agent is correct, safe, honest, or authorized for a particular resource.
-An Agent Card describes claimed skills. An optional card signature can
-authenticate its bytes under a chosen trust policy; it does not verify
-competence. Authentication and authorization are applied by the deployment on
-every operation. A2A also permits at-least-once push delivery, so consumers must
-deduplicate effects rather than assume that one notification means one action.
-
-Use a tool call when the other side performs a defined operation under the
-host's task. Use A2A when the other side owns independent task state, may ask for
-more input, and returns reviewable artifacts. A plain function wrapped as an
-agent acquires a task lifecycle it does not need, and an independent agent
-presented as a tool keeps task state that the host cannot see. The design
-choices for composing several such peers continue in @sec-multi-agent-systems.
-
-## Security belongs to the composed path
-
-Discovery is not authorization. A catalog entry, MCP descriptor, or Agent Card
-helps a caller form a request; the enforcement point must authenticate the
-caller and subject, check the exact resource and action, and bind the decision
-to current policy. The controls in @sec-security-authorization apply at every
-hop, including model gateway, agent host, tool server, peer agent, sandbox, and
-downstream API.
-
-At minimum:
-
-- issue audience-bound, short-lived credentials with least privilege; token
-  passthrough is forbidden by MCP's authorization guidance because it bypasses
-  resource-server validation and weakens attribution;
-- keep each provider or downstream secret outside model-visible context, tool
-  arguments, workspace files, and logs;
-- sandbox local capability servers and generated code, restrict filesystem and
-  network access, and put outbound destinations behind an allowlist;
-- bind human approval to the exact tool identity and descriptor digest,
-  normalized arguments, target resource or recipient, cost or effect bound,
-  and expiry;
-- recheck policy at execution time, since an approval does not authorize a
-  changed request or a later retry;
-- validate results and downstream effects, not only inputs, and redact secrets
-  and sensitive content from retained evidence.
-
-Protocol metadata can itself influence a model. The archival MCPTox study
-constructed 1,348 malicious descriptor cases over 353 authentic tools drawn
-from 45 real-world MCP server toolsets and tested 20 agent settings
-[@wang2025mcptox]. It is controlled evidence about descriptor poisoning, not
-evidence that 45 deployed servers were compromised. AgentDojo separately
-evaluated indirect prompt injection, in which instructions reach the agent
-through untrusted environment and tool content rather than from the user, while
-measuring benign task utility [@debenedetti2024agentdojo]. These tests support
-the conclusion that syntactically valid, interoperable content can still be
-adversarial, so both utility and attack resistance must be tested on the exact
-composed system.
-
-::: {.callout-tip}
-## Constraint arrow
-
-The verified bundle from @sec-model-artifacts constrains which serving runtime
-can load the model, and the runtime's observed request semantics constrain which
-gateway or agent host can safely replace it. In the other direction, the
-authorization model from @sec-security-authorization constrains tool discovery:
-a host may display many capabilities, but it must expose to the model only the
-subset authorized for this subject, task, and budget. Lower-layer loadability
-and authority therefore bound upper-layer orchestration before a plan begins.
+- The vLLM v0.25.0 release of July 2026 deletes the original PagedAttention attention code now that the V1 engine and Model Runner V2 are the standard path [@vllm2026v025].
+- In the vLLM developer-preview documentation, `--generation-config` defaults to `auto`, which loads the generation configuration from the model path, and the value `vllm` loads none [@vllm2026serveargs].
+- Triton's model-repository documentation says TensorRT plans depend on CUDA compute capability, ONNX support depends on the bundled ONNX Runtime and operator set, and TorchScript compatibility can change with the PyTorch version [@nvidia2026triton].
+- The MCP specification this book follows is revision 2026-07-28 [@mcp2026spec]. The A2A specification is version 1.0 [@a2a2026spec].
 :::
-
-## Build an evidence plane across the edges
-
-A request can cross a gateway, model runtime, host, sandbox, capability server,
-and downstream API. Give the logical operation one trace id and preserve child
-span relationships across those hops using a documented propagation format;
-W3C Trace Context standardizes the `traceparent` and `tracestate` headers for
-that purpose [@w3c2021tracecontext]. A trace id correlates records. It is not an
-identity credential and must never authorize a call.
-
-For each privileged operation, retain enough evidence to reconstruct:
-
-- actor and subject identity, tenant, delegated authority, and authorization
-  decision;
-- resolved model bundle and serving runtime, agent-host version, protocol
-  version, server origin, tool or Agent Card schema digest, and policy revision;
-- normalized argument digest and target, with sensitive content redacted or
-  stored under separate access control;
-- approval identifier when required, plus budget reservation and reconciliation;
-- start, deadline, retry, idempotency key, cancellation request and
-  acknowledgment, terminal status, returned artifact digest, and observed
-  downstream effect;
-- latency, token and resource usage, cost, and failure classification.
-
-Do not equate “logging enabled” with a complete audit trail. Completeness
-requires mediation of every effect, durable writes, stable identifiers, clock
-handling, retention, and access controls. Tamper evidence is a separate
-property. Likewise, a telemetry convention defines a shared vocabulary for
-records; whether every component emitted the required record has to be checked
-separately. @sec-eval-practice develops the
-evaluation and observability loop that consumes this evidence.
-
-## Test portability before depending on it
-
-Protocol adoption can reduce adapter work. Portability still has to be
-verified at four layers:
-
-1. **Wire compatibility**: messages parse, required methods exist, versions and
-   capabilities negotiate, and errors have the expected shape.
-2. **Semantic compatibility**: defaults, tool effects, streaming, artifacts,
-   cancellation, retries, and state mean the same thing to the application.
-3. **Operational compatibility**: the replacement meets workload-specific
-   latency, throughput, availability, isolation, and cost requirements.
-4. **Governance compatibility**: identity, authorization, approval, evidence,
-   retention, and deletion obligations remain enforceable.
-
-A conformance test usually proves only part of the first layer. Add contract
-tests for application semantics, negative authorization tests, malformed and
-adversarial content, failure injection, retry and idempotency, cancellation,
-restart, rollback, and workload-shaped performance. Reject silent fallback to
-an older protocol or a smaller capability set when the missing behavior matters.
-
-An exit test measures replaceability directly. In a staging
-environment, swap the component using only the documented contract and adapter,
-restore state, replay the locked test corpus, and recover the original version.
-Record every undocumented dependency discovered. The resulting migration work,
-data conversion, retesting, retraining, and operational learning are switching
-cost even when the wire protocol stays the same.
-
-Before treating a candidate as a drop-in replacement, compare its offered
-contracts with the pinned ones by exact value. A candidate that offers
-`calendar.v4` where the workload pinned `calendar.v3`, or that drops a required
-cancellation guarantee, is incompatible until someone reviews the difference,
-even when every other contract matches.
-
-## Adopt through quarantine and promotion
-
-Treat a new framework, runtime, server, extension, or upgrade as an untrusted
-change to the system tuple, the pinned toolchain $T$ defined above:
-
-1. **Inventory the affected edges.** Name every input, output, state store,
-   credential, policy decision, side effect, and evidence consumer.
-2. **Pin the candidate.** Record source or package revision, image digest,
-   configuration, dependencies, protocol versions, extensions, and platform.
-3. **Build the compatibility matrix.** Compare versions, formats, schemas,
-   defaults, authority, lifecycle, failures, and telemetry with each adjacent
-   component.
-4. **Update the threat model.** Classify discovery metadata, tool output,
-   artifacts, callbacks, remote prompts, and peer messages as untrusted where
-   appropriate; narrow the sandbox and network allowlist.
-5. **Run conformance and contract tests.** Include malformed input, negative
-   authorization, changed descriptors, timeouts, duplicate delivery,
-   idempotency, cancel and resume, and an unavailable dependency.
-6. **Run workload and adversarial evaluation.** Hold the bundle and corpus
-   fixed, measure quality, service behavior, cost, benign utility, and attack
-   success, and compare with the approved component.
-7. **Exercise exit and rollback.** Export state, switch away, restore the prior
-   version, and confirm that in-flight and terminal work remain interpretable.
-8. **Promote the exact tuple.** Sign or approve the release record, deploy
-   progressively, watch the gates, and revoke or roll back on divergence.
 
 ::: {.callout-important}
 ## What's contested
 
-The unresolved choice is how much of the stack to integrate behind one product
-and how much to compose through open protocols. An integrated stack can align
-defaults, identity, upgrades, and support, reducing the number of visible
-edges. It can also hide assumptions and increase switching cost. A modular
-stack exposes boundaries and permits independent replacement, but adapters,
-version skew, and cross-system diagnosis become the operator's responsibility.
+The open choice is how much of the stack to buy as one product and how much to compose from open parts. The desk makes both choices today. Drafting goes through a provider's API, an integrated stack in which the provider renders the template, sets the defaults, and parses the output. Triage runs on open weights and an open engine, composed by the desk.
 
-Neither choice is automatically safer or more portable. Protocol compatibility
-does not imply semantic compatibility, and one vendor does not imply one
-coherent failure domain. Compare both designs with the same compatibility
-matrix, threat model, workload, exit test, and evidence requirements. Whichever
-design is chosen, each boundary it keeps has to be one the team can specify,
-test, observe, and recover.
+The integrated side has fewer visible edges to test and one party to ask when something breaks. It also changes on the provider's schedule, and the desk can only observe the change: the drafting pipeline's release moves from v8 to v9 because the provider's model in v8 is due to retire. The composed side lets the desk hold each version still and replace each part, and in return it owns the replay of the opening on every bump and the diagnosis across engine, template, and client.
+
+Neither choice is safer or more portable by its nature, and one vendor does not make one failure domain. A boundary on either side is worth keeping only if the team can specify it, observe it, and recover it.
 :::
-
-## From tools to economics
-
-Besides software, the toolchain record identifies engineering labor, hosted
-services, accelerators, storage, network paths, observability, and the
-operational work needed to keep every contract valid. Those costs and the
-switching cost exposed by the exit test feed directly into @sec-economics. Later,
-@sec-wiring-stack turns the same contracts into a deployable reference stack,
-while @sec-deployment-lifecycle covers promotion and rollback over time.
-
-A protocol standardizes the messages on one edge.
-Accepting the composed system requires tests and policy checks across all of its edges.
 
 ## Further reading
 
