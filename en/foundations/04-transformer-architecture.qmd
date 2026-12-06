@@ -1,29 +1,37 @@
 # Transformer Architecture and Its Variants {#sec-transformer-architecture}
 
-@sec-tokenization ended with a stable mapping from text to token ids. This
-chapter follows those ids through a decoder-only transformer: embedding, a
-stack of residual blocks, a final normalization, and a vocabulary projection.
-The 2017 Transformer introduced the attention-and-feed-forward block in an
-encoder-decoder system [@vaswani2017attention]. Modern causal language models
-reuse that basic pattern, but differ in normalization, position handling,
-feed-forward design, attention heads, and cache representation.
+@sec-tokenization turns text into integer ids drawn from a fixed vocabulary, and
+Llama 3's has 128,000 entries [@grattafiori2024llama]. A language model maps a
+list of such ids to a probability for each id that could come next. This chapter
+opens that function for Llama 3.1 8B, the smallest model in the Llama 3 report,
+which @sec-serving-problem serves on one H100 GPU.
 
-Those choices determine which positions can exchange information, how
-gradients travel through depth, how many parameters sit in each block, and how
-much state a serving process retains for every active sequence. A useful
-architecture description therefore states tensor shapes, mask semantics, and
-memory units.
+The report's Table 3 gives the 8B's architecture in a few lines. It has 32
+layers of width 4,096, 32 attention heads that share 8 key-value heads, a
+feed-forward width of 14,336 with the SwiGLU activation, and rotary positions
+with base 500,000 [@grattafiori2024llama]. Some of these lines set how much memory a request holds while it is served. Suppose a request fills a context window of 128,000 tokens, the length the
+report gives its largest model, and is served on the 8B. It must keep the keys and values of every token it has seen, a store called
+the KV cache that decoding reads again at every step. That store is about 17 GB,
+more than the 16 GB of weights. With the attention layout of the 2017
+Transformer it would be 67 GB, too much to fit beside the weights on an 80 GB
+H100. The chapter follows the ids through the model to find where those bytes
+come from.
 
-## Scope: a causal decoder
+The 2017 Transformer translated text, with an encoder reading the source and a
+decoder writing the translation [@vaswani2017attention]. A causal language model
+keeps one stack of blocks in which each position reads only earlier ones, so one
+objective, predicting the next token, trains the network that also generates
+text, in the variant LLaMA settled in 2023 and Llama 3 keeps [@touvron2023llama].
 
-Here a batch contains $B$ sequences of length $S$, and the model width is
-$d$. The tokenizer emits integer ids
-$T\in\{0,\ldots,V-1\}^{B\times S}$ for a vocabulary of size $V$. An embedding
-table maps them to the initial residual stream
-$X_0\in\mathbb{R}^{B\times S\times d}$, one width-$d$ vector per position that
+## From ids to next-token scores
+
+A batch holds $B$ sequences of length $S$, and the model width is $d$. An
+embedding table with one learned row of $d$ numbers per vocabulary entry turns
+the ids into the initial @gls-residual-stream
+$X_0\in\mathbb{R}^{B\times S\times d}$: one width-$d$ vector per position, which
 every block reads and updates. After $L$ blocks and a final normalization, an
-output matrix produces logits over the vocabulary, the unnormalized scores that
-softmax converts into next-token probabilities:
+output matrix turns each vector into logits, one unnormalized score per
+vocabulary entry, and softmax turns the logits into next-token probabilities:
 
 $$
 \begin{aligned}
@@ -33,25 +41,23 @@ p(t_{i+1}=v\mid t_{\le i}) &= \operatorname{softmax}(Z_i)_v.
 \end{aligned}
 $$
 
-Here $X_L$ is the last block's output; $\operatorname{Norm}_{f}$ is the final
-normalization, which rescales each position's vector to a controlled size;
-$W_U\in\mathbb{R}^{d\times V}$ is the output or *unembedding* matrix;
-$Z_i\in\mathbb{R}^{V}$ contains the logits at position $i$; and $v$ is a
-candidate next-token id. The causal condition $t_{\le i}$ means that position
-$i$ may depend only on tokens at positions up to $i$. Encoder-only models use
-bidirectional masks, so every position can read every other position;
-encoder-decoder models also add cross-attention, in which decoder positions
-read the encoder's outputs. Those architectures share components with this
-one but route information between positions differently.
+Here $X_L$ is the last block's output. $W_U\in\mathbb{R}^{d\times V}$ is the output or *unembedding*
+matrix, $Z_i\in\mathbb{R}^{V}$ holds the logits at position $i$, and $v$ is a
+candidate id. The condition $t_{\le i}$ makes the model causal: position $i$
+depends only on tokens up to $i$.
 
-The input embedding and $W_U^\top$ may share parameters, a design called
-weight tying [@press2017tying]. Tying removes one $Vd$ matrix at the cost of
-making the input and output roles use the same rows. It is an architecture
-choice, not a rule for large or small models.
+Each vocabulary matrix holds $Vd$ parameters, about half a billion in the 8B,
+against about 7 billion in its 32 blocks. Weight tying uses the embedding
+table's transpose as $W_U$, which saves one matrix but makes input and output
+share rows [@press2017tying].
 
 ## A block updates one residual stream twice
 
-A common pre-normalized decoder block has two residual updates:
+Each block adds an update to the stream instead of replacing it. He et al. found
+in 2015 that deeper image networks were harder to train, so they had each group
+of layers learn a residual, an update added to its own input, and trained
+networks 152 layers deep [@he2016deep]. A pre-normalized decoder block
+makes two such updates:
 
 $$
 U_\ell=X_\ell+
@@ -61,76 +67,61 @@ X_{\ell+1}=U_\ell+
 \operatorname{FFN}_\ell(\operatorname{Norm}_{\ell,2}(U_\ell)).
 $$
 
-Here $\ell\in\{0,\ldots,L-1\}$ is the block index; $X_\ell$ is the block
-input; $U_\ell$ is the state after self-attention; and $X_{\ell+1}$ is the
-block output. Attention mixes information across allowed positions. The
-feed-forward network (FFN) transforms each position independently. Both return
-a tensor with the same shape as the residual stream so that addition is
-defined.
-
-The **@gls-residual-stream** is the width-$d$ state carried through the stack:
-the sequence of hidden vectors that every sublayer reads and updates. The word
-“stream” names this data path; the stream is not a separate memory module.
+Here $\ell\in\{0,\ldots,L-1\}$ is the block index, $X_\ell$ the input, $U_\ell$
+the state after self-attention, and $X_{\ell+1}$ the output. Attention mixes
+information across positions, and the feed-forward network (FFN) transforms each
+position on its own. Both return the stream's shape, so the sums are defined. In
+the 8B each position's vector receives 64 updates on its way up.
 
 ```{dot}
 //| label: fig-transformer-block
-//| fig-cap: "One pre-normalized decoder block. Attention and the feed-forward network read normalized copies of the residual stream and add same-shaped updates back to its identity path."
+//| fig-cap: "One pre-normalized decoder block. Attention and the feed-forward network read normalized copies of the residual stream and add same-shaped updates, B × S × d, back to its identity path."
 digraph block {
   bgcolor="transparent";
   rankdir=TB;
-  nodesep=0.28; ranksep=0.34;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
+  nodesep=0.12; ranksep=0.32;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#374151", fillcolor="#f1ece1", margin="0.07,0.045"];
   edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
 
   x0 [label="residual X_ℓ\nB × S × d"];
   n1 [label="Norm"];
-  a  [label="causal self-attention\nmix allowed positions"];
+  a  [label="causal\nself-attention"];
   p1 [label="+"];
   u  [label="residual U_ℓ\nB × S × d"];
   n2 [label="Norm"];
-  f  [label="feed-forward network\ntransform each position"];
+  f  [label="feed-forward\nnetwork"];
   p2 [label="+"];
   x1 [label="residual X_(ℓ+1)\nB × S × d"];
 
   x0 -> p1 [label="identity"];
-  x0 -> n1 [label="read"];
-  n1 -> a [label="normalized copy"];
-  a -> p1 [label="update, B × S × d"];
+  x0 -> n1;
+  n1 -> a;
+  a -> p1 [label="update"];
   p1 -> u;
   u -> p2 [label="identity"];
-  u -> n2 [label="read"];
-  n2 -> f [label="normalized copy"];
-  f -> p2 [label="update, B × S × d"];
+  u -> n2;
+  n2 -> f;
+  f -> p2 [label="update"];
   p2 -> x1;
 }
 ```
 
-This diagram specifies pre-normalization. The original Transformer instead
-normalized after each residual addition [@vaswani2017attention]:
-
-$$
-U_\ell=\operatorname{Norm}_{\ell,1}
-\bigl(X_\ell+\operatorname{Attn}_\ell(X_\ell)\bigr),
-\qquad
-X_{\ell+1}=\operatorname{Norm}_{\ell,2}
-\bigl(U_\ell+\operatorname{FFN}_\ell(U_\ell)\bigr).
-$$
-
-Here the symbols have the same shapes as in the pre-normalized block, but the
-normalizers now act after each addition. Xiong et al.
-showed why pre-normalization has better-behaved gradients at initialization and
-can reduce reliance on learning-rate warmup [@xiong2020prenorm].
-Post-normalization remains a workable choice, because initialization,
-residual scaling, depth, and optimizer settings change the comparison. Record
-the exact block equation rather than relying on the labels “pre-norm” or
-“post-norm.”
+The 2017 Transformer normalized after each addition instead
+[@vaswani2017attention]. GPT-2 moved normalization to each sublayer's input in
+2019 [@radford2019language], and Xiong et al. showed why that helps: gradients
+are well behaved at initialization, so training depends less on learning-rate
+warmup [@xiong2020prenorm]. But the two labels hide variants. Gemma 3 normalizes
+both before and after its sublayers [@gemmateam2025gemma3], so it is the block
+equation that identifies a model.
 
 ## Normalization controls scale
 
-LayerNorm centers a hidden vector and divides by its standard deviation
-[@ba2016layernorm]. **@gls-rmsnorm**, introduced by Zhang and Sennrich in 2019,
-omits mean subtraction and normalizes by root mean square
-[@zhang2019rmsnorm]:
+Because each sublayer reads a normalized copy, its input has a controlled size
+whatever the stream has accumulated. LayerNorm subtracts a vector's mean and
+divides by its standard deviation [@ba2016layernorm]. @gls-rmsnorm, from Zhang
+and Sennrich in 2019, drops the mean and divides by the root mean square, which
+they found kept accuracy at a lower running time [@zhang2019rmsnorm]. LLaMA
+adopted it [@touvron2023llama]:
 
 $$
 \operatorname{RMSNorm}(x)
@@ -138,62 +129,57 @@ $$
 \frac{x}{\sqrt{\frac{1}{d}\sum_{j=1}^{d}x_j^2+\varepsilon}}.
 $$
 
-Here $x\in\mathbb{R}^{d}$ is one token's hidden vector; $x_j$ is its $j$-th
-component; $\gamma\in\mathbb{R}^{d}$ is a learned element-wise scale;
-$\varepsilon>0$ prevents division by zero; and $\odot$ denotes element-wise
-multiplication. Implementations must pin $\varepsilon$, accumulation precision,
-and whether a learned bias is present. These details can affect checkpoint
-compatibility and low-precision stability.
+Here $x\in\mathbb{R}^{d}$ is one position's vector with components $x_j$,
+$\gamma\in\mathbb{R}^{d}$ is a learned scale per coordinate, $\varepsilon>0$
+prevents division by zero, and $\odot$ multiplies element-wise. A different
+$\varepsilon$, or a lower precision for the sum of squares, gives slightly
+different outputs from the same checkpoint, so both belong to the model's
+definition.
 
-Some architectures also normalize queries and keys before their dot product.
-That *QK normalization* bounds the scale of attention scores, a different
-problem from normalizing the residual stream. A model manifest should
-state both locations independently.
+## The feed-forward network
 
-## The feed-forward network supplies per-position capacity
-
-The original block used two matrices with a ReLU, the element-wise function
-$\max(0,z)$, between them. A common gated
-alternative is **@gls-swiglu** [@shazeer2020glu]:
+The 2017 FFN used two matrices with a ReLU, the function $\max(0,z)$, between
+them. Shazeer found in 2020 that gated variants,
+which multiply two projections element-wise, improved perplexity, a
+measure of how surprised a model is by held-out text [@shazeer2020glu], and LLaMA took @gls-swiglu [@touvron2023llama]:
 
 $$
 \operatorname{SwiGLU}(x)
 =\bigl(\operatorname{SiLU}(xW_g)\odot(xW_u)\bigr)W_d.
 $$
 
-Here $x\in\mathbb{R}^{d}$ is one residual vector;
-$W_g,W_u\in\mathbb{R}^{d\times d_f}$ are the gate and value projections;
-$W_d\in\mathbb{R}^{d_f\times d}$ projects back to model width; $d_f$ is the
-FFN hidden width; and
-$\operatorname{SiLU}(z)=z/(1+e^{-z})$ is applied element-wise. Ignoring biases,
-this gated FFN has $3dd_f$ parameters. A plain two-matrix FFN has $2dd_f$.
+Here $x$ is one position's vector, $W_g,W_u\in\mathbb{R}^{d\times d_f}$ are the
+gate and value projections, and $W_d\in\mathbb{R}^{d_f\times d}$ projects from
+the hidden width $d_f$ back to $d$. The SiLU, $z/(1+e^{-z})$, acts element-wise.
+Without biases the FFN has $3dd_f$ parameters, against $2dd_f$ for a plain one.
+A mixture-of-experts layer replaces this FFN with many, of which each token uses
+a few (@sec-moe-ssm-hybrids).
 
-That count explains the often-quoted “two-thirds” adjustment. A plain FFN with
-hidden width $4d$ has $8d^2$ parameters. Matching it with a three-matrix gated
-FFN requires $d_f=8d/3$, before rounding to a hardware-friendly multiple. The
-ratio is a budgeting rule, not an intrinsic property of SwiGLU. Actual models
-choose different expansion ratios, and equal matrix counts do not guarantee
-equal wall-clock time across kernels or hardware.
+The count explains a width that recurs in model configurations. A plain FFN of
+hidden width $4d$ has $8d^2$ parameters, and a gated one matches it at
+$d_f=8d/3$, the width LLaMA used [@touvron2023llama]. The 8B's 14,336 is $3.5d$
+[@grattafiori2024llama]. The rule only compares budgets, and the 8B's FFN is
+wider than a 2/3 rule would make it. Each of its FFNs holds 176 million
+parameters against 42 million for its attention, four-fifths of the block. That
+share says where the parameters are, not where facts are stored
+(@sec-interpretability).
 
-Attention and the FFN play different roles, but claims that one stores
-“knowledge” while the other only “routes” it are interpretations, not tensor
-invariants. Ablations, which disable a component and measure the change, can
-localize behavior; the forward equations alone do not say which component
-holds which behavior.
+## Causal self-attention
 
-## Causal self-attention with explicit shapes
+Attention began in translation. Translators of 2014 squeezed the source sentence
+into one fixed-length vector, so Bahdanau et al. had the decoder search the
+source for the parts relevant to each word it wrote [@bahdanau2015neural].
+Vaswani et al. made such searches the only exchange between positions and
+dropped recurrence, so training could process a sequence in parallel
+[@vaswani2017attention].
 
 Self-attention gives each position three learned projections of its vector: a
-query, a key, and a value. A position's query is compared with the keys of the
-positions it may read, and the normalized comparison scores weight a sum of
-those positions' values. The computation is split into several heads, parallel
-attention operations that each use their own narrower projections.
-
-Here, for one sequence, let
-$X\in\mathbb{R}^{S\times d}$. Assume equal query, key, and value head widths.
-Let $H_q$ be the number of query heads,
-$H_{kv}$ the number of distinct key-value heads, and $d_h$ the width of one
-head. Learned projections produce
+query, a key, and a value. A query is compared by dot product with the keys of
+the positions it may read, and the output is a weighted sum of their values.
+Heads are parallel copies of this with narrower projections, so that one head can
+read a different set of positions than another, as the heatmaps below show. For one sequence
+$X\in\mathbb{R}^{S\times d}$, with $H_q$ query heads, $H_{kv}$ distinct
+key-value heads, and head width $d_h$, the projections produce
 
 $$
 Q\in\mathbb{R}^{S\times H_q\times d_h},
@@ -201,8 +187,8 @@ Q\in\mathbb{R}^{S\times H_q\times d_h},
 K,V\in\mathbb{R}^{S\times H_{kv}\times d_h}.
 $$
 
-Each query head $a$ is assigned to a key-value head $g(a)$. For query position
-$i$, its output is
+Query head $a$ reads the key-value head $g(a)$ assigned to it. For query
+position $i$,
 
 $$
 \alpha_{ij}^{(a)}
@@ -214,27 +200,33 @@ $$
 z_i^{(a)}=\sum_{j=1}^{S}\alpha_{ij}^{(a)}v_j^{(g(a))}.
 $$
 
-Here $q_i^{(a)}$ is the query for head $a$ at position $i$;
-$k_j^{(g(a))}$ and $v_j^{(g(a))}$ are the selected key and value at position
-$j$; $\alpha_{ij}^{(a)}$ is their normalized attention weight; and $M$ is the
-mask. For ordinary causal attention, $M_{ij}=0$ when $j\le i$ and
-$M_{ij}=-\infty$ when $j>i$. The $-\infty$ entries become zero probability
-after softmax. Padding, packed documents, sliding windows, and prefix-language
-models require different masks.
+Here $q_i^{(a)}$ is head $a$'s query at position $i$, and $k_j^{(g(a))}$ and
+$v_j^{(g(a))}$ are the key and value it reads at position $j$, with weight
+$\alpha_{ij}^{(a)}$. The mask $M$ is $0$ where $j\le i$ and $-\infty$ where
+$j>i$, which softmax turns into zero weight. A batch of requests of different
+lengths also masks the filler after the shorter ones. In the 8B, $H_q=32$, $H_{kv}=8$,
+and $d_h=128$, so four query heads share each key-value head
+[@grattafiori2024llama]. The concatenated head outputs, projected, form the block's update. Interpretability work reads a head as a query-key part that
+selects what to read and an output-value part that writes (@sec-interpretability).
 
-The $\sqrt{d_h}$ divisor keeps score variance from growing with head width
-under common initialization assumptions [@vaswani2017attention]. Concatenating
-the $H_q$ head outputs and applying an output projection returns a width-$d$
-update for the residual addition.
+The mask is also where training data enters the architecture. When pretraining
+packs several documents into one sequence, a plain causal mask lets each
+document read the ones before it. Llama 3 masks attention across documents, and
+Meta found that this mattered little in standard pretraining but mattered in
+continued pretraining on very long sequences [@grattafiori2024llama].
 
-When $H_qd_h=d$ and biases are omitted, the query and output projections hold
-$2d^2$ parameters. The key and value projections hold
-$2dH_{kv}d_h$. Standard multi-head attention (MHA), with $H_{kv}=H_q$,
-therefore uses $4d^2$ projection parameters. Grouped-query and multi-query
-attention (GQA and MQA, defined later in this chapter) let several query heads
-share one key-value head. They reduce the K/V term and the key-value cache
-described below, while dense query-key interaction still scales with
-$S^2H_qd_h$.
+A very large score gives one key nearly all of the softmax weight and the
+others almost no gradient. Dividing by $\sqrt{d_h}$ keeps score variance
+from growing with head width under common initialization assumptions
+[@vaswani2017attention], but scores can still grow as training moves the weights, an instability Wortsman et al. reproduced in
+small models [@wortsman2023small]. @gls-qk-norm normalizes each query and key
+before their dot product, which limits how large a score can get
+(@sec-scaling-laws). Gemma 3 uses it in place of Gemma 2's cap, which squashed
+scores after they were computed [@gemmateam2025gemma3].
+
+With $H_qd_h=d$ and no biases, the query and output projections hold $2d^2$
+parameters and the key and value projections $2dH_{kv}d_h$: 42 million per layer
+in the 8B, against 67 million with a key-value head per query head.
 
 ```{figure}
 //| figure: causal-attention
@@ -242,18 +234,29 @@ $S^2H_qd_h$.
 //| fig-cap: "Three heads of Qwen2.5-0.5B over a real sentence (the figure opens on layer 5, head 5), from the pre-softmax scores q·kᵀ/√d_h of one forward pass. Rows are queries, columns are keys, and the hatched upper triangle is the causal mask, so each row is normalized over its own position and those before it. The row panel follows the chosen query through the score, the mask, and the softmax. The divisor c rescales the scores (the model uses c = √d_h = 8); with the mask off, the same q and k give weight to future keys, which the model never computes. The weights show where this head reads in this sentence, not why the model predicts what it does."
 ```
 
-A dense attention layer forms $S^2$ query-key relationships across a full
-sequence. The arithmetic is therefore quadratic in $S$. A naive
-implementation also materializes an $S\times S$ score matrix, but that
-temporary storage is not required by the mathematical definition.
+## What attention costs as the context grows
 
-## Position enters through queries and keys
+Every allowed query-key pair costs a dot product and a weighted add in each
+head, about $4d$ operations across the heads. A causal prompt of $S$ tokens has
+about $S^2/2$ pairs per layer, so attention costs about $2LdS^2$ operations,
+while the model's $N$ parameters, 8.03 billion in the 8B, cost about $2N$
+operations per token, $2NS$ in all (a multiply and an add counted separately).
+For the 8B the two are equal at $S=N/(Ld)$, about 61,000 tokens. Attention adds about 7 percent to
+the arithmetic of a 4,000-token prompt, but at 128K tokens it costs twice as
+much as all the weight matrices together.
 
-Unmasked content-only self-attention is permutation-equivariant: permuting the
-input positions permutes its outputs. A causal mask already imposes a direction,
-but it does not give equal content vectors an explicit distance representation.
-**@gls-rope** applies a position-dependent rotation to pairs of query and key
-coordinates [@su2021roformer]. For an even rotated width $d_R$, define
+A naive implementation also writes the $S\times S$ score matrix to memory. @gls-flashattention
+computes the same result in tiles without storing that matrix
+[@dao2022flashattention], and @sec-compilers-kernels covers how. It leaves the
+arithmetic and the number of cached keys and values unchanged.
+
+## Where position enters
+
+Nothing so far tells attention where a token sits. The causal mask gives a
+direction but no distance, so a key with the same content gets the same score
+three positions back or three hundred. @gls-rope rotates pairs of query and key
+coordinates by angles proportional to position [@su2021roformer]. For an even
+rotated width $d_R$, define
 
 $$
 \omega_r=\theta^{-2r/d_R},
@@ -266,10 +269,10 @@ R_p^{(r)}=
 \quad 0\le r<d_R/2.
 $$
 
-Here $\theta>0$ is the frequency base; $r$ indexes a pair of rotated
-coordinates; $\omega_r$ is that pair's angular frequency; and $p$ is token
-position. Let $R_p$ be the block-diagonal matrix made from all
-$R_p^{(r)}$. Then
+Here $\theta>0$ is the frequency base, $r$ indexes a pair of coordinates with
+angular frequency $\omega_r$, and $p$ is the token position. Pair $0$ turns once
+every $2\pi\approx6.3$ positions and later pairs more slowly. With $R_p$ the
+block-diagonal matrix of all $R_p^{(r)}$,
 
 $$
 q_i'=R_iq_i,
@@ -279,50 +282,32 @@ k_j'=R_jk_j,
 q_i'{}^\top k_j'=q_i^\top R_{j-i}k_j.
 $$
 
-Here $q_i$ and $k_j$ are unrotated query and key vectors; $R_i$ and $R_j$ use
-the configured frequency schedule; and the last identity shows that the
-*positional part* of their dot product depends on relative offset $j-i$.
-RoPE does not make the complete attention score a function of distance alone;
-the content vectors still matter.
+Here $q_i$ and $k_j$ are the unrotated query and key, so the positional part of
+each score depends only on the offset $j-i$.
 
-The frequency base, the fraction of dimensions rotated, and any scaling used
-for context extension belong in the architecture specification recorded with
-the checkpoint. Changing them after training is an adaptation experiment, not
-a metadata edit. @gls-rope is common; an alternative, ALiBi, adds a
-head-specific linear distance penalty to each causally valid score
-[@press2022alibi]:
+The base sets how slowly the slowest pair turns. With 128-wide heads fully
+rotated, that pair completes a turn about every 54,000 positions at RoFormer's
+$\theta=10{,}000$ [@su2021roformer] and about every 2.6 million at Llama 3's
+500,000, which Meta chose to support longer contexts. Llama 3 405B was pretrained on
+sequences of up to 8K tokens and reached 128K in six further stages
+[@grattafiori2024llama] (@sec-mid-training). Because a new base needs such
+training, the base belongs to the checkpoint. ALiBi, proposed to let models read sequences longer than they trained on,
+instead subtracts a fixed per-head penalty proportional to distance
+[@press2022alibi].
 
-$$
-s_{ij}^{(a)}=
-\frac{q_i^{(a)\top}k_j^{(a)}}{\sqrt{d_h}}
--m_a(i-j)+M_{ij}.
-$$
+## Prefill, decode, and the key-value cache
 
-Here $m_a>0$ is a fixed slope for head $a$; $i-j$ is non-negative for an
-allowed past position; and $M_{ij}$ is the causal mask defined earlier. ALiBi
-introduces no learned position vectors. Long-context behavior under either
-method depends on training length, frequency or slope configuration, later
-adaptation, and the evaluation distribution.
+A served model generates one token at a time and feeds each back in.
+@gls-prefill runs the whole prompt through the model in one pass, keeps every
+layer's keys and values for every prompt position, and takes the first new token
+from the last position's logits. @gls-decode then runs one new position at a
+time: its query attends to the kept keys and values, and its own keys and values
+are appended.
 
-## Prefill creates the cache; decode reuses it
-
-Autoregressive serving generates one token at a time and feeds each generated
-token back as input. That loop has two phases that a full-sequence training
-diagram does not show. The first pass is **@gls-prefill**: it reads the entire
-prompt under the causal mask, produces logits at its positions, and populates
-keys and values for the prompt. The logits at the last prompt position predict
-the first generated token. The positions can run in parallel, although serving
-systems may split a long prefill into chunks. The second phase is
-**@gls-decode**: it processes one new position per sequence, attends from
-that new query to stored past keys and values, selects or samples a token,
-appends that position's keys and values, and repeats.
-
-In standard causal self-attention with a fixed prefix, a past position's key
-and value at a given layer do not change during later decode steps. Storing
-them in a key-value (KV) cache and reusing them avoids projecting the whole
-prefix again. A dense decode step still reads the retained cache, making it a
-bandwidth cost as well as a capacity cost. For a ragged batch, whose sequences
-have different cached lengths, the persistent KV tensor payload is
+Keeping them is valid because of the mask. Position $i$'s vector at every layer
+depends only on positions up to $i$, so a later token cannot change an earlier
+position's keys and values, and they can be stored once in the key-value (KV)
+cache. For sequences of different lengths the stored payload is
 
 $$
 M_{\mathrm{KV}}
@@ -331,31 +316,29 @@ M_{\mathrm{KV}}
 \quad\text{bytes}.
 $$
 
-Here $B$ is the number of resident sequences; $S_r$ is the cached length of
-sequence $r$; $L$ is the number of attention layers; $H_{kv,\ell}$ is the
-number of distinct KV heads in layer $\ell$; $d_{k,\ell}$ and $d_{v,\ell}$ are
-the key and value elements per head; and $b$ is bytes per cached element. For
-uniform length $S$ and equal $d_k=d_v=d_h$, this reduces to
-$2LBSH_{kv}d_hb$. Real servers also have allocation blocks, metadata, padding
-or fragmentation, quantization scales, speculative or beam state, prefix
-sharing, and possible offload. The formula is the dense tensor payload, not
-total process memory.
+Here $B$ is the number of resident sequences and $S_r$ the cached length of
+sequence $r$. $L$ is the number of attention layers, $H_{kv,\ell}$ the KV heads
+in layer $\ell$, $d_{k,\ell}$ and $d_{v,\ell}$ the key and value widths per
+head, and $b$ the bytes per element. For uniform length and $d_k=d_v=d_h$ it is
+$2LBSH_{kv}d_hb$, before a server's allocation blocks and metadata.
 
-With cache reuse, dense attention for one new token is linear in retained
-length $S$ per layer, omitting head and dimension factors. Generating $T$ new
-tokens after a prompt of length $P$ therefore performs attention work
-proportional to $TP+T^2$ across decode. Cache reuse prevents repeated prefix
-projection; it does not make long decode constant-time.
+For the 8B in BF16, a two-byte number format, that is $2\times32\times8\times128\times2$ bytes, 128 KiB per
+token: about half a gigabyte for a 4,000-token prompt and about 17 GB at the
+full 128,000-token window. Decode reads the whole cache at every step, so it costs bandwidth as well as space. @sec-serving-problem turns these bytes into the
+number of requests one H100 can hold.
 
-The cell below checks both statements on a two-layer model with random
-weights. It decodes greedily along two paths: one recomputes every position of
-every layer under the causal mask, and the other appends each new position's
-keys and values to a per-layer cache and attends from the new query alone. It
-asserts that the two paths reach the same hidden state at every step and that
-the cached path performs exactly $TP+T(T+1)/2$ query-key products per layer.
-The cache is valid because of the causal mask: set `mask = 0` and the
-assertion fails, since later tokens now change the first layer's outputs at
-earlier positions, and with them the second layer's keys and values.
+With the cache, a new token compares its query with $S$ stored keys per layer,
+which is linear in $S$. Generating $T$ tokens after a $P$-token prompt costs
+attention work proportional to $TP+T^2/2$, far less than recomputing the prefix for
+each token but still growing with every token.
+
+The cell below decodes greedily with a two-layer random model twice, once
+recomputing every layer under the causal mask and once from a per-layer cache.
+It asserts that both reach the same hidden state at every step and that the
+cached path performs exactly $TP+T(T+1)/2$ query-key products per layer. Set
+`mask = 0` and the assertion fails, because later tokens then change the first
+layer's outputs at earlier positions, and with them the second layer's keys and
+values.
 
 :::: {.runnable}
 ```python
@@ -367,20 +350,24 @@ d, V, L, P, T = 32, 64, 2, 32, 128  # width, vocabulary, layers, prompt, new tok
 emb = rng.normal(size=(V, d))
 W = rng.normal(size=(L, 4, d, d)) / np.sqrt(d)  # W_Q, W_K, W_V, W_O per layer
 
+products = {"recompute": [], "cache": []}  # query-key products in layer 0, per step
+
 def full(seq):  # recompute every position of every layer under the causal mask
     x = emb[seq]
     mask = np.triu(np.full((len(seq), len(seq)), -np.inf), 1)  # try: mask = 0
-    for Wq, Wk, Wv, Wo in W:
+    for l, (Wq, Wk, Wv, Wo) in enumerate(W):
         s = (x @ Wq) @ (x @ Wk).T / np.sqrt(d) + mask
+        if l == 0: products["recompute"].append(np.isfinite(s).sum())  # unmasked scores
         a = np.exp(s - s.max(1, keepdims=True))
         x = x + (a / a.sum(1, keepdims=True)) @ (x @ Wv) @ Wo
     return x[-1]
 
 def step(tok, cache):  # one new position against the cached keys and values
     x = emb[tok]
-    for (Wq, Wk, Wv, Wo), c in zip(W, cache):
+    for l, ((Wq, Wk, Wv, Wo), c) in enumerate(zip(W, cache)):
         c["K"].append(x @ Wk); c["V"].append(x @ Wv)
         s = np.array(c["K"]) @ (x @ Wq) / np.sqrt(d)
+        if l == 0: products["cache"].append(len(s))  # one product per cached key
         a = np.exp(s - s.max())
         x = x + (a / a.sum()) @ np.array(c["V"]) @ Wo
     return x
@@ -389,15 +376,15 @@ seq = list(rng.integers(V, size=P))
 cache = [{"K": [], "V": []} for _ in range(L)]
 for tok in seq:  # prefill, position by position for brevity
     h = step(tok, cache)
-work_cache, work_full, gap = [], [], 0.0
+products["cache"].clear()
+gap = 0.0
 for _ in range(T):
     gap = max(gap, np.abs(h - full(seq)).max())  # same state from both paths
     seq.append(int(np.argmax(h @ emb.T)))        # greedy decode, tied embeddings
     h = step(seq[-1], cache)
-    n = len(seq)
-    work_cache.append(n)                 # query-key dot products per layer
-    work_full.append(n * (n + 1) // 2)
-assert gap < 1e-9 and sum(work_cache) == T * P + T * (T + 1) // 2
+work_cache = np.array(products["cache"])    # P+1, P+2, ..., P+T
+work_full = np.array(products["recompute"])  # the prefix before each token, recomputed
+assert gap < 1e-9 and work_cache.sum() == T * P + T * (T + 1) // 2
 
 t = np.arange(1, T + 1)
 plt.plot(t, work_full, label=f"recompute prefix: {sum(work_full):,} in total")
@@ -410,74 +397,70 @@ plt.legend()
 ```
 ::::
 
-The cache scales linearly with resident tokens. Whether it exceeds model
-weights depends on all the quantities above, plus weight and cache precision.
-Therefore no single crossover length is a property of Transformers in general.
+## Sharing key-value heads: MHA, GQA, and MQA
 
-@fig-kv-sharing, in the next section, uses explicit assumptions: 32 layers,
-128-wide heads, two bytes per KV element, batch size one, and 7 billion
-two-byte weight parameters. Its MHA, GQA, and MQA cases differ only in
-$H_{kv}$, so every value follows directly from the cache equation.
+The 17 GB comes from one line of Table 3, the 8 key-value heads. Multi-head
+attention (MHA), the 2017 design, gives each query head its own key-value head
+[@vaswani2017attention]. In 2019 Shazeer traced slow decoding to reloading the
+key and value tensors at every step and proposed multi-query attention (MQA), one
+key-value head for all query heads, at a minor loss of quality
+[@shazeer2019fast]. Grouped-query attention (GQA), from 2023, sits between them
+with $1<H_{kv}<H_q$ [@ainslie2023gqa]. Meta chose eight heads for Llama 3 to
+speed up inference and shrink the decoding cache [@grattafiori2024llama].
 
-## MHA, GQA, and MQA change KV-head sharing
+With all else fixed, GQA divides MHA's cache by $H_q/H_{kv}$ and MQA divides it
+by $H_q$. In the 8B's shape MHA would store 512 KiB per token, so the 128,000-token
+request would keep 67 GB, which does not fit beside 16 GB of weights on an 80 GB
+H100. MQA would keep about 2 GB.
 
-Multi-head attention (MHA) uses $H_{kv}=H_q$: every query head has its own key
-and value head [@vaswani2017attention]. Multi-query attention (MQA) uses
-$H_{kv}=1$, so all query heads share one key and value head
-[@shazeer2019fast]. Grouped-query attention (GQA) chooses an intermediate
-$1<H_{kv}<H_q$ and assigns several query heads to each KV head
-[@ainslie2023gqa].
-
-Under the dense-payload formula, changing MHA to GQA reduces cache bytes by
-$H_q/H_{kv}$ when all other dimensions stay fixed. Changing MHA to MQA reduces
-them by $H_q$. These are exact storage ratios, not quality claims. Ainslie et
-al. reported that an MHA checkpoint could be converted to GQA and trained
-further, or uptrained, using 5% of its original pretraining compute, with
-quality close to MHA and speed comparable to MQA in their experiments
-[@ainslie2023gqa]. The result supports GQA as a
-useful design point; it does not prove one KV-head count is optimal for every
-model and context length.
+The ratios are exact, but quality was measured only on particular models. Ainslie et al. converted MHA checkpoints to GQA and trained them further
+with 5 percent of the original pretraining compute, which they called
+uptraining, and reported quality close to MHA at a speed close to MQA
+[@ainslie2023gqa]. That does not show that eight heads suit every model.
 
 ```{figure}
 //| figure: kv-head-sharing
 //| label: fig-kv-sharing
-//| fig-cap: "Head sharing and KV cache bytes in this chapter's 7B-class configuration: 32 layers, 32 query heads of width $d_h=128$, two-byte cache elements, batch size one, and 7 billion two-byte weights. The upper panel draws one layer. Each query head reads the key-value head assigned to it, and each filled tile holds one head's key or value for one token, so the cached payload is proportional to the number of filled tiles. The MLA option, defined in the next section, replaces the tiles with the latent $c^{KV}$ and a RoPE key, $d_c+d_h^R$ elements per layer, using DeepSeek-V2's widths $d_c=4d_h$ and $d_h^R=d_h/2$ in this 32-layer configuration. The chart plots the cache equations against context length on log axes: the chosen layout is the solid line, the other cases among MHA, GQA with eight KV heads, MQA, and MLA are dashed, and the horizontal line is the weights. The open circle marks where the chosen cache equals the weights. Allocator overhead and runtime workspace are excluded."
+//| fig-cap: "Head sharing and KV cache bytes in the 8B's attention shape: 32 layers, 32 query heads of width $d_h=128$, two-byte cache elements, batch size one. The upper panel draws one layer. Each query head reads the key-value head assigned to it, and each filled tile holds one head's key or value for one token, so the cached payload is proportional to the number of filled tiles. The MLA option replaces the tiles with the latent $c^{KV}$ and a RoPE key, $d_c+d_h^R$ elements per layer, using DeepSeek-V2's widths $d_c=4d_h$ and $d_h^R=d_h/2$ in this 32-layer shape. The chart plots the cache equations against context length on log axes: the chosen layout is the solid line, and the others among MHA, GQA with eight KV heads, MQA, and MLA are dashed. Sizes are in GiB, $2^{30}$ bytes, so the default reading of 15.6 GiB at 128,000 tokens is the 17 GB of the text. The horizontal line is 7 billion two-byte weights, 13 GiB, a little under the 8B's 15 GiB, and the open circle marks where the chosen cache equals it. Allocator overhead and runtime workspace are excluded."
 ```
 
-## MLA changes the cached representation
+## Caching a compressed latent: MLA
 
-Multi-head latent attention (MLA), introduced in DeepSeek-V2, obtains its main
-saving from a compressed cached representation rather than from sharing KV
-heads [@deepseek2024v2]. It projects each residual vector into a
-low-dimensional latent $c_i^{KV}\in\mathbb{R}^{d_c}$, from which content keys
-and values are derived.
-A separate small RoPE key component is retained because applying a
-position-dependent rotation prevents the full key projection from being
-absorbed into later matrix multiplications, that is, merged ahead of time into
-another weight matrix.
-
-In the DeepSeek-V2 construction, the per-position payload is
+Sharing heads stores fewer heads. Multi-head latent attention (MLA), from
+DeepSeek-V2 in 2024, stores something smaller [@deepseek2024v2]. Each position's
+vector is projected to a low-dimensional latent $c_i^{KV}\in\mathbb{R}^{d_c}$,
+the cache keeps the latent, and every head's keys and values are derived from
+it. A small separate key carries RoPE, because a position-dependent rotation
+would stop the key projection from being merged ahead of time into another
+weight matrix. The payload is
 
 $$
 M_{\mathrm{MLA}}=LBS(d_c+d_h^R)b\quad\text{bytes}.
 $$
 
-Here $d_c$ is the joint KV latent width; $d_h^R$ is the decoupled RoPE-key
-width; and $L$, $B$, $S$, and $b$ have the meanings defined for the dense cache.
-DeepSeek-V2 sets $d_c=4d_h$ and $d_h^R=d_h/2$, or $4.5d_h$ cached elements per
-position and layer. A conventional equal-width MQA cache stores $2d_h$
-elements, so MLA is not generically “smaller than MQA.” During optimized
-decode, the up-projection matrices can be absorbed into the query and output
-projections; full per-head K and V need not be explicitly reconstructed.
+Here $d_c$ is the latent width and $d_h^R$ the RoPE key's width. DeepSeek-V2
+sets $d_c=4d_h$ and $d_h^R=d_h/2$, or $4.5d_h$ elements per position and layer.
+In the 8B's shape that is 576 elements against GQA's 2,048, so MLA stores 36 KiB per token
+and 4.7 GB for the 128K-token request: more than MQA's $2d_h$ elements, but with
+keys and values for every head. In decode the up-projections can be absorbed
+into the query and output projections, so those keys and values are never rebuilt. DeepSeek reported a smaller cache than its MHA baseline and better
+results on most listed metrics [@deepseek2024v2], evidence for its recipe rather
+than a ranking against GQA.
 
-DeepSeek reported lower cache requirements than its MHA baseline and better
-results on most listed metrics in its controlled ablations. That is evidence
-for the reported architecture and training recipe, not a general theorem that
-latent attention dominates GQA.
+## Layers that read only a window
 
-## Separate arithmetic, temporary memory, and persistent state
+A local layer attends only
+to the last $W$ positions, so it holds at most $W$ tokens of cache: with a
+1,024-token window, one layer of the 8B's shape would keep 4 MB of the
+128K-token request instead of 520 MB. Gemma 3, in 2025, uses five such layers
+per global one, with little change in perplexity. In an ablation of the ratio on a 2B model
+with a 32K-token prompt, the cache's share of memory fell from 60 percent with
+global attention alone to under 15 percent with one global layer in four and
+1,024-token windows [@gemmateam2025gemma3]. The cost is reach: reading far back falls to the global layers.
 
-Several techniques called “efficient attention” act on different resources:
+## Which resource each technique changes
+
+Techniques that make attention cheaper act on different resources:
 
 | Technique | Changes attention result? | Main resource changed | What remains |
 |---|---|---|---|
@@ -486,88 +469,46 @@ Several techniques called “efficient attention” act on different resources:
 | MLA | Yes; K/V content uses a latent factorization | Cached representation and associated bandwidth | Dense position coverage unless combined with sparsity |
 | Trained sparse attention | Yes; only selected positions or blocks enter the main attention | Main score/value arithmetic and memory traffic | Selector work and cache footprint depend on the design |
 
-**@gls-flashattention** tiles exact attention so the full score matrix need not
-be written to high-bandwidth memory [@dao2022flashattention]. It reduces IO and
-temporary activation memory during training and prefill. It does not by itself
-change the number of past key/value elements retained for decode.
-
-Sparse attention changes the mathematical connectivity. Native sparse
-attention jointly trains three gated branches: compressed coarse-grained
-tokens, selected fine-grained blocks, and a local sliding window
-[@yuan2025nsa]. DeepSeek Sparse Attention (DSA) is a distinct later design. Its
-low-dimensional lightning indexer ranks past tokens, after which the main MLA
-path attends to a selected top-$k$ subset [@deepseek2025v32]. The main attention
-work moves from all $S$ past positions toward $k\ll S$, but the indexer reported
-for DeepSeek-V3.2 still scores all query-key pairs and remains quadratic at a
-smaller dimension. Selector error, continued-training cost, and retained cache
-state also count. Sparse selection does not automatically delete the full
-cache.
+Trained sparse attention changes which positions a query reads, and the model
+learns the selection. Native sparse attention, in 2025, trains three gated
+branches together: compressed coarse-grained tokens, selected fine-grained
+blocks, and a local sliding window [@yuan2025nsa]. DeepSeek Sparse Attention,
+introduced with DeepSeek-V3.2, ranks past tokens with a small low-dimensional
+indexer, and the main MLA path reads only the top $k$ of them
+[@deepseek2025v32]. The main attention's work falls from $S$ positions toward
+$k\ll S$, but the indexer still scores every pair at a smaller width, and
+selection alone leaves the full cache in memory, and the model must be trained
+or further trained to use the selector. @sec-structured-long-context covers what
+these designs change for a server.
 
 ::: {.callout-important}
 ## What's contested
 
-There is no single efficiency frontier independent of workload. GQA has a
-simple dense computation and an exact head-count storage formula. MLA changes
-the factorization and may reduce cache further under a matched recipe. Learned
-sparsity reduces the number of positions each query covers, but adds a
-selector whose recall and hardware efficiency must be measured. Training loss,
-long-context task quality, prefill throughput, decode latency, resident batch
-size, and implementation maturity can rank the same candidates differently.
+Which attention design gives the most quality per byte of cache is unsettled,
+because the answer depends on what is measured. Ainslie et al. found GQA close
+to MHA in quality [@ainslie2023gqa]. DeepSeek reports that MLA beat its MHA
+baseline with a smaller cache, and built its sparse attention on MLA
+[@deepseek2024v2; @deepseek2025v32]. Gemma 3 kept GQA and made most layers local
+[@gemmateam2025gemma3]. Trained sparsity adds a selector whose recall has to be
+measured [@yuan2025nsa]. Long-context quality, prefill throughput, decode
+latency, and the number of requests that fit can rank the same candidates
+differently, and each comparison holds fixed a recipe the others vary.
 :::
 
 ::: {.callout-tip}
-## Constraint arrow
+## Lower-layer constraint
 
-The tokenizer fixes vocabulary size $V$ and the sequence lengths presented to
-this architecture. This chapter then fixes model width, block count, head
-dimensions, mask semantics, position scheme, and cache representation. Those
-choices become tensor shapes and memory demand for @sec-training-at-scale and
-@sec-serving-problem. A serving kernel may implement the equations more
-efficiently, but it cannot silently change their mask, head mapping, or
-checkpoint row meanings.
+Decode memory traffic bears on the 8B's key-value head count, which was fixed
+before training began. Every decode step reads every cached key and value, the
+cost Shazeer named in 2019 [@shazeer2019fast], and Meta gives faster inference
+and a smaller decode cache as its reason for eight heads
+[@grattafiori2024llama]. On the H100
+of @sec-serving-problem, which reads memory at 3.35 TB/s, the 128K-token
+request's 17 GB of cache takes at least 5 ms to read per generated token, about
+as long as the weights. With 32 heads a single 128,000-token request would not fit. Nor can serving
+change the count, since a model trained with 32 key-value heads needs uptraining
+to run with 8.
 :::
-
-## Record the architecture as a contract
-
-A reproducible decoder specification should name at least:
-
-- vocabulary size, embedding width, output projection shape, and weight tying;
-- block count, model width, FFN width, activation, and all bias settings;
-- residual ordering, normalization locations, type, epsilon, and precision;
-- query-head count, KV-head count, head width, and query-to-KV mapping;
-- attention mask, document-boundary behavior, and any local or sparse pattern;
-- position mechanism, RoPE base and rotated dimensions, plus scaling rules;
-- cache representation, element type, quantization scale granularity, and
-  payload bytes per token;
-- final normalization and any logit scaling or clipping.
-
-Names such as “LLaMA-like” or “GQA” leave several of these fields undefined.
-The serialized model configuration, checkpoint tensors, training code, and
-serving engine must agree on the same contract.
-
-## Validate before the full training run
-
-1. **Check shapes and parameter counts.** Derive every projection shape and
-   reconcile the total with serialized tensors, including tied parameters.
-2. **Test causality.** Perturb future tokens and confirm earlier logits do not
-   change. Include padding, packed documents, and prefix masks where used.
-3. **Compare a reference attention path.** On small tensors, compare the
-   optimized kernel with a straightforward high-precision implementation and
-   declare numerical tolerances.
-4. **Test cached equivalence.** Confirm token-by-token decode logits match a
-   full-prefix forward pass within tolerance at every position.
-5. **Measure cache bytes.** Compare allocated and payload memory against the
-   declared formula across batch sizes and sequence lengths.
-6. **Exercise position boundaries.** Test the trained length, the deployed
-   maximum, and offsets used by prefix caching or sequence packing.
-7. **Ablate architecture choices.** Compare normalization, FFN, head sharing,
-   and position candidates under matched parameter, token, and compute budgets.
-8. **Benchmark end to end.** Report training throughput, prefill latency,
-   decode latency, maximum resident batch, and quality on the target workload.
-
-The block fits in one diagram, and its specification spans from token ids
-to serving memory. A precise description states the mathematical
-operation, its tensor layout, and its runtime representation separately.
 
 ## Further reading
 
