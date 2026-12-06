@@ -1,23 +1,32 @@
 # Frameworks and Automatic Differentiation {#sec-frameworks-autodiff}
 
-A machine-learning framework defines the executable contract between model code
-and hardware. That contract covers tensor values, operator semantics, derivative
-rules, device placement, distributed layout, and execution mode. A program can
-be mathematically sound and still fail because one of these parts is undefined,
-unsupported, or interpreted differently by another backend.
+Here is the feed-forward block of a language model, as a Python function:
 
-This chapter follows that contract from a scalar loss to the work performed on
-devices. It first explains automatic differentiation, then the memory and
-correctness obligations of reverse mode, and finally the framework machinery
-that captures, compiles, dispatches, and distributes the resulting program. The
-hardware limits underneath it are introduced in @sec-accelerators-networking;
-the compiler and kernel pipeline continues in @sec-compilers-kernels.
+```python
+def swiglu(x, w1, w3, w2):             # x: (8192 tokens, 4096)
+    return (silu(x @ w1) * (x @ w3)) @ w2
+```
+
+Here `silu(t)` is $t$ times the sigmoid of $t$, and multiplying its output by a
+second projection `x @ w3` lets one branch gate the other.
+
+Suppose the shapes are those of Llama 3 8B: width 4,096, a hidden width of
+14,336, and 32 such blocks [@grattafiori2024llama]. The three weight matrices of
+one block hold 176 million numbers, and the 32 blocks hold 5.6 billion of the
+model's weights. Training
+feeds this function one sequence of 8,192 tokens, reduces the final output to a
+single number called the loss, and asks for the derivative of that number with
+respect to every weight, so that an optimizer can nudge each one. Getting those
+derivatives in reasonable time and memory, and then running the same function
+eagerly, compiled, and spread over eight GPUs, is the job of the framework. The
+hardware underneath is introduced in @sec-accelerators-networking, and the
+kernel that will run this block in @sec-compilers-kernels.
 
 ## Three ways to obtain a derivative
 
-Finite differences estimate a derivative by perturbing an input. For a scalar
-function $f$ evaluated at $x$, the forward-difference estimate for coordinate
-$i$ is
+The first idea is to measure it. Finite differences nudge one input and watch
+the output move. For a scalar function $f$ at $x$, the forward-difference
+estimate for coordinate $i$ is
 
 $$
 g_i^{(h)}=\frac{f(x+h e_i)-f(x)}{h}
@@ -25,16 +34,12 @@ g_i^{(h)}=\frac{f(x+h e_i)-f(x)}{h}
 +O(h)+O\!\left(\frac{\epsilon_{\mathrm{mach}}}{h}\right).
 $$
 
-Here, $x\in\mathbb{R}^n$ is the input, $e_i$ is the basis vector whose $i\text{th}$
-entry is one, $h$ is the nonzero step size, and $g_i^{(h)}$ is the estimate.
-The $O(h)$ term represents truncation error, while the
-$O(\epsilon_{\mathrm{mach}}/h)$ term represents scale-dependent floating-point
-round-off and cancellation. A smaller step reduces one error and can amplify
-the other. Computing every coordinate also requires one perturbation per input
-for forward differences, or two for central differences. That is unsuitable
-for producing a billion-parameter training gradient, although directional
-finite differences remain valuable as a gradient check.
-@fig-frameworks-autodiff-step measures both errors for one function.
+Here $e_i$ is the vector with a one in position $i$ and zeros elsewhere, $h$ is
+the step, and $\epsilon_{\mathrm{mach}}$ is the rounding error of the arithmetic.
+The $O(h)$ term is truncation error, which shrinks with the step. The other term
+is round-off, which grows as the step shrinks, because two nearly equal numbers
+are subtracted. Every step size therefore trades one error for the other, as
+@fig-frameworks-autodiff-step shows for one function.
 
 ```{figure}
 //| figure: finite-difference-step
@@ -42,130 +47,96 @@ finite differences remain valuable as a gradient check.
 //| fig-cap: "Error of the forward and central differences against the step $h$ for the runnable's $f(t)=t^2+\sin t$ at $x=2$, computed in the page in float64 or float32 arithmetic and compared with the exact $f'(x)=2x+\cos x$. As $h$ grows from a tiny step, round-off $O(\epsilon_{\mathrm{mach}}/h)$ falls until truncation takes over, $O(h)$ for the forward difference and $O(h^2)$ for the central one, so each method has a best step and a smaller $h$ only adds error. The dashed guides are those leading terms with this function's constants. In float32 the smallest errors are several orders of magnitude larger, which is why a gradient check runs in double precision."
 ```
 
-Symbolic differentiation transforms a mathematical expression into another
-expression. It can produce a useful closed form, but naive expansion can repeat
-shared subexpressions and cause expression swell. Control flow, mutation, calls
-into external libraries, and large tensor programs also require a richer
-program representation than an ordinary computer-algebra expression.
+The deeper problem is the count. Each weight needs its own forward pass, so one
+block would need 176 million extra evaluations for one gradient. Finite
+differences stay useful as a test for a gradient obtained another way.
 
-The third method, @gls-autodiff, composes a local derivative rule for each
-primitive in an executed numerical program while preserving the program's
-intermediate structure [@baydin2018survey]. The implementation may record an
-eager tape (a log of the operations in the order they ran), trace a graph,
-transform an intermediate representation, or rewrite source code. In ideal
-arithmetic it applies the chain rule exactly to the selected differentiable
-path; on a machine it evaluates that derivative at machine precision and still
-incurs rounding, overflow, and underflow. It does not differentiate a discrete
-branch decision. At a nondifferentiable point, the framework must choose a
-convention, return an undefined value, or raise an error.
+The second idea is to differentiate the formula as a student does, with a
+program rewriting the expression. Naive expansion repeats shared subexpressions
+until the result is far larger than the function, a blowup called expression
+swell, and a training step also has loops, in-place updates, and library calls
+that an algebra system's expressions do not describe.
 
-The history predates neural-network libraries. Wengert described a linear list
-of elementary evaluations in 1964 [@wengert1964]. Linnainmaa developed reverse
-accumulation for computer programs, and the method was later popularized for
-neural networks as backpropagation [@linnainmaa1976; @rumelhart1986]. Modern
-frameworks generalize that idea from scalar arithmetic to tensor operators.
+The third idea differentiates the program that actually ran. @gls-autodiff
+attaches a local derivative rule to each primitive operation, such as a
+matrix product or a sine, and composes the rules with the chain rule along the
+executed path [@baydin2018survey]. An implementation can log the operations as
+they run (a tape), trace them into a graph, or rewrite source code. It cannot
+differentiate a branch decision, so where the function has no derivative the
+framework picks a convention, returns an undefined value, or raises an error.
 
-## Linearization is the core interface
+The history predates neural networks. Wengert described a linear list of
+elementary evaluations in 1964 [@wengert1964], and Linnainmaa developed reverse
+accumulation for computer programs in 1976 [@linnainmaa1976]. The method became
+known to the field as backpropagation when Rumelhart and colleagues used it to
+train networks [@rumelhart1986]. Frameworks lift the same idea from scalars to tensor operators.
 
-Consider a differentiable function
+## Why the gradient is cheap
 
-$$
-f:\mathbb{R}^n\to\mathbb{R}^m.
-$$
+Take a function with $n$ inputs and $m$ outputs. Its Jacobian
+$J_f(x)\in\mathbb{R}^{m\times n}$ holds every local sensitivity, with entry
+$(j,i)$ equal to $\partial f_j(x)/\partial x_i$. For our block that matrix is far too large to
+write down, and the framework never does. It needs only the matrix applied to a
+vector, in one of two ways.
 
-Here, $n$ is the input dimension, $m$ is the output dimension, and
-$x\in\mathbb{R}^n$ is the point at which the function is evaluated. The
-Jacobian $J_f(x)\in\mathbb{R}^{m\times n}$ contains every local sensitivity,
-with entry $(j,i)$ equal to $\partial f_j(x)/\partial x_i$. Frameworks rarely
-need to materialize that whole matrix; they need its action on a vector.
+Forward mode computes a Jacobian-vector product (JVP), $J_f(x)v$, where the
+tangent $v\in\mathbb{R}^n$ is a direction of change in the input. A tangent
+that is zero except for a one at input $i$ returns column $i$ of the Jacobian,
+and any other $v$ returns a directional derivative. Forward mode carries the tangent along with each
+intermediate value and keeps nothing for later.
 
-Forward mode computes a Jacobian-vector product (JVP),
-
-$$
-\operatorname{JVP}_f(x;v)=J_f(x)v\in\mathbb{R}^m,
-$$
-
-where $v\in\mathbb{R}^n$ is an input tangent, a direction of change in the
-input. A basis tangent $v=e_i$ returns one column of the Jacobian, while an
-arbitrary $v$ returns a directional derivative. Forward mode propagates the
-tangent alongside each intermediate and does not need to retain a reverse tape.
-
-Reverse mode computes a vector-Jacobian product (VJP),
-
-$$
-\operatorname{VJP}_f(x;u)=J_f(x)^\mathsf{T}u\in\mathbb{R}^n,
-$$
-
-where $u\in\mathbb{R}^m$ is an output cotangent, a weighting over the outputs,
-and $\mathsf{T}$ denotes transpose. A basis cotangent returns one Jacobian row,
-transposed. If $L:\mathbb{R}^n\to\mathbb{R}$ is a scalar loss, the single
-number that training minimizes, then $m=1$ and the output seed $u=1$ produces
-the entire gradient in one reverse sweep:
+Reverse mode computes a vector-Jacobian product (VJP), $J_f(x)^\mathsf{T}u$,
+where the cotangent $u\in\mathbb{R}^m$ weights the outputs and $\mathsf{T}$ is
+transpose. Training has one scalar loss, so $m=1$. Seeding $u=1$ yields the
+whole gradient, one entry per weight, in a single backward sweep:
 
 $$
 \nabla L(x)=J_L(x)^\mathsf{T}1.
 $$
 
-The shape of the Jacobian determines the mode choice. A full Jacobian can be
-assembled from $n$ JVP columns or $m$ VJP rows, unless batching or structure
-reduces the work. Neural-network training has many inputs and one scalar loss,
-so reverse mode is the natural fit. Forward mode remains useful for directional
-derivatives, functions with few inputs and many outputs, and compositions such
-as Hessian-vector products [@jax2026autodiff].
+A full Jacobian takes $n$ JVPs or $m$ VJPs, so with 5.6 billion inputs and one
+output a single VJP does what 5.6 billion JVPs would. Forward mode remains the
+right tool for few inputs and many outputs, and for quantities such as
+the derivative of the gradient along a direction [@jax2026autodiff].
 
-The cheap-gradient result is a statement about operation counts, not about
-wall-clock time. Baur and Strassen proved a constant-factor bound for a
-rational straight-line computation, meaning a branch-free sequence of
-arithmetic operations, together with all of its first partial derivatives
-under a particular operation-count convention [@baur1983]. When only
-multiplications are counted in a polynomial evaluation, the constant is exactly
-3; other cost measures give other constants, and none of them depends on the
-number of inputs [@griewank2012]. This is why the gradient of a loss with
-respect to a billion parameters costs a small multiple of one forward pass
-rather than a billion of them. More generally, when
-primitive VJP rules have bounded relative cost, reverse arithmetic is
-$O(C_f)$ for a scalar function whose evaluation costs $C_f$. The bound does not
-include saved-tensor traffic, kernel launches, communication, synchronization,
-or the storage and writing of $n$ gradient values. Real backward time need not
-be a fixed multiple of forward time.
+The cost of that one sweep is bounded. Baur and Strassen proved a
+constant-factor bound for a rational straight-line computation, a branch-free
+sequence of arithmetic operations, together with all of its first partial
+derivatives [@baur1983]. When only multiplications are counted in a polynomial
+evaluation the constant is at most 3, other cost measures give other constants,
+and none depends on the number of inputs [@griewank2012]. The reason is local:
+each node's backward rule costs about what its forward rule did, and the sweep
+visits each node once. This is why the
+gradient with respect to billions of weights costs a small multiple of one
+forward pass instead of billions of them. The result counts arithmetic
+operations. It leaves out saved-tensor traffic, kernel launches, communication,
+and the writing of the gradient itself, so real backward time is not a fixed
+multiple of forward time.
 
 ## How reverse accumulation works
 
 An eager engine, which runs each operation as soon as the program calls it,
-records a directed acyclic graph (DAG) of the tensor operations that ran. Each
-node holds an output value and a backward rule that maps an incoming output
-adjoint, the sensitivity of the loss to that node's output, to contributions
-for its parents. In scalar notation, if node $v_i$ is consumed by later nodes,
-its accumulated adjoint is
+records a directed acyclic graph (DAG) of the operations that ran. Each node
+holds its output and a backward rule that turns the adjoint of its output, the
+sensitivity of the loss to that output, into contributions for its parents. If a
+node $v_i$ is used by several later nodes, its adjoint is the sum of what they
+send back:
 
 $$
 \bar v_i=\sum_{j\in\operatorname{succ}(i)}
 \bar v_j\frac{\partial v_j}{\partial v_i}.
 $$
 
-Here, $\bar v_i=\partial L/\partial v_i$ is the loss sensitivity of node
-$v_i$, $\operatorname{succ}(i)$ denotes its direct successors, and the sum
-collects one contribution from every use. Each node accumulates those
-contributions. The adjoint of the scalar output is seeded with one. Nodes are
-then processed in reverse topological order, so all downstream contributions
-have arrived before a node sends gradients to its parents. Vector-valued
-operators apply the transpose of a local Jacobian rather than a scalar
-derivative.
+Here $\bar v_i=\partial L/\partial v_i$ and $\operatorname{succ}(i)$ are the
+nodes that consume $v_i$. The scalar output is seeded with one, and nodes are
+visited in reverse topological order, so every consumer has reported before a
+node reports to its own parents. For vector-valued operators each node applies
+the transpose of its local Jacobian instead of a scalar derivative.
 
-```text
-forward:
-  execute each primitive and record its parents plus its local VJP rule
-
-reverse:
-  set every adjoint to zero and set the scalar output adjoint to one
-  visit nodes once in reverse topological order
-  add each node's VJP contribution to every parent adjoint
-```
-
-For $v_1=xy$, $v_2=\sin(x)$, and $z=v_1+v_2$, the backward sweep gives
-$\bar z=1$, $\bar v_1=\bar v_2=1$,
-$\bar x=\bar v_1y+\bar v_2\cos(x)=y+\cos(x)$, and
-$\bar y=\bar v_1x=x$. The two contributions to $x$ must be added.
+The sum matters in our block, because $x$ feeds two matrix products, one with
+`w1` and one with `w3`, and its gradient is the sum of two terms. The toy
+$z=xy+\sin(x)$ has the same shape, and its sweep gives
+$\bar x=y+\cos(x)$.
 
 ```{figure}
 //| figure: reverse-accumulation
@@ -173,13 +144,11 @@ $\bar y=\bar v_1x=x$. The two contributions to $x$ must be added.
 //| fig-cap: "Reverse accumulation on a recorded graph, computed in the page for the chosen $x$ and $y$. The forward pass fills in each node's value; the reverse sweep seeds $\bar z=1$ and sends one contribution $\bar v_j\,\partial v_j/\partial v_i$ along each edge, whose label is the local derivative. In $z=xy+\sin(x)$, $x$ has two consumers and receives two terms, $\bar x=y+\cos(x)$. The second graph is the runnable's $z=a+a$ with $a=x^2$: reverse topological order gives $\bar x=4x$, while the recursive schedule that propagates an already accumulated adjoint once per path counts a path twice and returns $6x$. The last step checks the sweep against a centered finite difference."
 ```
 
-The following runnable implements the scheduling invariant directly. The first
-case deliberately reuses a non-leaf node: $a=x^2$ and $z=a+a$. A recursive
-backward routine that propagates an already accumulated adjoint once per path
-returns the wrong answer for this graph, as the figure's second graph shows.
-Topological scheduling processes each node once and returns
-$\mathrm{d}z/\mathrm{d}x=4x=8$ at $x=2$; the code asserts that value and checks
-the second example against a centered finite difference.
+Order is the way this goes wrong. In the figure's second graph, $a=x^2$ is used
+twice in $z=a+a$. A recursive routine that pushes an already accumulated adjoint
+down once per path counts the path twice and returns $6x$, where $4x$ is right.
+Visiting each node once in reverse topological order avoids that, as the cell
+below does, asserting $\mathrm{d}z/\mathrm{d}x=8$ at $x=2$.
 
 :::: {.runnable}
 ```python
@@ -240,99 +209,95 @@ print("finite difference", round(numeric, 6), "analytic", round(x.grad, 6))
 ```
 ::::
 
-Real engines store vector VJP functions and only the saved tensors needed by
-those functions; they do not store a scalar local derivative on every edge.
-They also distinguish two kinds of accumulation. Fan-out contributions are
-summed inside one backward graph. Separately, parameter `.grad` buffers often
-persist across backward calls, so an optimizer loop, the code that updates
-parameters from their gradients, clears the buffers between steps
-[@pytorch2026autograd].
+Real engines keep vector VJP functions and only the saved tensors those
+functions need. Parameter `.grad` buffers persist across backward calls, so the
+optimizer loop, the code that updates the weights from their gradients, must
+clear them between steps [@pytorch2026autograd].
 
-## Differentiability is part of the operator contract
+## When the block becomes one operator
 
-Automatic differentiation is only as correct as the primitive rules it
-composes. Several cases require an explicit decision:
-
-- A nondifferentiable operation may use a documented subgradient, return zero,
-  propagate a `NaN`, or reject the request. Ties in `max`, clipping boundaries,
-  indices, sorting, and integer outputs deserve tests rather than assumptions.
-- A detach or stop-gradient operation intentionally cuts a path. Accidentally
-  copying a tensor through an API that drops history can do the same thing.
-- In-place mutation or an incorrect alias declaration can overwrite a value
-  saved for backward. Framework version counters catch many cases, but a custom
-  operator still has to declare mutation and aliasing correctly.
-- A custom derivative can connect external code to autodiff, but its backward,
-  JVP, batching, autocast (automatic casting to lower precision), tracing, and
-  higher-order behavior are separate
-  contracts. If an operation can be expressed with built-in tensor operators,
-  composition usually preserves more of those contracts automatically
-  [@pytorch2026extending].
-- Mixed precision, which runs selected operations in a lower-precision format,
-  changes both value and gradient numerics. FP16 training may need loss
-  scaling, which multiplies the loss by a constant so that small gradients do
-  not underflow; gradients must be unscaled before clipping or inspection, and
-  `NaN` or infinity detection belongs in the optimizer protocol.
-
-A gradient check compares an analytical directional derivative with a centered
-finite difference in double precision, away from discontinuities. For a
-high-dimensional input, the check picks a direction $r$ and compares
-$\nabla L(x)^\mathsf{T}r$ with
-$[L(x+hr)-L(x-hr)]/(2h)$. Here, $r$ is the test direction and $h$ is the finite
-difference step. This checks the whole gradient along one direction without
-constructing a coordinate-wise numerical gradient. Custom rules should also be
-checked at zero-size, broadcast, noncontiguous, and extreme inputs, and should
-receive a second-order gradient check if higher derivatives are promised
-[@pytorch2026gradcheck].
-
-## Reverse-mode memory and recomputation
-
-The forward pass saves tensors required by later VJP rules. It does not
-necessarily retain every intermediate, and saved tensors can be released as
-backward consumes them. Even so, these saved intermediates, called activations,
-can occupy far more memory than the dynamic graph's metadata. Total training
-memory also includes parameters, gradients, optimizer
-state, temporary workspaces, communication buffers, and allocator reserves.
-
-Activation checkpointing omits selected saved tensors and reruns part of the
-forward computation during backward. For a uniform chain of $n$ stages divided
-into segments of $k$ stages, a simple model for the number of simultaneously
-stored activation states is
+Written with built-in operations, `swiglu` needs no derivative from us, since the
+engine knows the rule for each of its five operations. Suppose we replace
+them by one fused operator, a kernel of the kind @sec-compilers-kernels builds,
+that computes the silu and the gate inside the matrix products so that $s$ is
+never written to memory. The framework cannot look inside a kernel, so we supply its
+derivative. Write $\nabla y$ for the gradient the later layers send back to the
+block's output. With $a=xW_1$, $b=xW_3$, $s=\operatorname{silu}(a)$ and
+$h=s\odot b$, the backward pass is
 
 $$
-M(k)\approx\left\lceil\frac{n}{k}\right\rceil+k.
+\begin{aligned}
+\nabla W_2 &= h^\mathsf{T}\,\nabla y, &\quad \nabla h &= \nabla y\,W_2^\mathsf{T},\\
+\nabla a &= \nabla h\odot b\odot\operatorname{silu}'(a), &\quad \nabla b &= \nabla h\odot s,\\
+\nabla W_1 &= x^\mathsf{T}\nabla a, \quad \nabla W_3 = x^\mathsf{T}\nabla b, &\quad \nabla x &= \nabla a\,W_1^\mathsf{T}+\nabla b\,W_3^\mathsf{T}.
+\end{aligned}
 $$
 
-Here, $M(k)$ is the peak saved-state count, $n$ is the chain length, $k$ is the
-segment length, and $\lceil\cdot\rceil$ rounds upward. Choosing
-$k\approx\sqrt{n}$ gives $M(k)=O(\!\sqrt{n})$ while recomputing each segment at
-most once [@chen2016sublinear]. Chen et al. reported that this schedule cut the
-training memory of a 1,000-layer residual network on ImageNet from 48 GB to
-7 GB for about 30 percent more running time. Recursive schedules reach other
-time-memory points: Griewank's recursive checkpointing makes both the extra
-computation and the stored state grow only logarithmically with the length of
-the computation [@griewank1992]. These bounds do not transfer unchanged to arbitrary DAGs,
-unequal activation sizes, skip connections, or communication-heavy graphs.
+A derivative written by hand is a contract of its own. Forward mode, batching,
+tracing, and second derivatives are separate registrations, and an operation
+built from standard operators gets them all for free, so a custom operator should
+earn its place [@pytorch2026extending]. Here the gain is memory, computed next.
 
-Recomputation must reproduce the original forward values. A changed
-random-number-generator state, mutable global, device move, or other side
-effect can make the recomputed path differ and can yield a silent gradient
-error. Framework checkpoint utilities preserve some random-number-generator
-state, but the exact device and state coverage is part of their documented
-contract [@pytorch2026checkpoint]. Checkpointing may lower peak memory while
-increasing arithmetic, communication exposure, or step time, so its net effect
-has to be measured on the real workload. The repeated forward work is also
-visible from the hardware side: it is arithmetic that hardware FLOPs utilization
-counts and model FLOPs utilization does not, which is how checkpointed training
-comes to report HFU above MFU (@sec-accelerators-networking).
+Several mistakes fail silently. A kernel that saves `a` for backward and then overwrites its buffer with
+$\operatorname{silu}(a)$ to save space hands backward the wrong value, and an
+operator that mutates an input must declare it [@pytorch2026extending]. An API that copies
+a tensor and drops its history cuts the gradient path, as an intentional detach
+does on purpose. A function with a kink, such as ReLU or `max`, needs a stated
+choice at the kink and a test at the tie. Mixed precision also changes
+gradients, and the loss scaling that keeps small FP16 gradients from underflowing
+is in @sec-training-at-scale.
 
-The cell below implements the segment schedule on a chain of $n=64$ tanh
-layers. The forward pass stores only the input of every $k$-th layer; the
-backward pass recomputes one segment at a time and runs its VJPs. The code
-checks the reference gradient against a finite difference, asserts that every
-$k$ returns the same gradient and recomputes each layer exactly once, and plots
-the measured peak number of activations held at once against
-$\lceil n/k\rceil+k$. With `n` set to 256, the peak falls from 257 activations
-to 32, reached near $k=16$.
+The check for all of these is the finite difference again. Choose a random
+direction $r$ and compare the analytical $\nabla L(x)^\mathsf{T}r$ with
+$[L(x+hr)-L(x-hr)]/(2h)$, in double precision and away from kinks. A wrong
+gradient is almost never orthogonal to a random direction, so one direction tests
+the whole vector without a coordinate-by-coordinate numerical gradient. Run it
+at second order if second derivatives are promised [@pytorch2026gradcheck], and
+on zero-size, broadcast, and extreme inputs, where custom rules tend to break. A registration checker such as PyTorch's `opcheck`
+validates that the schema, fake kernel, and autograd registration are wired
+together, and its documentation states that it is not a numerical correctness
+test [@pytorch2026customops]. The gradient check, or a comparison with the
+unfused block, is what sees a wrong formula for $\nabla a$.
+
+## Memory and recomputation
+
+The backward formulas above need values from the forward pass, so the forward
+pass keeps them. These saved intermediates are called activations, and they are
+what usually fills the GPU. Suppose BF16, two bytes per number, and one
+8,192-token sequence. The tensor $a$ has $8{,}192\times14{,}336$ entries, 235
+MB. Built from five standard operators, the block saves $x$, $a$, $s$, $b$, and
+$h$, about 1.0 GB, because each of the silu, the product, and the last matrix
+product needs its inputs. Our fused operator saves $x$, $a$, and $b$ and
+recomputes $s$ and $h$ in backward with a few elementwise operations, which holds
+the block to 0.54 GB. Over 32 blocks that is 17 GB against 32 GB, for the
+feed-forward blocks alone, with weights, optimizer state, and attention on top
+(@sec-training-at-scale).
+
+Activation checkpointing trades arithmetic for the rest of it. Save only the
+block's input, 64 MiB, and rerun the block's forward pass when backward reaches
+it. Storing each of the 32 inputs and holding one fused block's intermediates at a
+time takes about 2.7 GB. The price is one more forward pass over every
+checkpointed block. Backward costs roughly twice a forward, because each
+matrix product needs two matrix products to differentiate, so the extra pass
+adds a third to the step's arithmetic.
+
+Chen and colleagues generalized this into a schedule [@chen2016sublinear]. Take
+a chain of $n$ equal stages, store the input of every $k$-th stage, and
+recompute one segment at a time. The peak number of stored states is about
+
+$$
+M(k)\approx\left\lceil\frac{n}{k}\right\rceil+k,
+$$
+
+the stored boundaries plus one segment's interior, where $\lceil\cdot\rceil$
+rounds up. Choosing $k\approx\sqrt{n}$ makes $M(k)=O(\!\sqrt{n})$ at the cost of
+recomputing each stage once. Chen et al. reported that this cut the training
+memory of a 1,000-layer residual network on ImageNet from 48 GB to 7 GB for
+about 30 percent more running time. Griewank's recursive checkpointing makes both the extra computation and the
+stored state grow only logarithmically [@griewank1992]. The cell below runs the schedule on a chain of $n=64$ tanh
+layers, asserts that every $k$ gives the same gradient with each layer recomputed
+once, and plots the measured peak against $M(k)$. At $n=64$ the peak falls from
+65 stored activations to 16, a floor it holds for $k$ from 6 to 11.
 
 :::: {.runnable}
 ```python
@@ -394,167 +359,133 @@ plt.show()
 ```
 ::::
 
-## Eager, traced, and compiled are different axes
+The square root assumes equal stages. In our block a stored boundary costs
+64 MiB and a segment's interior 0.54 GB per block, so the best segment is two
+blocks, about 2.1 GB in all, and the bounds do not carry over unchanged to
+skip connections, unequal activations, or communication-heavy graphs.
 
-Early tensor systems exposed the representation they needed for optimization.
-Theano, released in 2010, differentiated and optimized symbolic expression
-graphs before compiling them for CPU or GPU [@bergstra2010theano;
-@theano2016framework], and TensorFlow 1 executed a static dataflow graph through
-a session [@abadi2016tensorflow]. The whole-graph view let a framework fuse
-operations, plan memory, serialize a model, and place subgraphs on devices. It
-cost the programmer: a graph program builds another program, so a shape error
-surfaces far from the line that caused it, a debugger cannot step through code
-that has not yet run, and a loop has to be written as a graph operator instead
-of a `for` statement.
+Recomputation has to reproduce the original forward values. A different
+random-number-generator state, a mutated global, a device move, or any other
+side effect makes the recomputed path differ and corrupts the gradient without an
+error. Framework utilities preserve some random-number state, and which devices
+and states they cover is part of their documented contract
+[@pytorch2026checkpoint]. Checkpointing lowers peak memory and raises arithmetic
+and sometimes communication exposure, so its net effect has to be measured on
+the real workload.
+
+## Eager, traced, and compiled
+
+Run the unfused block eagerly and Python issues one operation at a time. Each
+reads its inputs from memory and writes a 235 MB result back, and the framework
+never sees two operations together, so it cannot fuse them. Seeing more than one
+requires capturing the program, and the field has captured it three ways.
+
+Early systems exposed a whole graph. Theano, released in 2010, differentiated and
+optimized symbolic expression graphs before compiling them for CPU or GPU
+[@bergstra2010theano; @theano2016framework], and TensorFlow 1 ran a static
+dataflow graph through a session [@abadi2016tensorflow]. The whole-graph view let
+a framework fuse operations, plan memory, and place subgraphs on devices. It cost
+the programmer. A graph program builds another program, so a shape error surfaces
+far from the line that caused it, a debugger cannot step through code that has
+not run, and a loop becomes a graph operator instead of a `for` statement.
 
 Chainer named the alternative define-by-run in 2015: run host-language code
 eagerly, record the operations of each concrete run, and differentiate the
 recorded tape [@tokui2015chainer]. PyTorch, released in January 2017, drew on
 Chainer, on HIPS autograd, which recorded NumPy operations on a tape
 [@maclaurin2015autograd], and on the C libraries of the Lua framework Torch7
-[@collobert2011torch7]. Its design kept ordinary Python control flow while
-moving the tensor hot path below Python [@paszke2019pytorch]. Research adoption
-followed: in 2019, 69 percent of the CVPR papers that named a framework used
-PyTorch, as did more than 75 percent at NAACL and ACL [@he2019state], and OpenAI
-standardized on PyTorch in January 2020 [@openai2020pytorch]. TensorFlow 2.0
-made eager execution its default in 2019. JAX took another route:
-transform pure functions through tracing, and compose differentiation,
-vectorization, and compilation as program transformations [@frostig2018jax].
+[@collobert2011torch7]. It kept ordinary Python control flow and moved the tensor
+hot path below Python [@paszke2019pytorch]. Research adoption followed. In 2019,
+69 percent of the CVPR papers that named a framework used PyTorch, as did more
+than 75 percent at NAACL and ACL [@he2019state], and OpenAI standardized on
+PyTorch in January 2020 [@openai2020pytorch]. JAX took the third route: trace
+pure functions, and compose differentiation, vectorization, and compilation as
+transformations of the traced program [@frostig2018jax].
 
-Current systems combine these approaches, pairing immediate execution with one
-or more staged representations:
+In PyTorch eager mode, autograd rebuilds its DAG on every recorded forward pass.
+`torch.compile` is a separate path. TorchDynamo captures regions of the Python
+program as FX graphs and records guards, the runtime checks on assumptions such
+as type, shape, dtype, device, and stride that make the captured graph valid.
+The graphs then pass through AOTAutograd, which captures the backward pass ahead
+of time and may choose to recompute cheap elementwise results instead of saving
+them, and a backend. Code Dynamo cannot capture causes a graph break, and
+execution resumes in another captured region. A failed guard selects another
+cached executable or triggers recompilation, and requiring a full graph turns a
+break into an error [@ansel2024pytorch2; @pytorch2026compile]. If the next batch has 4,096 tokens instead
+of 8,192, a guard on shape fails and the block compiles again, though the new graph may
+use a symbolic length that later sizes share (@sec-compilers-kernels). Host
+dispatch costs a roughly fixed time per operator, negligible beside our
+millisecond matrix products and dominant when kernels run for microseconds.
+Here capture pays for fusion, at the price of compile latency, guards, and
+recompilation.
+TorchScript, PyTorch's earlier graph form, required
+a model either to fit a static subset of Python or to be traced for fixed inputs.
+`torch.compile`, released with PyTorch 2.0 in March 2023, reversed that: it
+captures what it can and leaves the rest to Python, so eager semantics hold by
+construction [@ansel2024pytorch2].
 
-| Mode | What happens | What can be reused | Main failure modes |
-|---|---|---|---|
-| Eager execution | Operators run as host code dispatches them; an autodiff DAG may still be recorded. | Kernel and allocator caches | Host overhead, less fusion, accidental mutation |
-| Tracing or staging | A function runs with abstract or symbolic values to produce an intermediate graph. | A graph specialized to an input signature | Trace-time side effects, unsupported data-dependent control flow, retracing |
-| Guarded graph capture | Regions of a dynamic host program are captured while assumptions are recorded. | A cached executable while its guards hold | Graph break, guard failure, recompilation, compile latency |
-| Ahead-of-time export | A bounded program and input contract are lowered before deployment. | A serialized artifact for that contract | Unsupported dynamic behavior, mismatched runtime assumptions |
-
-In PyTorch eager mode, autograd rebuilds a `Function` DAG on every recorded
-forward pass. `torch.compile` is a separate capture path: TorchDynamo extracts
-FX regions, records guards over assumptions such as type, shape, dtype, device,
-and stride, then sends captured graphs through AOTAutograd and a backend. With
-partial capture, unsupported code creates a graph break and execution can resume
-in another captured region. A failed guard can select another cached executable
-or trigger recompilation; requiring a full graph turns a break into an error
-[@ansel2024pytorch2; @pytorch2026compile].
-
-JAX's `grad` and `vmap` are transformations, while `jit` stages and compiles a
-specialization. Compatible calls reuse the cached executable. Ordinary Python
-side effects occur during tracing rather than on every device execution, and a
-runtime data-dependent branch inside a jitted region needs a structured control
-flow primitive or a different staging boundary [@jax2026jit]. TensorFlow 2
-executes eagerly by default; `GradientTape` records eager TensorFlow operations,
-while `tf.function` traces and caches specialized TensorFlow graphs. XLA
-compilation is an additional choice, not a synonym for `tf.function`
+In JAX, `grad` and `vmap` are transformations and `jit` stages and compiles a
+specialization that compatible calls reuse. Python side effects happen once
+during tracing, not on every device execution, and a data-dependent branch inside
+a jitted region needs a structured control-flow primitive [@jax2026jit].
+TensorFlow 2 likewise runs eagerly, with `tf.function` tracing and caching graphs
 [@tensorflow2026autodiff; @tensorflow2026function].
 
-TorchScript, PyTorch's earlier graph representation, required a model either to
-fit a static subset of Python or to be traced for fixed inputs. `torch.compile`, released with PyTorch 2.0 in March 2023,
-reversed that requirement: it captures what it can and leaves the rest to
-Python, so eager semantics hold by construction [@ansel2024pytorch2]. The
-choice of mode moves cost rather than removing it. Host dispatch costs a
-roughly fixed time per operator, negligible beside a large matrix
-multiplication and dominant when kernels run for microseconds; capture
-amortizes that cost and pays instead in compile latency, guard checks, and
-recompilation.
+Our custom operator breaks the compiler at one place. During capture the
+compiler runs the program on fake tensors, which carry shape and dtype but no
+data, so that it can plan without computing. It cannot do that for a kernel it
+cannot see inside, so the operator needs a fake kernel that returns tensors with
+the real kernel's shape, dtype, device, layout, and strides, and that reads only
+metadata [@pytorch2026customops]. Export, which captures a whole program ahead of time for deployment, needs the
+same function. Until it exists, the block causes a graph break or an error.
 
-A useful comparison of these modes therefore asks which semantics are visible
-at trace time, what becomes part of the cache key, which effects remain
-observable, how failures fall back, and whether cold compile cost is amortized
-by warm execution.
+Because capture changes what runs, the compiled block has to be compared with the
+eager one: outputs, gradients, and random-number consumption within a stated
+tolerance, and cold compile time apart from warm step time. Bit equality is a
+stronger promise than a compiled path, a different reduction order, or a
+different world size gives, and @sec-orchestration-data-infra names the promises
+a resumed run can make.
 
-## What a framework must specify
+## A tensor spread over eight GPUs
 
-A modern framework specifies a set of cross-cutting contracts, and a single
-tensor operation has to satisfy several of them at once:
+Now run the block on eight GPUs with tensor parallelism, which splits each weight
+matrix across devices (@sec-training-at-scale). A distributed tensor represents
+one logical value over a device mesh, a grid of devices in which each has a
+coordinate. Its placement on each mesh axis is **Shard**, where each device
+stores a slice of one dimension, **Replicate**, where each stores the full
+value, or **Partial**, where each stores a contribution that still has to be
+summed. A Partial value is not yet a result.
 
-1. A tensor representation defines shape, dtype, device, layout, strides,
-   aliases, gradient state, and sometimes distributed placement.
-2. An operator schema defines accepted inputs, broadcasting, dtype promotion,
-   output metadata, mutation, and aliasing.
-3. A dispatcher selects implementations by backend and also by transformation
-   or mode, such as autograd, batching, autocast, functionalization (rewriting
-   mutation as pure operations), and tensor subclasses.
-4. An autodiff transform supplies VJP and, when supported, JVP rules plus the
-   saved-tensor contract.
-5. A compiler needs abstract or fake-tensor behavior, in which tensors carry
-   shape and dtype metadata but no data, as well as graph lowering, shape
-   reasoning, and a backend implementation.
-6. A device runtime owns streams, events, synchronization, and a memory
-   allocator. Frameworks cache device memory themselves because returning it
-   to the vendor driver can block until all queued work on the device
-   completes [@paszke2019pytorch]. Asynchronous errors and allocator
-   fragmentation surface through this layer rather than through the model
-   equation.
-7. A distributed tensor system attaches a logical layout to a device mesh and
-   defines how operators propagate or change it.
+In our block, `w1` and `w3` are sharded by columns, so each GPU holds 1,792 of
+the 14,336 hidden columns and computes a slice of $h$ without any communication.
+`w2` is sharded by rows, so each GPU's product with its slice of $h$ is a
+Partial output. Turning it into the Replicate output the next layer expects
+takes an all-reduce of 64 MiB for this sequence, and backward needs one more,
+since $\nabla x$ is also a sum over the column shards. Changing placement usually has a
+communication price. Shard to Replicate needs an all-gather, in which every device receives every
+slice. Partial to Replicate needs an all-reduce, which sums the contributions and
+gives everyone the total, and Partial to Shard a reduce-scatter, which sums them
+and hands each device one slice. The framework inserts these
+collectives. It cannot make their bytes free, and the topology and link rates of
+@sec-accelerators-networking still bound the step [@pytorch2026dtensor].
 
-```{dot}
-//| label: fig-frameworks-autodiff-contract
-//| fig-cap: "One tensor operation crosses several framework contracts. Shape and alias semantics begin at the schema; transformations, compilation, runtime scheduling, and distributed placement all need compatible rules before a device kernel can run."
-digraph contract {
-  bgcolor="transparent";
-  rankdir=TB;
-  nodesep=0.45; ranksep=0.38;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontsize=9, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
+The compiler route to the same layout is GSPMD. The user annotates a few tensors
+with a sharding, and the compiler propagates the annotations through the whole
+graph and emits one single-program, multiple-data program that every device runs
+[@xu2021gspmd]. PyTorch's DTensor gives similar global-tensor semantics as a
+tensor subclass whose operators issue collectives as needed, so a program can be
+written as if for one device [@pytorch2026dtensor].
 
-  code [label="model program"];
-  schema [label="operator schema\nshape · dtype · aliasing"];
-  dispatch [label="dispatcher\nbackend · autograd · modes"];
-  ad [label="autodiff transform\nVJP · JVP · saved tensors"];
-  capture [label="capture / tracing\nguards · effects · graph IR"];
-  compiler [label="compiler\nfusion · lowering · code generation"];
-  runtime [label="device runtime\nstreams · allocator · kernels"];
-  layout [label="distributed layout\nmesh · placement · collectives", color="#3b82f6", fontcolor="#3b82f6", penwidth=1.4];
-
-  code -> schema -> dispatch -> ad -> capture -> compiler -> runtime;
-  layout -> schema [style=dashed];
-  layout -> compiler [style=dashed];
-  layout -> runtime [style=dashed];
-}
-```
-
-A custom operator is where omissions become visible. Its registration may need
-an operator schema, backend kernel, fake or meta implementation for tracing,
-autograd rule, batching rule, autocast policy, and distributed partitioning
-rule. A registration checker can validate that these pieces are wired together;
-it cannot prove that the mathematical custom derivative is correct. That still
-requires a gradient check and representative eager-versus-compiled tests.
-
-## Distributed layout is tensor semantics
-
-A distributed tensor represents one logical value over a device mesh, the
-set of devices arranged as a multidimensional grid in which each device has a
-coordinate. Its
-placement may be **Shard**, meaning each mesh coordinate stores part of a tensor
-dimension; **Replicate**, meaning each stores the complete value; or **Partial**,
-meaning each stores a contribution awaiting reduction. Partial is not a complete
-logical result.
-
-Changing placement has communication semantics. Shard to Replicate generally
-requires an all-gather. Partial to Replicate requires an all-reduce, while
-Partial to Shard can use reduce-scatter. Changing the sharded dimension may
-require all-to-all. The framework can insert these collectives, but it cannot
-make their bytes free [@pytorch2026dtensor]. The physical topology and
-sustainable link rates from @sec-accelerators-networking remain constraints on
-the program.
-
-GSPMD demonstrated how a compiler can propagate a small set of sharding
-annotations through a computation graph and emit a single-program,
-multiple-data execution [@xu2021gspmd]. PyTorch's distributed tensor (DTensor)
-is a tensor subclass with similar global-tensor semantics: its operators
-perform sharded computation and issue collectives when needed, so a distributed
-program can be written as if for one device [@pytorch2026dtensor]. Fully sharded data parallel (FSDP), which shards
-parameters, gradients, and optimizer state across devices, integrates parameter
-sharding with the dispatcher, autograd, and allocator [@zhao2023pytorch]. Manual per-device
-programs expose more control but also make collective order,
-global-versus-local shape, and loss normalization the programmer's
-responsibility. An inconsistent mesh or collective order can
-hang every rank even when each local tensor operation is valid. The parallelism
-algorithms built on these interfaces are developed in @sec-training-at-scale.
+Our custom operator has to meet this layer as well. DTensor knows how to shard
+the built-in operators it has strategies for. For an operator it has not seen it
+offers `register_sharding`, which declares what each combination of input
+placements produces, and its documentation calls that API experimental
+[@pytorch2026dtensor]. The rule for the fused block is the one above: given
+Replicate input, column-sharded `w1` and `w3`, and row-sharded `w2`, the output
+is Partial. A wrong rule is dangerous, because a Partial treated as complete
+yields a quietly wrong loss. Per-device programs written by hand leave collective order to the programmer,
+and two ranks that issue all-reduces in different orders wait on each other
+forever.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -570,66 +501,35 @@ project: it follows Google's Open Source Community Guidelines, and contributions
 require Google's Contributor License Agreement [@jax2026contributing].
 :::
 
-## An operating checklist
-
-Correctness comes before a speedup claim. For a new model path, operator, or
-framework backend:
-
-- Compare eager and compiled outputs, gradients, state updates, and random
-  number consumption on representative inputs.
-- Run a directional finite difference and the framework's gradient check in
-  double precision, away from nondifferentiable points.
-- Cover shape, dtype, device, layout, noncontiguous views, broadcasting,
-  zero-size tensors, aliasing, and mutation. Test `NaN` and infinity behavior
-  deliberately.
-- Measure cold compile and warm execution separately. Record cache keys or input
-  signatures, graph-break locations, guard failures, and recompilation counts.
-- Profile kernel time, host gaps, saved-tensor bytes, peak memory, allocator
-  reserves, and communication volume. A faster kernel can still make the whole
-  step slower.
-- In distributed tests, assert global and local shapes, placement transitions,
-  reduction denominators, mesh identity, collective order, checkpoint restore,
-  and behavior after a rank or link failure.
-- State the reproducibility target: tolerance-close, statistically equivalent,
-  restart-equivalent, or bitwise on one fixed platform. Purity and fixed seeds
-  help, but compiler paths, reduction order, world size, hardware, and releases
-  can still change exact bits.
-
-The serving incidents that arise from compilation caches, allocator behavior,
-and backend coverage continue in @sec-serving-problem.
-
 ::: {.callout-tip}
 ## Lower-layer constraint
 
-The framework cannot erase the machine underneath it. Supported dtypes, memory
-layouts, tile shapes, collective bandwidth, and compiler coverage determine
-which operator contracts can be implemented efficiently. Conversely, an
-architecture whose central operation lacks a correct derivative, lowering, or
-distributed rule may be uneconomical to evaluate even if its mathematics is
-promising. @sec-compilers-kernels follows this constraint from captured graph to
-device code.
+A framework cannot erase the machine under it. Supported dtypes, memory
+layouts, tile shapes, collective bandwidth, and compiler coverage decide which
+operators can be implemented efficiently. The reverse also holds. An
+architecture whose central operation lacks a correct derivative, a fake kernel,
+or a sharding rule is expensive to train however attractive its mathematics,
+because each missing piece sends it down a slow path. Our block is worth fusing
+because saved activations decide how much fits, and usable only once all three
+exist.
 :::
 
 ::: {.callout-important}
 ## What's contested
 
-The open question is where the durable abstraction boundary should sit. One
-view favors a rich eager framework whose compiler captures compatible regions;
-another favors pure staged programs whose transformations are explicit; a third
-pushes more semantics into portable operator and compiler interfaces. These
-approaches trade debugging freedom, compilation scope, custom-kernel control,
-and backend portability. Both of the first two positions run at frontier
-scale. The Gemini 1.0 report describes training with JAX and Pathways, in which
-a single Python controller orchestrates the whole run [@gemini2023], while
-OpenAI standardized on PyTorch [@openai2020pytorch]. Advocates of the functional
-side cite reproducible restarts and compiler leverage; the imperative side
-answers that ecosystem, hiring, and cluster integration decide real projects.
-Liquid AI moved its training from JAX to PyTorch in 2023 after JAX, NCCL, and
-the AWS EFA interconnect failed to work together across nodes
-[@lechner2025jax]. None of the three approaches removes the need to specify
-derivatives, effects,
-layouts, and failure behavior. A framework becomes portable only to the extent
-that those contracts have working implementations on the target system.
+The open question is where the durable abstraction boundary should sit. One view
+favors a rich eager framework whose compiler captures compatible regions. A
+second favors pure staged programs whose transformations are explicit, and a
+third pushes more semantics into portable operator and compiler interfaces. The first two run at frontier scale. The Gemini 1.0 report
+describes training with JAX and Pathways, Google's system in which a single Python
+controller orchestrates the whole run [@gemini2023], while OpenAI standardized on PyTorch
+[@openai2020pytorch]. Advocates of the functional side cite reproducible
+restarts and compiler leverage, and the imperative side answers that ecosystem,
+hiring, and cluster integration decide real projects. Liquid AI moved its
+training from JAX to PyTorch in 2023 after JAX, NCCL (the GPU collective library), and the AWS EFA
+network adapter failed to work together across nodes [@lechner2025jax]. Whichever wins, a custom operator
+still needs its derivative, its fake kernel, and its layout rule on the target
+system, and the Liquid case shows that a stack can fail where those pieces meet.
 :::
 
 ## Further reading
