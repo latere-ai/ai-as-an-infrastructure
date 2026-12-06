@@ -240,8 +240,8 @@ const CONTRACTS: Record<Contract, Text> = {
   toolpath: { en: "the tool authorization path and effect receipts (The tool seam)", zh: "工具授权路径与操作回执（工具接缝）" },
   evidence: { en: "the retrieval evidence contract (Retrieval and evidence)", zh: "检索证据契约（检索与证据）" },
   telemetry: { en: "trace evidence (Telemetry as evidence)", zh: "追踪证据（作为证据的遥测）" },
-  accounting: { en: "routes to self-hosted serving, with budgets and metered spend (Routing, fallback, and keys)", zh: "到自托管服务的路由，以及预算与计量支出（路由、回退与密钥）" },
-  tests: { en: "the fixed request set and the evaluation that check a route (Undoing a provider change)", zh: "检验路由的固定请求集与评测（撤销一次提供商变更）" },
+  accounting: { en: "the routes to self-hosted serving, and the budgets checked against measured usage (Routing, fallback, and keys)", zh: "到自托管服务的路由，以及按实测用量对账的预算（路由、回退与密钥）" },
+  tests: { en: "the check of a route on a fixed request set (Undoing a provider change)", zh: "用固定请求集对路由做的检验（撤销一次提供商变更）" },
 };
 
 // ---------------------------------------------------------------- labels
