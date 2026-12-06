@@ -22,6 +22,18 @@ committed: the commit log already holds that.
     a 64-billion-parameter model across four, eight, and sixteen H100s and
     then a GB300 rack, and names the term that sets the step time at each
     change: memory bandwidth, arithmetic, or the startup delay of a network.
+  - *Transformer Architecture* follows Llama 3.1 8B from token ids to the
+    17 GB of keys and values a 128,000-token request keeps, against 67 GB
+    with the attention layout of 2017.
+  - *Memory Systems* follows the agent that fixes a flaky test through a
+    lost reply to its comment, a checkout that has to be rewound, and a
+    lesson a later run reads.
+  - *Structured and Long-Context Inference* adds an agent mode to the coding
+    assistant: its turn must end in a JSON edit that parses, read from a
+    120,000-token session whose cache crowds one H100.
+  - *Diffusion Language Models* asks whether a code-completion team should
+    switch to a diffusion sibling of its model, with a translation toy that
+    measures what parallel reveals break.
 
 ### Fixed
 
@@ -29,6 +41,15 @@ committed: the commit log already holds that.
   chapter said a contract cannot erase a statutory role. Under Article
   25(1)(a) of the AI Act a contract may allocate the obligations otherwise
   for a rebrand, and not for a substantial modification.
+- **Three dated notes in Memory Systems say what their sources say.**
+  Restate is no longer listed under a source that does not mention it. Claude
+  Code's checkpoints leave untracked a file changed only by shell commands,
+  edits by most subagents, and files it never edited. The sentence on
+  Cursor's checkpoints is removed, because its source now redirects to
+  another product's documentation.
+- **Two statements about Llama 3 name the right model.** The 128K context
+  window and its six-stage extension are what the report states for the 405B
+  model, and the chapters on architecture and long context now say so.
 
 ## v0.11.3 - 2026-12-06
 
