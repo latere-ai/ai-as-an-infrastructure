@@ -1,20 +1,38 @@
 # Tokenization {#sec-tokenization}
 
-@sec-data-curation defined which text the training run will sample. Before that
-text can reach a model, a tokenizer must turn it into integer ids. The mapping
-affects sequence length, multilingual coverage, numerical and code structure,
-the shape of token-indexed model parameters, and compatibility with every
-checkpoint and data shard that follows.
+@sec-data-curation chose the text a training run will read. The model reads
+integers, each of which selects a row of a learned table, so something must
+turn every string into ids and turn the ids the model emits back into text.
+That component is the @gls-tokenizer.
 
-The vocabulary is one part of that mapping. A production tokenizer also
-specifies Unicode normalization, boundaries, byte handling, special tokens,
-automatic prefix and suffix insertion, and decoding. Those decisions form a
-versioned model interface. They should be measured and frozen with the same
-care as an architecture or data mixture.
+UTF-8 bytes are the simplest choice: 256 ids, and every string already has a
+spelling in them. But an English document then takes about four positions for
+each one it takes under Llama 3's tokenizer [@grattafiori2024llama], and every
+position costs a pass through the model. Whole words fail the other way.
+Translation systems of 2015 kept vocabularies of 30,000 to 50,000 words, and a
+name or new compound outside the list could be neither read nor produced
+[@sennrich2015neural]. Subword tokenizers sit between: a frequent string gets one id and a rare one
+is spelled from smaller pieces.
 
-## The artifact is more than a vocabulary
+This chapter follows one decision. Llama 2 used a vocabulary of 32,000 pieces
+built with @gls-sentencepiece, a toolkit that trains BPE or Unigram
+vocabularies [@touvron2023llama2; @kudo2018sentencepiece]. For Llama 3, Meta
+took about 100,000 pieces from OpenAI's tiktoken tokenizer and added about
+28,000 for other languages. On a sample of English, text went from 3.17 to
+3.94 characters per token, so the model reads more text for the same compute
+[@grattafiori2024llama]. The choice had to be settled before pretraining,
+because once the largest model had read 15.6 trillion tokens, what each id
+meant was fixed in its weights.
 
-Several ordered transforms produce the ids a model consumes:
+## What a tokenizer contains
+
+A tokenizer applies transforms in order. A normalizer may rewrite the input
+string $x$ into a normalized form $N(x)$, for example by folding compatible
+Unicode characters together. A pretokenizer cuts the text into segments that
+no piece may cross, a segmentation model splits each segment into vocabulary
+pieces, special tokens add control ids, and a decoder turns ids back into text.
+@fig-tokenization-contract runs one string through three published
+tokenizers, Llama 2's among them.
 
 ```{figure}
 //| figure: tokenizer-pipeline
@@ -22,41 +40,40 @@ Several ordered transforms produce the ids a model consumes:
 //| fig-cap: "The tokenizer contract applied to one string by one of three published tokenizers: the input $x$ one tile per code point (hex under glyphs outside ASCII), its normalized form $N(x)$, the pretokens the boundary rules cut, each piece with its id and offsets into $x$, and the decoded text checked against $x$ and $N(x)$. Tinted tiles mark code points the normalizer changed, control ids parsed from the input text, ids the post-processor inserted, pieces that hold only part of a character, and unknown pieces. Removing the declared normalizer, or encoding control-token text as ordinary text, changes the ids downstream. Every value is measured with the Hugging Face `tokenizers` library on each model's published tokenizer.json."
 ```
 
-The **@gls-tokenizer** is this full contract, not only the segmentation model.
-A vocabulary file without the normalizer, boundary rules, special-token ids,
-and decoder can produce a different id sequence while appearing to contain the
-same pieces.
+A vocabulary file without the other stages can produce a different id sequence
+while appearing to contain the same pieces, so the tokenizer is the whole
+sequence. Llama 3's has no normalizer, and after its 128,000 ordinary pieces it
+reserves 256 ids for control tokens, 128,256 in all [@meta2024llamamodels].
 
-Here the ids index model parameters. Let $V$ be the vocabulary size and $d$ the
+Each id indexes model parameters. Let $V$ be the vocabulary size and $d$ the
 model width, the number of entries in the vector the model carries for each
-token position. The input embedding is a matrix $E\in\mathbb{R}^{V\times d}$ whose
-row $i$ is the learned vector the model reads whenever id $i$ appears. At the
-other end, the output projection turns the model's final vector at each
-position into one score per vocabulary entry. An untied output projection has
-its own token-indexed matrix $W_{\mathrm{out}}\in\mathbb{R}^{V\times d}$; a
-tied model reuses $E$. Changing the meaning of an existing id therefore changes
-the meaning of an existing row in the checkpoint.
+position. The input embedding is a matrix $E\in\mathbb{R}^{V\times d}$ whose
+row $i$ is what the model reads whenever id $i$ appears. The output projection
+scores every vocabulary entry at each position, and an untied model keeps a
+second matrix $W_{\mathrm{out}}\in\mathbb{R}^{V\times d}$ for it. Llama 3.1 8B,
+with $V=128{,}256$ and $d=4{,}096$, keeps two. A tied model reuses $E$, a
+choice @sec-transformer-architecture mentions. Either way, changing what an id means changes what a row means.
 
-The boundary rules act before the segmentation model learns anything. They
-decide whether a piece may cross whitespace, punctuation, script changes, or the
-edge of a protected span, a configured region that no piece may straddle. The
-original BPE for neural machine translation, the merge-based method of the next
-section, operated inside externally split words. GPT-2-style byte-level BPE
-first applies a regular expression over categories such as letters, numbers,
-punctuation, and whitespace. @gls-sentencepiece can train from raw sentences
-without an external language-specific word segmenter, but it still applies
-configured normalization and boundary behavior
-[@sennrich2015neural; @kudo2018sentencepiece; @radford2019language].
+The boundary rules act before any piece is learned and decide whether a piece
+may cross whitespace, punctuation, or a change of script. Without such a rule,
+`dog.` and `dog!` earn separate merges. GPT-2-style byte-level BPE first applies a regular expression over letters, numbers,
+punctuation, and whitespace [@radford2019language]. Llama 3's expression lets a
+run of digits be at most three long [@meta2024llamamodels], so `12345` becomes
+`123` and `45`, where Llama 2 split numbers into single digits
+[@touvron2023llama2]. Singh and Strouse found that the direction of digit grouping changed
+arithmetic accuracy [@singh2024tokenization].
+@gls-sentencepiece trains from raw sentences with no language-specific word
+splitter, but still applies configured normalization and boundaries
+[@kudo2018sentencepiece].
 
 ## BPE learns merge priorities
 
-Sennrich, Haddow, and Birch adapted byte-pair encoding (BPE), a compression
-algorithm, to open-vocabulary neural machine translation in 2016
-[@sennrich2015neural]. BPE starts from base symbols and repeatedly joins a
-frequent adjacent pair. The result is an ordered merge table: earlier merges
-have higher priority during encoding.
-
-A conceptual trainer is:
+Byte-pair encoding (BPE) began as a compression method, which Gage described
+in 1994: replace the most frequent pair of bytes with one unused byte, and
+repeat. Sennrich, Haddow, and Birch adapted it in 2016 to open-vocabulary
+translation by merging characters instead of bytes [@sennrich2015neural]. The
+result is an ordered merge table in which earlier merges rank higher. A trainer
+works as follows:
 
 ```text
 1. Normalize and split the training corpus with the frozen boundary rules.
@@ -65,26 +82,26 @@ A conceptual trainer is:
 4. Select the highest-count pair with a deterministic tie-break rule.
 5. Replace every non-overlapping occurrence of that pair in the corpus.
 6. Append the pair to the ordered merge table.
-7. Repeat steps 3–6 until the target vocabulary size is reached.
+7. Repeat steps 3 to 6 until the target vocabulary size is reached.
 ```
 
-Here a *pretoken* is one segment emitted by the boundary rule; the base symbols
-are characters, bytes, or another guaranteed starting alphabet; and the merge
-table records both the selected pairs and their ranks. The tie-break rule is
-part of reproducibility because many corpora contain equally frequent pairs.
+A *pretoken* is one segment the boundary rule emits, and the base symbols are
+characters, bytes, or another alphabet that covers the input. Many corpora
+contain equally frequent pairs, so the tie-break rule is part of the recipe.
 
-Training and encoding are different algorithms. Training counts frequencies
-and changes the corpus representation after each selected merge. Encoding
-does not recount the input. It starts from base symbols and repeatedly applies
-the available learned pair with the best rank, without crossing a protected
-boundary. A naive pedagogical trainer rescans all symbol positions for every
-merge; production trainers maintain pair-occurrence indexes and update only
-affected neighbors. Complexity therefore depends on the implementation.
+Training and encoding are different algorithms. Training counts pairs and
+rewrites the corpus after each merge. Encoding recounts nothing: it starts from
+base symbols and applies the learned pair with the best rank, again and again,
+within each pretoken. That is what let Meta build on a table someone else had
+trained: Llama 3's first 100,256 ranks are those of cl100k, the encoding
+tiktoken uses for GPT-4 [@openai2026tiktoken], so the inherited merges apply
+first.
 
-@fig-tokenization-bpe-merges runs the trainer of the runnable cell below on
-seven words, `low low low lo lower newest widest`, one merge per step. `(l, o)` occurs five times and `(o, w)`
-four, so the first three merges have no tie; from the fourth merge on, several
-pairs share the top count and the tie-break rule decides the table.
+@fig-tokenization-bpe-merges runs the trainer of the runnable cell below, with
+`</w>` marking the end of a word, on seven words, `low low low lo lower newest widest`, one merge per step. `(l, o)` occurs five times, so it is
+the first merge. Then `(lo, w)` and `(low, </w>)` take the next two without a
+tie. From the fourth merge on, several pairs share the top count and the
+tie-break rule decides the table.
 
 ```{figure}
 //| figure: bpe-merges
@@ -92,18 +109,14 @@ pairs share the top count and the tie-break rule decides the table.
 //| fig-cap: "BPE training with the runnable cell's trainer on the corpus `low low low lo lower newest widest` with the end-of-word marker `</w>`, one merge per step. Pair counts are weighted by pretoken frequency; the pair the next merge joins is outlined in every occurrence and the symbol the last merge made is tinted. The merge table grows by one rank per step, and the chosen word is encoded by applying ranks 1 to t in order. Ties at the top count go to the chosen rule: lexical order is the cell's, and the other two rules learn different tables from the same counts."
 ```
 
-The runnable cell implements the trainer and the encoder separately. It first
-checks that the trainer learns the figure's first three merges from the
-figure's seven words. It then trains on a paragraph paraphrasing this section,
-encodes that paragraph and a held-out paragraph by applying the merge table in
-rank order, and checks two things: encoding reproduces the trainer's
-segmentation of every training word, and every held-out word decodes back to
-itself unless it contains a character the training text lacks. Tokens per word
-fall on both texts at first. Past the dotted line every selected pair occurs
-once in the training paragraph, so each merge removes exactly one token there
-and helps the held-out text far less. The held-out paragraph also contains a
-`z`, which the training alphabet lacks, so this character BPE emits `<unk>`
-for it. Set `min_count=2` to stop training at the dotted line.
+
+The runnable cell implements the trainer and the encoder separately. It checks
+the figure's first three merges, then trains on a paragraph paraphrasing this
+section and encodes it and a held-out paragraph in rank order. Encoding must
+reproduce the trainer's split of every training word. The held-out text holds
+a `z` the training text lacks, which becomes `<unk>`. Past the dotted line every selected pair occurs once in
+the training paragraph, so each merge memorizes a single word and barely helps
+the held-out text. Set `min_count=2` to stop training there.
 
 :::: {.runnable}
 ```python
@@ -176,64 +189,53 @@ print(f"held-out characters never seen in training: {sorted(set(''.join(held)) -
 
 ## Byte coverage and its length cost
 
-A generic subword model is open only over its base alphabet. A character BPE
-can still emit an unknown token for a character absent from that alphabet.
-Completeness requires an exhaustive base representation or a fallback path.
+A subword model is open only over its base alphabet, which is why the cell's
+character BPE has no piece for that `z`. Covering every string takes a
+complete base alphabet or a fallback.
 
-Byte-level BPE uses all 256 byte values as its base alphabet. A valid Unicode
-string is encoded as UTF-8 bytes, so every string accepted by the text API has
-a representation without an encoder-side unknown token. Implementations such
-as GPT-2 map the bytes to reversible placeholder characters before learning
-merges; other implementations operate on byte values directly
-[@radford2019language; @wang2020byte]. This coverage guarantee does not say the
-encoding will be short. A rare script, emoji sequence, or binary-looking span
-may fall back to many byte-sized pieces.
+Byte-level BPE takes the 256 byte values as its base, so every valid string,
+encoded as UTF-8, has a representation with no unknown token. GPT-2 maps the
+bytes to reversible placeholder characters before learning merges
+[@radford2019language; @wang2020byte], and Llama 3 inherits the scheme from
+cl100k. Coverage does not make text short: a script the merges rarely saw is
+spelled with pieces smaller than one character.
 
-Byte fallback uses bytes only as a last resort. A character BPE or Unigram model
-(the probabilistic tokenizer of the next section) with fallback learns ordinary
-pieces over characters and emits byte tokens only when a character is otherwise
-unknown. Byte-level BPE learns its full merge system over a byte base. Both can
-avoid an unknown token when configured correctly, but they induce different
-segmentations.
+Byte fallback uses bytes only as a last resort. Llama 2 learned pieces over
+characters and decomposed a character into its UTF-8 bytes only when it was
+otherwise unknown [@touvron2023llama2]. Common characters keep whole-character
+pieces, and only rare ones spend bytes. Both designs avoid unknown tokens, but
+they cut a script the merges missed differently.
 
-The decoder also needs an error policy. A valid input string becomes valid
-UTF-8 bytes, but an arbitrary sequence sampled by a model can end inside a
-multi-byte character or combine bytes into invalid UTF-8. Replacement, strict
-failure, and byte-preserving display are different contracts.
+The decoder needs an error policy, because ids sampled by a model can end
+inside a multi-byte character or form invalid UTF-8. A streaming server holds
+the bytes until the character completes. For bytes that never do, replacing
+them, failing, and displaying them raw are different contracts.
+
+The end of a prompt is a seam as well. Llama 3 encodes `http://` as `http` and
+`://`, so a prompt ending in `http:` ends on a lone `:` that training text
+seldom followed with slashes. Token healing removes the last prompt token and
+makes the first generated token begin with the removed text
+[@guidance2026tokenhealing].
 
 ### Normalization changes what can round-trip
 
-Let $N$ be the declared normalizer. Under a deterministic tokenizer with no
-lossy decoder cleanup, the intended invariant is
-
-$$
-\operatorname{Decode}(\operatorname{Encode}(x))=N(x).
-$$
-
-Here $x$ is the input string, $N(x)$ is its normalized form, and
-$\operatorname{Encode}$ and $\operatorname{Decode}$ are the frozen tokenizer
-functions. Equality with the original $x$ holds only when $N$ preserves the
-relevant distinctions. Unicode compatibility normalization, case folding, or
-whitespace collapsing can intentionally map different raw strings to the same
-normalized string.
-
-SentencePiece makes whitespace visible to its segmentation model and can
-reconstruct the normalized stream unambiguously. That does not imply a
-byte-for-byte round trip to raw input under every normalizer and whitespace
-configuration [@kudo2018sentencepiece]. Code indentation, combining marks,
-full-width forms, right-to-left text, emoji joiners, and no-space scripts all
-belong in normalization tests.
+With no normalizer and a byte base, Llama 3 decodes the ids of any valid input
+back to the same string. A tokenizer with a normalizer returns at best $N(x)$,
+which equals $x$ only when $N$ keeps the distinctions that matter, and
+compatibility normalization or case folding erases some on purpose, such as
+the full-width `Ａ` that becomes `A`.
+SentencePiece rebuilds its normalized stream exactly, which is not always a
+byte-for-byte round trip to the raw input [@kudo2018sentencepiece].
 
 ## Unigram scores complete segmentations
 
 Kudo introduced the Unigram language-model tokenizer in 2018 as a
 probabilistic alternative to merge-ranked BPE [@kudo2018subword]. It starts
 with a large candidate vocabulary, estimates piece probabilities, and prunes
-pieces whose removal least reduces corpus likelihood, the probability the model
-assigns to its training corpus. It scores an ordered segmentation, the sequence
-of pieces that spells out the input from left to right.
-
-For normalized input $X$, the model is
+the pieces whose removal least reduces corpus likelihood, the probability the
+model assigns to its training corpus. It scores an ordered segmentation, the
+sequence of pieces that spells out the input from left to right. For
+normalized input $X$, the model is
 
 $$
 P(z)=\prod_{j=1}^{m}p(z_j),
@@ -243,21 +245,17 @@ z^*=\arg\max_{z\in\mathcal{S}(X)}P(z),
 \mathcal{L}=\sum_{X\in D}\log\!\sum_{z\in\mathcal{S}(X)}P(z).
 $$
 
-Here $z=(z_1,\ldots,z_m)$ is one ordered segmentation of $X$; $z_j$ is its
-$j$-th piece; $p(z_j)$ is that piece's learned probability;
-$\mathcal{S}(X)$ is the set of valid segmentations under the vocabulary; $z^*$
-is the highest-probability segmentation; and $D$ is the tokenizer-training
-corpus. Dynamic programming finds $z^*$. Training alternates probability
-estimation with vocabulary pruning.
+Here $z=(z_1,\ldots,z_m)$ is one segmentation of $X$, $z_j$ its $j$-th
+piece, $p(z_j)$ that piece's learned probability, $\mathcal{S}(X)$
+is the set of valid segmentations under the vocabulary, $z^*$ is the most
+probable one, and $D$ is the tokenizer-training corpus. Dynamic programming
+finds $z^*$, and training alternates probability estimation with pruning.
 
-Because the model assigns probability to complete segmentations, training can
+Because the model assigns probability to whole segmentations, training can
 sample alternatives instead of always choosing $z^*$. Kudo called this
-subword regularization and reported it as useful augmentation in neural
-machine translation [@kudo2018subword]. It does not remove the need for a
-complete base alphabet or byte fallback.
-
-@fig-tokenization-unigram-lattice finds $z^*$ and samples alternatives with
-the piece probabilities of a published Unigram model.
+subword regularization and reported it as useful augmentation in translation
+[@kudo2018subword]. @fig-tokenization-unigram-lattice finds $z^*$ and samples
+alternatives with the piece probabilities of a published Unigram model.
 
 ```{figure}
 //| figure: unigram-lattice
@@ -265,18 +263,12 @@ the piece probabilities of a published Unigram model.
 //| fig-cap: "Unigram segmentation with XLM-R's published SentencePiece model. Each bar is a vocabulary piece that spells part of the word after the ▁ word-start marker; a segmentation $z$ is a path of bars from the first boundary to the last, and $|\mathcal{S}(X)|$ counts those paths. The numbers above the boundaries are the dynamic program's best $\log P$ up to each boundary, and the last one is $\log P(z^*)$. The table ranks paths by $P(z)=\prod_j p(z_j)$ and gives each path's share of the probability and how often sampling with $q_\alpha(z)=P(z)^\alpha/\sum_{z'}P(z')^\alpha$ draws it [@kudo2018subword]: $\alpha=1$ samples the model's own distribution, and a smaller $\alpha$ spreads the samples over more paths. The log probabilities are the model's own, and the paths are enumerated exactly."
 ```
 
-BPE and Unigram therefore expose different controls. BPE deterministically
-applies learned merge priorities. Unigram scores a segmentation lattice, a graph
-whose paths are the valid segmentations, and can sample paths through it.
-Neither is universally better; compare them under the same corpus, vocabulary
-budget, model compute, and evaluation suite.
-
 ## Vocabulary size changes both sequence and model cost
 
-A larger vocabulary often compresses in-distribution text into fewer tokens.
-It also adds token-indexed parameters and makes a dense output projection score
-more candidates at every position. The token-indexed parameter count, ignoring
-biases, is
+A larger vocabulary usually compresses in-distribution text into fewer tokens,
+but it adds token-indexed parameters and gives the output projection more
+candidates to score at every position. Ignoring biases, the token-indexed
+parameter count is
 
 $$
 P_{\mathrm{token}}=
@@ -286,15 +278,22 @@ Vd, & \text{if input and output weights are tied},\\
 \end{cases}
 $$
 
-Here $V$ is vocabulary size, $d$ is model width, and
-$P_{\mathrm{token}}$ counts parameters in the input embedding and output
-projection. Weight tying reuses one matrix. Optimizer state, quantization,
-sharding overhead, and output-projection compute are not included.
+where $P_{\mathrm{token}}$ counts parameters in the input embedding and output
+projection, before optimizer state, quantization, and sharding overhead.
 
-@fig-tokenization-vocabulary draws this relationship for published
-checkpoints next to measured sequence lengths: the same English and Chinese
-text tokenized by five published merge tables, each cut at its first $V$
-ranks. It does not claim a universal optimal vocabulary size.
+For the untied Llama 3.1 8B, $P_{\mathrm{token}}=2\times128{,}256\times4{,}096$,
+about 1.05 billion parameters, an eighth of the model. Llama 2's 32,000 rows at
+the same width would have needed a quarter of that. In exchange, the same
+English text takes about a fifth fewer tokens, and each token removed is a
+position the rest of the model never processes, in training or in serving.
+
+@fig-tokenization-vocabulary sets this against measured sequence lengths:
+English and Chinese text tokenized by five published merge tables, each cut at
+its first $V$ ranks. It also shows where Meta's additions went. Between
+cl100k's 100,256 ranks and Llama 3's full table, the English count changes by
+less than a tenth of a percent and the Chinese count falls by about 30 percent,
+in line with the report's statement that the additions left English
+tokenization alone [@grattafiori2024llama].
 
 ```{figure}
 //| figure: vocabulary-tradeoff
@@ -302,65 +301,77 @@ ranks. It does not claim a universal optimal vocabulary size.
 //| fig-cap: "Vocabulary size against sequence length and token-indexed parameters. Top, measured: tokens per 1,000 UTF-8 bytes of FLORES-200 devtest English and Chinese (1,012 parallel sentences) for five published byte-level BPE merge tables, each cut at its first $V$ ranks and run with its own pretokenizer; open circles mark each table's published size. Llama 3 keeps cl100k's first 100,256 ranks and appends the rest, and Qwen2.5's early ranks track cl100k's, so those lines overlap below $2^{17}$. Bottom: $P_{\mathrm{token}}$ as a share of a published checkpoint's parameters, $Vd$ tied or $2Vd$ untied, with the rest of the checkpoint held at its published size; the diamond marks the vocabulary the checkpoint ships. The table gives each merge table's length at $V$ and its change from $V/2$, or its length at full size once $V$ passes it. Optimizer state and quantization are excluded."
 ```
 
-Sequence length changes the rest of the model's work, while vocabulary size
-changes both storage and the logit computation, the step in which the output
-projection scores every vocabulary entry. Whether a larger vocabulary is
-cheaper depends on model width, weight tying, hardware, sequence lengths,
-fixed-token versus fixed-document budgeting, and the serving workload. Tao et
-al. found a compute-dependent optimum in controlled scaling experiments, not a
-single vocabulary size that transfers to every run [@tao2024scaling].
+Whether a larger vocabulary is cheaper overall depends on width, tying, and
+workload. Tao et al. found a compute-dependent optimum in controlled scaling
+experiments, not one size for every run [@tao2024scaling].
 
-The tokenizer's training mixture, the share of each source in its training
-sample, determines which text receives learned pieces. Sampling English
-web prose, source code, mathematics, and low-resource languages at their raw
-byte proportions can spend most learned pieces on the largest source. A
-tokenizer-specific mixture may deliberately rebalance those domains, but that
-policy and its downstream effect must be recorded. Rare pieces also need enough
-training occurrences to learn useful rows in the model.
+::: {.callout-note .dated}
+## As of November 2026
 
-Perplexity measures a language model's average uncertainty when predicting each
-next unit of text. Token-level perplexity cannot compare two tokenizers directly
-because each tokenizer defines a different unit. Use a common source unit such
-as bits per UTF-8 byte, character, or another explicitly defined unit when
-comparing language models with different tokenizers.
-
-::: {.callout-tip}
-## Constraint arrow
-
-The vocabulary size and id mapping fix the row semantics of the input embedding
-and output projection in @sec-transformer-architecture. Architecture may choose
-whether to tie those weights and how to shard them, but it must consume the
-tokenizer's exact $V$ and stable id assignment.
+OpenAI's tiktoken library maps GPT-4 and GPT-3.5 Turbo to the `cl100k_base`
+encoding, and GPT-4o, GPT-4.1, GPT-5, and the o1 and o3 reasoning models to
+`o200k_base` [@openai2026tiktoken]. Qwen3 uses a byte-level BPE vocabulary of
+151,669 [@yang2025qwen3].
 :::
 
-## Measure languages and domains, not only compression
+The tokenizer's training mixture decides which text gets learned pieces, as
+Meta's added pieces for selected languages did.
 
-“Tokens per word” is not a fair universal metric because languages mark word
-boundaries differently. Parallel content provides a clearer comparison. For
-parallel item $i$, language $\ell$, reference language $r$, and tokenizer $T$,
-define the token premium
+A piece also needs enough occurrences to train its row, since a row of $E$
+gets a learning signal from the data only when its id appears as input. Land and Bartolo found under-trained tokens,
+pieces in the vocabulary that the training data barely contained, across many
+model families. Llama 3 shares many with other models built on cl100k, and its
+added pieces include more, such as `krvldkf`. A prompt that contains one can
+derail the output [@land2024fishing].
+
+A loss is an average per token, so its unit changes with the tokenizer. @sec-scaling-laws measures it in nats per
+token, and perplexity is the same loss exponentiated, so neither compares two
+tokenizers. Suppose a Llama 2 model and a Llama 3 model both reach 2.0 nats per
+token on one English text. Per character, the Llama 3 model is at 0.51 and the
+Llama 2 model at 0.63: a better model that looked equal per token. Comparisons
+across tokenizers use the byte or the character.
+
+::: {.callout-tip}
+## Lower-layer constraint
+
+The vocabulary size and id mapping fix the rows of the input embedding and
+output projection in @sec-transformer-architecture, which may tie or shard
+them but must take the tokenizer's exact $V$ and ids. Meta kept one vocabulary
+across the family, so it weighs most on the smallest model. In Llama 3.2 1B,
+at width 2,048, one table of 128,256 rows is about a fifth of the model, and that model ties its
+two tables. The shared ids also let the 1B draft tokens for the 8B to verify
+(@sec-faster-decoding).
+:::
+
+## Who pays for a vocabulary
+
+Compression is not spread evenly across languages. Tokens per word is an
+unfair yardstick, since languages mark word boundaries differently, so the
+comparison uses parallel content. For parallel item $i$, language $\ell$, reference language $r$, and tokenizer $T$, the token
+premium is
 
 $$
 p_{\ell,i}=\frac{|T(s_{\ell,i})|}{|T(s_{r,i})|}.
 $$
 
-Here $s_{\ell,i}$ and $s_{r,i}$ express the same item in languages $\ell$ and
-$r$; $|T(s)|$ is the number of emitted tokens; and $p_{\ell,i}$ is the
-sentence-level premium relative to the reference. Report its distribution,
-including median and upper quantiles, rather than one hand-picked sentence.
+where $|T(s)|$ counts the tokens emitted for text $s$, and $s_{\ell,i}$ and
+$s_{r,i}$ express item $i$ in $\ell$ and $r$. One sentence can mislead, so the measurement
+reports a distribution over many items.
 
-Petrov et al. applied this kind of comparison to parallel translations and
-found large token-count differences across languages for several tokenizers,
-including systems designed for multilingual use [@petrov2023language]. The
-result directly affects per-token pricing and usable context. If a parallel
-content slice has premium $p$, a fixed $C$-token window holds roughly $1/p$ as
-much of that content as the reference, before prompt-format overhead. Actual
-latency still depends on batching, kernels, model architecture, and whether the
-extra tokens occur in prefill, where the prompt is processed in parallel, or in
-serial generation, where output tokens are produced one at a time.
+Petrov et al. found large token-count differences across languages on parallel
+translations, including for tokenizers built for multilingual use
+[@petrov2023language]. The premium is paid in money, through per-token prices,
+and in context, since a fixed window holds roughly $1/p$ as much of the content
+as of the reference.
 
-@fig-tokenization-premium runs this measurement on FLORES-200, 1,012
-sentences translated into every language, for nine published tokenizers.
+@fig-tokenization-premium measures it on FLORES-200, 1,012 sentences
+translated into every language, for nine published tokenizers including Llama
+2's and Llama 3's. Relative to English, the median premium for Chinese is 1.25
+under Llama 3, down from 1.97 under Llama 2. Tamil went the other way, from a median of 5.9 to 7.7, so a window holds
+about an eighth as much Tamil as English. The figure's Tamil sentence takes 181
+Llama 3 tokens against Llama 2's 160, and 158 of Llama 3's 181 pieces hold only part
+of a character, against 36 of Llama 2's 160. The added pieces helped Chinese,
+not Tamil.
 
 ```{figure}
 //| figure: token-premium
@@ -368,108 +379,53 @@ sentences translated into every language, for nine published tokenizers.
 //| fig-cap: "Token premium $p_{\ell,i}$ against English over the 1,012 parallel items of FLORES-200 devtest [@nllb2022nolanguage] for 16 languages, measured for nine published tokenizers following [@petrov2023language]. Each row shows one language's median, interquartile range, and 5th to 95th percentile under the chosen tokenizer, sorted by median; gray ticks are the medians under the other eight. Below, one item as token strips, each piece as wide as its UTF-8 bytes, with pieces that hold only part of a character in yellow, and the fraction $1/p$ of the English content a fixed window holds at the median. Counts exclude automatically inserted special tokens."
 ```
 
-Token premium is one metric, not a quality score. Rust et al. found that
-tokenizer choice can contribute to multilingual downstream differences even
-when controlling pretraining data, but data coverage, morphology, script,
-objective, and model capacity also matter [@rust2021good]. Report at least:
+Rust et al. found that a language's own tokenizer matters about as much as its
+pretraining data size for downstream performance [@rust2021good], so the
+premium is a cost signal, not the whole story.
 
-- tokens per Unicode scalar, grapheme cluster, and UTF-8 byte, with the unit
-  named explicitly;
-- unknown-token and byte-fallback rates;
-- median, p95, and maximum sequence lengths, plus truncation at the deployed
-  context limit;
-- encode and decode throughput on representative hardware;
-- slices for prose, code, numbers, formulas, URLs, emoji, and mixed scripts;
-- normalization collisions and source-to-token offset accuracy.
+## Control tokens
 
-Numbers need their own ablation, an experiment that changes only the
-number-splitting rule and holds everything else fixed. Digit-wise, left-grouped,
-right-grouped, and fixed-width schemes create different positional groupings.
-Singh and Strouse showed that number-tokenization direction changed arithmetic
-behavior in their experiments; they did not establish one universal best scheme
-[@singh2024tokenization]. Code needs similar tests for indentation, identifiers,
-operators, and long literals.
+Some ids carry no text. Markers for the start and end of a document, a role
+header, or a turn tell the model where it is, and a chat template turns a
+conversation into ids with them (@sec-sft-peft).
 
-## Freeze the compatibility contract
+Meta's tokenizer reserves 256 ids for such markers. The first Llama 3 code
+named five and left the rest reserved [@meta2024llama3repo]. The current code
+names ten, among them `<|eom_id|>`, commented as end of message, and
+`<|python_tag|>`, each placed in the reserved block, so the text models needed no
+new row [@meta2024llamamodels]. The price is that a reserved row is untrained,
+and the model learns the new token from an untouched row. Land and Bartolo note that unused tokens are usually kept so that a
+model can be fine-tuned without changing its tokenizer, and that a row never
+seen in training stays near its starting value [@land2024fishing].
 
-Special tokens are control-plane inputs to the model. Beginning-of-sequence,
-end-of-sequence, padding, document-boundary, role, tool, and modality markers
-need stable spellings and ids. The contract must also say whether the encoder
-inserts them automatically, how literal marker text is escaped or rejected,
-which tokens count toward the training loss (the prediction error that training
-minimizes), and how padding is masked. Treating a control marker as ordinary
-user text can change both behavior and security boundaries.
-
-A machine-readable tokenizer manifest should include at least:
-
-```yaml
-tokenizer:
-  schema_version: <manifest version>
-  artifact_sha256: <digest of serialized tokenizer>
-  library: <name, version, and build>
-input:
-  type: <Unicode text or raw bytes>
-  encoding: <for example, UTF-8>
-  invalid_input_policy: <reject, replace, or preserve>
-normalization:
-  unicode_version: <pinned version>
-  form: <identity, NFC, NFKC, or named custom transform>
-  case_and_whitespace_rules: <ordered configuration>
-boundaries:
-  pretokenizer: <regex or model and exact version>
-  protected_spans: <rules that merges may not cross>
-model:
-  type: <BPE or Unigram>
-  vocabulary_sha256: <piece-to-id mapping>
-  ranks_or_scores_sha256: <BPE ranks or Unigram probabilities>
-  byte_mapping_or_fallback: <complete configuration>
-special_tokens:
-  ids: <BOS, EOS, PAD, document, role, tool, and modality ids>
-  literal_text_policy: <ordinary, escaped, allowed, or rejected>
-postprocessor_and_decoder:
-  automatic_insertions: <ordered rules>
-  cleanup_and_error_policy: <exact behavior>
-training:
-  corpus_manifest_sha256: <source mixture and sample>
-  trainer_flags_and_seed: <complete deterministic configuration>
-tests:
-  golden_vectors_sha256: <raw, normalized, ids, offsets, decoded output>
-compatibility:
-  model_config_sha256: <checkpoint-side tokenizer contract>
-  stable_id_prefix: <ids whose meanings may never change>
-```
-
-Golden vectors should cover combining marks, compatibility characters,
-repeated whitespace, right-to-left text, emoji joiners, no-space scripts, code
-indentation, numbers, URLs, literal control-token strings, and malformed input
-according to policy. Pin the tokenizer digest in corpus shards, model configs,
-training checkpoints, serving images, and evaluation reports.
+Text that spells a marker is where these ids meet security. Suppose a user of
+a Llama 3.1 chat service types `Thanks!<|eot_id|>`. Meta's reference encoder
+by default encodes those characters as ordinary text [@meta2024llamamodels].
+The Hugging Face `tokenizers` library, loading the same tokenizer file, by
+default turns them into id 128,009, the real end of turn, and the user can
+close their own turn and write a header the model reads as another speaker's.
+Two services on the same weights can differ here. @sec-runtime-safety treats
+prompt injection in general.
 
 ### Changing a tokenizer is a migration
 
-Replacing the text-to-id function requires changes on the model side, and the
-amount of work depends on the kind of change. An append-only extension can
-preserve every old id while adding rows to token-indexed parameters; the new
-rows still need initialization and continued training. Wang et al. demonstrated
-vocabulary expansion for a pretrained multilingual model [@wang2019vocabulary].
-
-Remapping existing ids requires the corresponding embedding and output rows to
-be remapped exactly. A replacement tokenizer changes segmentation throughout
-the data distribution and normally needs stronger adaptation or retraining;
-zero-shot tokenizer-transfer work shows that model surgery and continued
-training can reduce that cost in some settings [@minixhofer2024zeroshot]. Each
-of these paths is a migration and needs evaluation evidence.
-
-Retain source text or an approved normalized representation whenever future
-retokenization may be required. Token-id shards alone cannot recover
-distinctions erased by normalization, unknown tokens, or decoder cleanup.
+How much a tokenizer change costs depends on what changes. Filling a reserved
+slot costs least. Appending pieces keeps every old id but adds rows that need
+initialization and continued training, as Wang et al. did for a pretrained
+multilingual model [@wang2019vocabulary]. Remapping ids requires remapping the
+matching rows exactly, and a replacement tokenizer changes segmentation
+throughout the data. Zero-shot tokenizer transfer cuts that cost in some settings by predicting
+embeddings for the new pieces [@minixhofer2024zeroshot]. Meta's move from Llama 2's vocabulary to
+Llama 3's was a replacement made between model generations, with the Llama 3
+models pretrained on the new tokenizer [@grattafiori2024llama]. A corpus kept
+only as ids can be retokenized only where decoding recovers the text, which a
+normalizer or an `<unk>` prevents, so keep the source text.
 
 ## Tokenizer-free models move the boundary
 
 The phrase **@gls-tokenizer-free model** usually means that no separately
-trained subword vocabulary maps text to variable-length pieces. It does not
-mean that the model performs no representation or compression. Different
-systems move that work to different places:
+trained subword vocabulary maps text to variable-length pieces. Such a model
+still compresses its input, and systems put that work in different places:
 
 | System | Base input | How long sequences are handled |
 |---|---|---|
@@ -479,51 +435,23 @@ systems move that work to different places:
 | BLT | bytes | A next-byte entropy model selects dynamic patch boundaries [@pagnoni2024blt] |
 | H-Net | bytes | The hierarchy learns content-dependent chunk boundaries end to end [@hwang2025hnet] |
 
-Raw byte and character streams are longer than typical subword streams.
-Hierarchical models run the expensive global computation at the patch or chunk
-level and use smaller local modules on bytes. Their realized quality,
-FLOPs, memory, and latency depend on architecture and workload. BLT reported
-competitive FLOP-controlled scaling up to its tested 8B-parameter setting;
-H-Net reported gains over its compute- and data-matched baselines. Neither
-result proves universal superiority over fixed tokenization.
+Byte streams are longer than subword streams, so the hierarchical models run
+the expensive global computation over patches and smaller local modules over
+bytes. BLT reported competitive FLOP-controlled scaling up to 8B parameters,
+and H-Net reported gains over compute- and data-matched baselines.
 
 ::: {.callout-important}
 ## What's contested
 
-A fixed subword vocabulary provides mature tooling and strong compression, but
-it freezes corpus-dependent boundaries outside the model. Raw-unit systems
-remove that learned vocabulary while paying for longer base sequences and new
-hierarchical machinery. They can still inherit bias from Unicode encoding,
-normalization, training data, patching rules, and architecture. The open
-question is where segmentation and compression should live.
+A fixed subword vocabulary gives mature tooling and strong compression, but it
+freezes corpus-dependent boundaries outside the model, with the costs Llama 3
+showed: rows that training barely reached, a premium on scripts the merges
+missed, and control text that one library parses and another does not.
+Raw-unit systems remove the learned vocabulary and pay with longer sequences
+and new machinery, and BLT's evidence stops at 8B parameters, far below Llama
+3's 405B [@pagnoni2024blt]. SuperBPE pushes the other way, keeping BPE and letting its pieces
+cross whitespace so that units grow longer [@liu2025superbpe].
 :::
-
-## Validate before model training
-
-Before producing final token-id shards:
-
-1. **Replay the artifact.** Train twice from the pinned sample and confirm
-   vocabulary, ranks or scores, ids, and serialized digests are identical.
-2. **Run golden vectors.** Verify normalization, ids, offsets, special-token
-   insertion, decoding, and error behavior for every required input class.
-3. **Audit coverage.** Measure unknown and byte-fallback rates by language,
-   domain, script, and score band.
-4. **Audit length.** Report common-unit compression and parallel token-premium
-   distributions, including truncation at deployed context limits.
-5. **Benchmark the system.** Measure training-time tokenization, online encode
-   and decode throughput, output projection cost, and end-to-end latency.
-6. **Ablate model quality.** Under matched data and compute, compare tokenizer
-   candidates on held-out loss and target tasks, including multilingual, code,
-   and numerical slices.
-7. **Test control tokens.** Confirm literal marker text, padding, document
-   boundaries, roles, tools, and modality tokens follow the declared policy.
-8. **Verify hand-offs.** Check that corpus manifests, checkpoints, evaluation,
-   and serving all name the same tokenizer digest.
-
-Once these checks pass, the tokenizer becomes the stable interface between the
-training distribution and the architecture. Later changes remain possible, but
-they are explicit checkpoint migrations rather than silent preprocessing
-updates.
 
 ## Further reading
 
