@@ -1,114 +1,83 @@
 # Quantization and Kernels {#sec-quantization-kernels}
 
-The methods of the previous chapter reduce the number of target-model cycles
-needed per generated token, where a cycle is one round of proposing candidate
-tokens and scoring them with the target model. This chapter asks what each
-remaining cycle costs. Quantization reduces the bytes used to represent
-weights, activations (the intermediate values each layer computes from its
-input), or the key-value cache (the attention keys and values retained for
-earlier tokens). A kernel is the program an accelerator runs to execute one
-operation, such as a matrix multiply; IO-aware kernels reduce the bytes that
-operation moves through the memory hierarchy. These ideas complement each
-other, but neither guarantees faster service by itself. A compressed artifact
-needs a kernel that can consume its exact layout, and the runtime must dispatch
-that kernel for the shapes produced by the workload.
+The coding assistant of @sec-serving-problem runs a model with the shape of
+Llama 3.1 8B, and its engineers have started asking for better answers. The
+obvious candidate is the 70-billion-parameter model of the same family, with
+80 layers where the 8B model has 32 [@grattafiori2024llama]. Stored like the
+8B model, in BF16 at two bytes per number, its weights take 141 GB.
 
-The chapter therefore keeps three things separate: the numeric contract, the
-kernel implementation, and the serving result. The **numeric contract** is the
-full specification of how values are stored and reconstructed, including the
-element format, the scales and how they are grouped, zero points, clipping, and
-accumulator precision. Keeping the three apart explains why the same four-bit
-model can be fast in one engine and slow in another, why an FP8 path can help
-prefill more than decode, and why a smaller file may save capacity without
-improving latency.
+Suppose the team gives it two H100s and splits every layer's matrices between
+them, which is called tensor parallelism, so that each device holds half the
+weights and reads its half on every step. The pair has 160 GB. After the 8 GB
+of workspace and reserve that @sec-serving-problem set aside per device, about
+3 GB remain for the KV cache. The per-token formula given there, with 80
+layers and 8 key-value heads of 128 numbers, puts this model's cache at
+320 KiB per token, two and a half times the 8B model's. The pair holds about
+9,000 tokens, two typical requests. Each decode step
+also reads 70 GB on each device, so even a lone engineer waits at least 21 ms
+per token.
 
-## Begin with the bytes
+Both numbers point to one lever. Quantization stores each number in fewer bits,
+with a little metadata from which an approximation of the original can be
+recovered. Three kinds of numbers can be stored that way, and each is a
+separate choice: the weights, the KV cache, and the activations, which are the
+values each layer computes from its input during a step. A saving reaches the
+engineers only if the GPU runs a kernel, the program that carries out one
+operation such as a matrix multiply, that reads the narrow format as stored.
 
-Let a model contain $P$ stored parameters. If the average stored weight uses
-$b_w$ bits, its weight footprint is approximately
+## What fewer bits buy
 
-$$
-M_{\mathrm{weights}} \approx P\frac{b_w}{8}+M_{\mathrm{meta}}.
-$$
+Weights take their parameter count times the bits each one uses, divided by
+eight, plus the scales and any tensors a format keeps at higher precision. In
+FP8, one byte per weight, the 70B model's weights take 71 GB. In four bits they
+take about 36 GB rather than 35, because each group of 128 weights also stores
+a 16-bit scale.
 
-Here $M_{\mathrm{weights}}$ is the number of stored bytes, $P$ is the parameter
-count, $b_w$ is the average number of data bits per parameter, and
-$M_{\mathrm{meta}}$ includes scales, zero points, padding, tensor headers, and
-any weights retained at another precision. Thus a 70-billion-parameter model
-stored entirely in FP16, a two-byte floating-point format, needs about 140 GB
-for weights in decimal units. A nominal four-bit representation suggests 35 GB
-of weight data, but the real artifact is larger because metadata and tensors
-kept at higher precision also occupy space.
-
-Capacity is only the first constraint. During small-batch decode, the phase
-that generates one new token per request at each step, many linear layers
-(layers that multiply their input by a weight matrix) reuse each loaded weight
-too little to saturate the accelerator's arithmetic units. If a step reads
-$R_{\mathrm{step}}$ bytes from device memory and the achieved rate of
-high-bandwidth memory (HBM, the accelerator's main device memory) is
-$B_{\mathrm{HBM}}$, then a bandwidth lower bound is
+Time follows the bytes. @sec-serving-problem bounded a step by its arithmetic
+and by its memory traffic, and for decode the traffic binds:
 
 $$
-t_{\mathrm{decode}}\gtrsim\frac{R_{\mathrm{step}}}{B_{\mathrm{HBM}}}.
+\tau\gtrsim\frac{D}{B_{\max}}.
 $$
 
-Here $t_{\mathrm{decode}}$ is time for one decode step, $R_{\mathrm{step}}$ is
-the traffic that reaches high-bandwidth memory, and $B_{\mathrm{HBM}}$ is
-measured bandwidth for this kernel and workload, not the device's advertised
-peak. Weight quantization can lower both the resident footprint and
-$R_{\mathrm{step}}$. It lowers latency only if the executed kernel reads the
-compressed representation efficiently. A capacity saving is not automatically
-a latency saving.
+Here $\tau$ is the time of one decode step and $D$ the bytes one device reads
+in it. $B_{\max}$ is the device's memory bandwidth, 3.35 TB/s on the H100
+[@nvidia2026h100]. On the pair, $D$ is half the weights plus half of every
+running request's cache. Each time below is that bound's floor, not a
+measurement. The table applies the weight sizes and this bound to the case. A
+typical request holds 4,300 tokens, a 4,000-token prompt and a 300-token reply,
+and the last column is the step of one request alone at 4,000 tokens of
+context.
 
-The same point can be written as a roofline bound, which says that an operation
-takes at least as long as the slower of its arithmetic and its memory traffic.
-If an operation performs $F$ floating-point operations while transferring $D$
-bytes through device memory, its arithmetic intensity is $I=F/D$, and
+| Weights | Cache | GPUs | Weights (GB) | Cached tokens | Typical requests | One request's step |
+|---|---|---|---|---|---|---|
+| BF16 | BF16 | 2 | 141 | 9,000 | 2 | 21 ms |
+| FP8 | BF16 | 2 | 71 | 220,000 | 50 | 11 ms |
+| FP8 | FP8 | 2 | 71 | 450,000 | 100 | 11 ms |
+| four-bit | BF16 | 2 | 36 | 330,000 | 75 | 6 ms |
+| four-bit | FP8 | 2 | 36 | 660,000 | 150 | 6 ms |
+| four-bit | FP8 | 1 | 36 | 220,000 | 50 | 11 ms |
 
-$$
-t\gtrsim\max\!\left(\frac{F}{P_{\mathrm{kernel}}},
-\frac{D}{B_{\mathrm{HBM}}}\right).
-$$
+FP8 weights take the pair from two typical requests to about 50, and an FP8
+cache doubles that. Four-bit weights fit the whole model on one H100 with room
+for 50 requests. The counts store the 2,000-token system prompt that opens
+every prompt once per request, as @sec-serving-problem first counted, so
+sharing it as @sec-memory-scheduling does raises every row.
 
-Here $P_{\mathrm{kernel}}$ is the measured or supported compute rate for the
-exact operand and accumulator types. Batch size can increase weight reuse and
-therefore $I$; a long decode can increase KV traffic; a mixture-of-experts
-model, which routes each token through a few of its expert sub-networks, reads
-only the weights of those active experts; and distributed execution can instead
-be limited by communication. Small-batch decode is often memory-bound for the
-reason given above, and each of these factors can move it into another regime.
+For a lone engineer the last column is the gain, since the step shrinks with
+the weights. Under load the picture changes. Once the cache is full, a decode
+step reads nearly all of each device's 72 usable gigabytes, weights and caches
+together, so it takes at least 21 ms in every row. Quantization leaves that
+busy step as long as it was and changes how many requests share it. The table
+holds only if the answers stay good enough and a kernel reads the narrow format
+at full speed.
 
-Attention has a related, but shape-dependent, traffic problem. For query and
-key lengths $n_q$ and $n_k$, the score tensor for one head (one of the parallel
-attention computations in a layer) is
+## How a number becomes a code
 
-$$
-S\in\mathbb R^{n_q\times n_k},\qquad
-S=\frac{QK^\mathsf T}{\sqrt d}.
-$$
-
-Here $Q\in\mathbb R^{n_q\times d}$ contains queries,
-$K\in\mathbb R^{n_k\times d}$ contains keys, and $d$ is the head dimension.
-During full-sequence prefill or training, when the whole prompt or training
-sequence is processed in one pass, $n_q$ and $n_k$ can both equal the sequence
-length, so materializing $S$ in memory creates a quadratic intermediate. During
-ordinary decode, one new query attends to the retained keys, so $n_q$ is often
-one while $n_k$ grows with context. Decode therefore does not create a new full
-$n\times n$ score matrix at every decode step. It still benefits from kernel
-fusion, which combines several attention operations into fewer kernels and so
-avoids unnecessary reads, writes, and launches.
-
-These two cost models point to different questions:
-
-1. Which tensors occupy capacity and cross the memory interface?
-2. Which numeric representation preserves the required quality?
-3. Does the target hardware have a kernel for that representation and shape?
-
-## Quantization is a numeric contract
-
-Integer quantization replaces real values with integer codes and the metadata
-needed to reconstruct approximations. For an element $x_i$ assigned to scale
-group $g$, a general affine rule (a scaling followed by an offset) is
+The rule most formats follow was written down in 2017 by a Google team that
+wanted networks to run on phones with integer arithmetic alone
+[@jacob2017integer]. Each real value $x_i$ in a group $g$ maps to an integer
+code through a scale and an offset:
 
 $$
 q_i=\operatorname{clip}\!\left(
@@ -119,200 +88,76 @@ q_{\min},q_{\max}
 \hat{x}_i=s_g(q_i-z_g).
 $$
 
-Every symbol in these equations belongs to the stored numeric contract:
+Here $q_i$ is the stored code, which clip holds between the $q_{\min}$ and
+$q_{\max}$ that the bits allow. The scale $s_g>0$ and the zero point $z_g$
+belong to the group, and computing $\hat x_i$ back from the code is called
+dequantization. The zero point is the code for the real value 0, which Jacob
+and colleagues needed because arrays are padded with zeros that must stay
+exact. Formats for language models are mostly symmetric, with $z_g=0$.
 
-- $x_i$ is the original real value and $\hat{x}_i$ is its reconstruction;
-  computing $\hat{x}_i$ from a stored code is called dequantization.
-- $q_i$ is the stored integer code, bounded by $q_{\min}$ and $q_{\max}$.
-- $s_g>0$ is the scale for group $g$, and $z_g$ is its integer zero point.
-- $g$ may identify the whole tensor, one channel, or a small group of adjacent
-  values. A channel is one row or column of a weight or activation matrix. The
-  choice is called the quantization granularity.
-- $\operatorname{round}$ maps to an integer, and
-  $\operatorname{clip}$ limits that integer to the representable range.
-
-If $x_i$ lies inside the represented range and rounding is to the nearest code,
-then
+If $x_i$ lies inside the range and rounds to the nearest code, the error is at
+most half a step:
 
 $$
 |x_i-\hat{x}_i|\le\frac{s_g}{2}.
 $$
 
-Clipping adds error beyond this bound. A finer granularity usually reduces the
-range within each group and therefore its step size, but it adds metadata and
-may require a more specialized kernel. The true storage cost includes metadata
-and padding, so “four bit” is a family of layouts rather than a complete format
-description.
-
-Scale granularity also changes metadata overhead. Let $b$ be the data bits per
-value, $g$ the number of values in a group, $b_s$ the scale width, and $b_z$
-the zero-point width. If each group stores one scale and one zero point, the
-ideal effective payload is
+A clipped value errs by more. The group can be a whole tensor, one channel (a
+row or column of a matrix), or a short run of adjacent values. A smaller group
+spans a narrower range, so its step and its error shrink, but every group
+stores its own scale. Count $b$ bits per value and $g$ values per group, each
+group with a $b_s$-bit scale and a $b_z$-bit zero point. The format then stores
 
 $$
 b_{\mathrm{eff}}=b+\frac{b_s+b_z}{g}
 $$
 
-bits per value, before padding and higher-precision tensors. Four-bit values in
-groups of 128 with one FP16 scale and no stored zero point use 4.125 ideal bits
-per value, so the payload reduction from FP16 is about 3.88 times rather than
-exactly four. An all-zero symmetric group needs an explicit convention, such as
-storing $s_g=1$ and setting every code to zero, to avoid division by zero.
+bits per value. Four-bit codes in groups of 128 with one 16-bit scale and no
+zero point use 4.125 bits, so the 70B model's weights shrink about 3.9 times
+from BF16, which is where its 36 GB came from.
 
-Symmetric quantization is the common special case $z_g=0$. A scale can be
-chosen from the largest absolute value in a group, but production recipes may
-instead optimize the scale or clipping threshold against calibration data: a
-small set of representative inputs passed through the model to measure typical
-value ranges. Floating-point formats use sign, exponent, and significand fields
-rather than a uniform integer grid. They provide a wider dynamic range, while block-scaled
-formats add a shared scale to a small block. Each choice changes both numerical
-error and what hardware can execute efficiently.
+A scale can come from the largest magnitude in its group, called amax, or be
+tuned on calibration data, a small set of representative inputs run through
+the model to see typical ranges. FP8 is a floating-point format, which spends
+its bits on an exponent and a significand and so trades even spacing for
+range. @sec-training-at-scale compares its two variants. A label such as W4A16
+names four-bit weights and 16-bit activations but omits the group size and the
+scale type, which decide the error, and the layout, which decides the kernel.
 
-### Outliers make granularity matter
+## FP8 for weights and activations
 
-Transformer activations in several studied model families contain channels
-whose magnitudes are much larger than the rest [@dettmers2022llmint8]. With one
-scale for a whole tensor, an outlier widens the
-represented range and makes the grid coarse for ordinary values. Per-channel
-or per-group scales isolate that range, but at a metadata and kernel cost. This
-activation behavior motivated methods such as SmoothQuant, while weight-only
-methods use calibration activations to decide which weight errors matter
-[@xiao2022smoothquant; @lin2023awq].
+The FP8 rows of the table quantize weights and activations together, a setup
+written W8A8. Weights are fixed, so their ranges can be studied offline.
+Activations change with every input, so their scales are either static, set
+from calibration data, or dynamic, computed from each step's values at the
+price of an extra pass inside the step.
 
-The SmoothQuant runnable later in this chapter measures this effect in a whole
-matrix product.
+The argument below is made with INT8 codes, whose even spacing shows the
+effect most plainly. FP8 spends its bits differently, so an outlier costs
+neighbors some mantissa precision and not a coarse uniform grid, but the
+scale still has to reach the largest value.
+
+Activations also carry outliers. In large transformers a few channels hold
+values far larger than the rest, in nearly every token [@dettmers2022llmint8].
+With one scale for the whole tensor, the outlier sets the range and the
+ordinary values fall onto a few coarse steps.
 
 <figure id="fig-quantization-kernels-outlier-quant">
 <div class="viz" data-viz="outlier-quant"></div>
 <figcaption>A synthetic group of ordinary values and one adjustable outlier. A shared scale follows the outlier and coarsens the grid for the other values. Separate-scales mode gives the bulk and outlier groups their own scales. This explains the mechanism, not the error of a particular model.</figcaption>
 </figure>
 
-### Weights, activations, and KV state are different targets
+A scale per channel would isolate the outliers, but the matrix multiply has no
+place to apply it. The product $\mathbf X\mathbf W$ sums over the input
+channels, so a kernel can multiply codes, accumulate, and only then apply one
+scale per row of $\mathbf X$ (per token) and one per column of $\mathbf W$ (per
+output channel). A scale that varied along the summed dimension would have to
+enter every product. LLM.int8() of 2022 therefore sent the outlier channels
+through a separate 16-bit multiply [@dettmers2022llmint8], which keeps the
+accuracy and costs a second path.
 
-Notation such as W4A16 means that weights use roughly four data bits and
-activations use a 16-bit format. It does not specify group size, scale type,
-zero point, clipping rule, accumulator precision, or kernel layout. Those
-details are part of the numeric contract.
-
-| Target | Common shorthand | Direct saving | Kernel requirement | Main quality check |
-|---|---|---|---|---|
-| Weights only | W4A16, W8A16 | Weight capacity and weight-read traffic | Load packed weights, dequantize near the matrix multiply, accumulate safely | Task quality and layer-output error |
-| Weights and activations | W8A8, FP8 | Weight and activation traffic; potentially faster matrix multiplication | Native or optimized low-precision matrix multiply with suitable accumulation | Calibration coverage, overflow, task quality |
-| KV cache | FP8 KV, INT8 KV, NVFP4 KV | Cache bytes per retained token and attention-read traffic | Quantize writes and dequantize or consume cache values inside attention | Long-context and generation quality |
-| Weights trained in the release format | FP4 experts | Weight capacity and reads, with no post-training conversion | Native or emulated four-bit multiply that follows the trained block and scale layout | Kernel agreement with the trained numeric contract; task quality of the release |
-
-Weight-only quantization is often attractive for bandwidth-limited,
-small-batch decode. The kernel reads packed weights (several low-bit codes
-stored in each machine word), dequantizes after loading compressed blocks, and
-performs the multiply with higher-precision activations and accumulators.
-Weight-and-activation quantization can use native low-precision matrix
-multiplication, which can matter more for large prefills or high-throughput
-batches. KV-cache quantization changes the state accounting from
-@sec-memory-scheduling and the inputs read by attention. These are three
-separate choices, each with its own target tensors, kernel requirement, and
-quality check, as the table lists. The last row is a weight format fixed during
-training, which the section on format labels returns to.
-
-Here $L$ is the number of layers, $n_{\mathrm{kv}}$ the number of KV heads,
-$d_{\mathrm{head}}$ the head dimension, and $b_{\mathrm{kv}}$ the stored bytes
-per key or value element. The logical KV
-payload per retained token is
-
-$$
-\kappa(b_{\mathrm{kv}})=
-2L\,n_{\mathrm{kv}}\,d_{\mathrm{head}}\,b_{\mathrm{kv}}.
-$$
-
-Here the factor two counts one key and one value. Changing two-byte BF16 or
-FP16 elements to one-byte values halves this logical
-element payload, before scale metadata. It does not double the total admitted
-batch, the set of requests held in memory at once: weights, workspaces,
-allocator tails, reservations, and other state remain. KIVI also found
-different distribution behavior for cached keys and values and therefore used
-different quantization granularities in its evaluated two-bit scheme
-[@liu2024kivi]. The cache format, scales, model revision, and position encoding
-must be part of the cache identity, the key that decides whether a stored KV
-block can be reused; otherwise a reused block can be decoded under the wrong
-numeric contract.
-
-Four-bit KV formats apply block scaling to the cache. NVFP4, one of the
-block-scaled four-bit formats listed with the format labels below, stores each
-key or value element as a four-bit floating-point code, with an FP8 scale for
-every 16 elements and one FP32 scale for the tensor [@nvidia2025nvfp4inference],
-and more than one serving engine offers it as a KV cache format
-[@lmsys2026nvfp4kv; @vllm2026v032]. With
-$b=4$, $g=16$, $b_s=8$, and no zero point, the effective payload formula above
-gives 4.5 bits
-per element before the tensor scale, about 56 percent of FP8's eight bits. The
-saving reaches the service in two ways: attention reads fewer bytes at each
-decode step, and more sequences fit in the same cache capacity. Every later
-query in a sequence reads the stored keys and values, so the quality check for
-a KV format has to cover long generations and long-context tasks.
-
-::: {.callout-note .dated}
-## As of November 2026
-
-- The SGLang, Qwen, and NVIDIA teams report NVFP4 KV against FP8 KV on one RTX
-  PRO 6000 Blackwell GPU: decode throughput 26 to 30 percent higher at matched
-  concurrency for 32K to 1M-token contexts, and 37 to 78 percent higher when
-  the freed memory admits more requests [@lmsys2026nvfp4kv].
-- Accuracy against FP8 KV in the same report: Qwen3.8-27B lost 0.31 points on
-  GSM8K, 1.01 on GPQA-Diamond, and 1.60 on SWE-bench Verified (381 against 389
-  of 500 tasks), with AIME 2025 unchanged; Qwen3.5-397B-A17B lost 0.08 points on
-  GSM8K, with GPQA-Diamond and AIME 2025 unchanged. The report calls SGLang's
-  NVFP4 KV support experimental at its publication on 16 September 2026
-  [@lmsys2026nvfp4kv]. vLLM v0.32.0 (18 October 2026) then listed NVFP4 KV
-  cache as running on SM8x and SM12x, on SM90, with XQA decode on SM12x, and on
-  MiniMax-M3 sparse attention on SM100 [@vllm2026v032], so the format is no
-  longer available only in SGLang.
-- DeepSeek-V4.1-Flash (technical report of 17 September 2026) uses FP4 KV caching in a released
-  model, together with cross-layer KV reuse [@deepseek2026v41flash].
-:::
-
-### GPTQ, AWQ, and SmoothQuant solve different problems
-
-GPTQ and AWQ produce weight-only artifacts. SmoothQuant prepares both weights
-and activations for W8A8 execution. The names identify methods; the format of
-each resulting artifact has to be specified separately.
-
-All three are post-training quantization (PTQ) methods: they start from trained
-weights and use a small calibration set to select scales or approximate the
-error of candidate weights. Quantization-aware training (QAT) instead exposes
-the optimization process to simulated or actual low-precision effects and
-updates model parameters. Activation scales may be static, estimated from
-calibration data, or dynamic, computed from the current input at runtime. A
-dynamic rule can adapt to range changes, but its reduction and scaling work is
-part of latency.
-
-GPTQ minimizes layer-output reconstruction error. Let $\mathbf X$ denote
-calibration inputs, $\mathbf W$ the layer weight matrix, and $\mathcal Q$ the
-set of representable quantized matrices. The local objective, the sum of
-squared differences between the original and quantized layer outputs, is
-
-$$
-\min_{\widehat{\mathbf W}\in\mathcal Q}
-\left\|\mathbf X\mathbf W-\mathbf X\widehat{\mathbf W}\right\|_F^2.
-$$
-
-The method uses approximate second-order information (the curvature of this
-error with respect to the weights) to quantize weights in a sequence while
-updating remaining weights to compensate for error already introduced. The
-published experiments showed practical three- and four-bit post-training
-quantization at very large model scales [@frantar2022gptq]. The result still
-depends on the calibration inputs, layout, model, and runtime kernel.
-
-AWQ uses calibration activations to identify salient weights, the small
-fraction whose errors most affect the layer output. The AWQ paper observes that
-retaining about one percent of salient weights at high precision can greatly
-reduce error, but that mixed-precision representation is used to motivate the
-method. AWQ does not store that one percent in FP16.
-Instead, it searches for per-channel scaling that reduces the quantization
-error of salient weights while keeping a hardware-friendly weight-only layout.
-It needs calibration data, but not backpropagation or layer reconstruction
-[@lin2023awq].
-
-SmoothQuant moves scale between activations and weights. For positive
-per-input-channel factors $\mathbf s$,
+SmoothQuant, the same year, moved the difficulty instead [@xiao2022smoothquant].
+For positive per-channel factors $\mathbf s$,
 
 $$
 \mathbf X\mathbf W=
@@ -320,32 +165,23 @@ $$
 \left(\operatorname{diag}(\mathbf s)\mathbf W\right).
 $$
 
-Here $\mathbf X$ is the activation matrix, $\mathbf W$ is the weight matrix,
-$\operatorname{diag}(\mathbf s)$ is a diagonal matrix containing the channel
-scales, and both factors on the right have compatible inner dimensions.
-SmoothQuant leaves the full-precision layer algebraically unchanged. It makes
-activation channels easier to quantize by transferring part of their range to
-the corresponding weight rows, then applies W8A8 quantization. The scales are
-chosen from calibration statistics, often with a parameter that balances
-activation and weight ranges [@xiao2022smoothquant].
+Dividing activation channel $j$ by $s_j$ and multiplying weight row $j$ by
+$s_j$ leaves the product unchanged. It shifts part of the activation's range
+into the weights, which tolerate it better. The factors come from calibration
+statistics, with a strength $\alpha$ that sets how much of the range moves.
 
-The runnable below applies that identity to one synthetic layer whose input
-channels have lognormally varying scales. Six of its 512 input channels are
-made $g$ times larger in every token while their weight rows shrink by $g$, so
-$\mathbf X\mathbf W$ is the same product at every $g$ and only the split of its
-range changes. Each case runs W8A8 with one weight scale per output channel and
-one activation scale per tensor or per token, scales that an integer matrix
-multiply can apply after accumulation. The cell asserts the bound
-$|x_i-\hat x_i|\le s_g/2$ for every element, that the smoothed factors multiply
-to the original product, and that they are identical at every $g$: the factors
-$s_j=\max|\mathbf X_{:,j}|^{\alpha}/\max|\mathbf W_{j,:}|^{1-\alpha}$ undo any
-split of range between a channel and its weight row. A per-token scale cannot
-isolate the outliers, because they occupy the same channels in every token, so
-its error grows with $g$ once the outliers pass the ordinary channels' own
-spread; only migration keeps the error flat. The right panel sweeps the
-migration strength $\alpha$ at the largest $g$. At $\alpha=0$ the ordinary
-channels' spread of scales stays in the activations, and at $\alpha=1$ it moves
-entirely into the weights. Set `alpha` to 0 or 1 and the flat line shifts up.
+The cell below runs W8A8 on one synthetic layer. Six of its 512 input channels
+are made up to 100 times larger in every token while their weight rows shrink
+by the same factor, so the product never changes and only the split of its
+range does. Because the outliers sit in the same channels in every token, a
+per-token activation scale degrades as they grow, while smoothing keeps the
+error flat. The lower panel sweeps $\alpha$ from 0, which flattens the weight
+rows and leaves all the spread in the activations, to 1, which flattens the
+activations and puts it all in the weights. Either end overloads one side, so
+the error is lowest between them. The smoothing factors come from the data they
+are tested on, so the cell shows the mechanism and not how smoothing
+generalizes to unseen inputs. The cell asserts the half-step bound for every
+element.
 
 :::: {.runnable}
 ```python
@@ -406,48 +242,161 @@ for name, e in curves.items():
 ```
 ::::
 
+On the H100, FP8 is the narrowest floating-point format that the tensor cores,
+its matrix-multiply units, can multiply, at twice the BF16 rate
+[@nvidia2026h100]. W8A8 in FP8 therefore helps both phases. Decode reads half the bytes, and prefill's arithmetic takes half
+the time: a typical 4,000-token prompt needs about 300 ms of arithmetic on the
+pair in BF16 and about 150 ms in FP8, before attention adds its share.
 
-None of these methods makes quantization lossless. Each chooses where to place
-approximation error and which calibration data to use.
+## The cache in eight bits
 
-## Format labels and the execution path
+The FP8 cache of the third row halves the 320 KiB per token, and the pool
+doubles. Its error reaches the output differently from a weight's, because a
+key or value stored with error is read by every later query of its sequence. A
+300-token reply reads it 300 times, so the quality check has to cover long
+replies and long prompts.
 
-Several labels that appear together in model catalogs describe different
-layers of the stack:
+Keys and values also differ from each other. KIVI's authors studied the two
+distributions and quantized keys per channel but values per token, which took
+the cache of the models they evaluated down to two bits [@liu2024kivi]. For
+eight bits the evidence comes from the engines. FlashInfer's authors note that
+recent models frequently keep the cache in FP8, and report that their kernels
+read it while keeping queries and outputs in 16 bits, without a significant
+loss of accuracy [@ye2025flashinfer]. The measurements in the block below go
+one step further, from eight bits to four.
 
-- **INT4 and INT8** describe integer element widths, but not group size,
-  metadata, packing, or accumulator behavior.
-- **FP8** commonly refers to E4M3 or E5M2 encodings. E4M3 allocates more bits
-  to the significand; E5M2 allocates more to the exponent
-  [@micikevicius2022fp8]. Hardware support is device-specific.
-- **MXFP4 and NVFP4** are block-scaled four-bit floating-point schemes.
-  Microscaling formats pair narrow elements with a shared block scale
-  [@rouhani2023microscaling]. NVFP4 uses smaller scale groups and a hierarchy
-  of block and tensor scales on supported NVIDIA hardware
-  [@nvidia2025nvfp4inference].
-- **GGUF** is a container, not a numeric precision. A GGUF file stores tensors
-  and model metadata; its tensors may use one of several quantization types.
-  The llama.cpp ecosystem supplies kernels for many CPU and accelerator
-  backends, but support and performance vary by type and backend
-  [@llamacpp2023gguf].
+The cache's format and scales also belong in the block identity of
+@sec-memory-scheduling, which decides whether a stored block can be reused.
+Suppose the engine offloads blocks to host memory or disk, and the team then
+switches its cache to FP8. A block restored afterward is read as FP8 and
+decoded to wrong numbers without an error, unless the format is a key of the
+identity. Scales raise a second question. Keys arrive one token at a time, so a
+scale shared across tokens, such as KIVI's per-channel key scale, cannot be set
+from values not yet written. Each design therefore decides where scales live
+and when they are computed. Every generated token also pays a write cost, quantizing its key and value, which the
+read-side kernels below do not show.
+
+A four-bit cache needs block scaling. NVFP4 stores each key or value as a
+four-bit floating-point code, with an FP8 scale for every 16 of them and one
+FP32 scale for the tensor [@nvidia2025nvfp4inference]. By the formula above
+that is 4.5 bits each before the tensor scale, about 56 percent of FP8's eight. On GPUs without an FP4 multiply, including
+the H100, such a cache is stored in four bits and converted before use.
+
+::: {.callout-note .dated}
+## As of November 2026
+
+- The SGLang, Qwen, and NVIDIA teams report NVFP4 KV against FP8 KV on one RTX
+  PRO 6000 Blackwell GPU: decode throughput 26 to 30 percent higher at matched
+  concurrency for 32K to 1M-token contexts, and 37 to 78 percent higher when
+  the freed memory admits more requests [@lmsys2026nvfp4kv].
+- Accuracy against FP8 KV in the same report: Qwen3.8-27B lost 0.31 points on
+  GSM8K, 1.01 on GPQA-Diamond, and 1.60 on SWE-bench Verified (381 against 389
+  of 500 tasks), with AIME 2025 unchanged; Qwen3.5-397B-A17B lost 0.08 points on
+  GSM8K, with GPQA-Diamond and AIME 2025 unchanged. The report calls SGLang's
+  NVFP4 KV support experimental at its publication on 16 September 2026
+  [@lmsys2026nvfp4kv]. vLLM v0.32.0 (18 October 2026) then listed NVFP4 KV
+  cache as running on SM8x and SM12x, on SM90, with XQA decode on SM12x, and on
+  MiniMax-M3 sparse attention on SM100 [@vllm2026v032], so the format is no
+  longer available only in SGLang.
+- DeepSeek-V4.1-Flash (technical report of 17 September 2026) uses FP4 KV caching in a released
+  model, together with cross-layer KV reuse [@deepseek2026v41flash].
+:::
+
+## Four-bit weights
+
+The last three rows store the weights in four bits. Rounding each weight to its
+nearest code, the simplest method, falls apart at this width. On the
+175-billion-parameter OPT model it raised perplexity, a measure of how badly a
+model predicts held-out text, by 2.2 points, which left it worse than the
+full-precision model ten times smaller [@frantar2022gptq]. The methods that
+work are post-training quantization: they start from the trained weights and
+use a calibration set to choose codes and scales.
+
+GPTQ (2022) minimizes each layer's output error on calibration inputs
+$\mathbf X$:
+
+$$
+\min_{\widehat{\mathbf W}\in\mathcal Q}
+\left\|\mathbf X\mathbf W-\mathbf X\widehat{\mathbf W}\right\|_F^2,
+$$
+
+where $\mathbf W$ is the layer's weight matrix and $\mathcal Q$ the set of
+matrices the format can represent. The approach is older than language models.
+Optimal Brain Surgeon (1992) pruned networks using the second derivatives of
+their error [@hassibi1992obs]. Optimal Brain Quantization (OBQ) carried that
+framework to quantization in 2022. It quantized one weight at a time, in order
+of the error each adds, and adjusted every weight not yet quantized to
+compensate [@frantar2022obc; @frantar2022gptq]. Its cost grew with the cube of
+a layer's width, which held it to models of about 100 million parameters. GPTQ
+found that quantizing every row of a matrix in the same fixed order loses
+little. After one weight is rounded, the update spreads its error over the
+weights not yet rounded, in proportion to the error's curvature. That curvature
+is set by $\mathbf X^\top\mathbf X$, which is the same for every row, so one
+inverse matrix serves all rows. It quantized 175-billion-parameter
+models to three or four bits in about four GPU hours, and its four-bit OPT
+model lost 0.03 points of perplexity [@frantar2022gptq].
+
+AWQ (2023) uses calibration activations to find salient weights, the small
+fraction whose errors most affect the output. Keeping about one percent of
+weights in FP16 recovers much of the loss, but a mixed layout is hard for
+kernels. So AWQ searches for a per-channel scaling that protects those weights
+inside one uniform four-bit layout, which needs calibration data but no
+backpropagation [@lin2023awq].
+
+Four-bit activations, which the table's four-bit rows avoid, need more than
+smoothing. QuaRot (2024) multiplies the hidden state by a randomized Hadamard
+matrix, an orthogonal matrix of plus and minus ones, scaled to stay orthogonal.
+It spreads each outlier across all channels. With four channels, one value of 8
+among values near 1 becomes four values of about 4. The model's output
+does not change, because the inverse rotation folds into the weights
+[@ashkboos2024quarot]. QuaRot's Llama 2 70B, with weights, activations, and
+cache all in four bits, lost at most 0.47 points of perplexity. Where a
+rotation cannot be folded it costs Hadamard transforms computed at run time, about
+one and a half per transformer layer. SpinQuant found that random rotations differ by up to 13
+points of accuracy and learns the rotation instead [@liu2025spinquant].
+
+## Formats fixed in training
+
+The H100's tensor cores multiply nothing narrower than eight bits, while
+NVIDIA's Blackwell GPUs multiply @gls-fp4 in block-scaled formats
+[@nvidia2025nvfp4inference]. The microscaling (MX) formats, proposed in 2023 by researchers at six companies,
+among them AMD, Intel, and NVIDIA, pair narrow elements with one shared scale
+per block [@rouhani2023microscaling]. MXFP4 gives each block of 32 four-bit elements one 8-bit power-of-two scale,
+about 4.25 bits each. NVFP4 halves the block to 16 elements and
+replaces the power-of-two scale with a fractional FP8 one
+[@nvidia2025nvfp4inference]. FP4's E2M1 layout is one sign bit, two exponent bits, and one mantissa bit,
+which gives it eight magnitudes. @fig-quantization-block-scaling quantizes
+real vectors from a small model in each format. Look at how much error each
+format leaves on the vector with large values, and at where a power-of-two
+scale clips.
 
 ```{figure}
 //| figure: block-scaling
 //| label: fig-quantization-block-scaling
-//| fig-cap: "Block-scaled quantization of two real vectors from layer 12 of Qwen2.5-0.5B: the 896 activations its query projection receives for the token “ mat” in one English sentence, and row 0 of that projection's weights, both from one FP32 forward pass. Each group of $g$ consecutive values shares a scale $s_g$ computed from the group's largest magnitude amax, and each value is stored as the element $q_i$ nearest to $x_i/s_g$, so $\hat x_i=s_g q_i$ with no zero point. The top panel draws every value with its group's range $\pm q_{\max}s_g$ and the error $|x_i-\hat x_i|$ on an axis fixed for each vector; the number line shows the selected group's representable values $s_g q$ and where each value lands. The readout evaluates the scale rule and the chapter's $b_{\mathrm{eff}}=b+b_s/g$, and the bars give the relative error $\lVert x-\hat x\rVert/\lVert x\rVert$ of each named format on the same vector. INT4 uses the integers $-7$ to $7$ and FP4 E2M1 the values $0$, $\pm0.5$, $\pm1$, $\pm1.5$, $\pm2$, $\pm3$, $\pm4$, and $\pm6$. An FP32 or FP16 scale is $\mathrm{amax}/q_{\max}$ rounded to that format. An E8M0 scale is the power of two $2^{\lfloor\log_2\mathrm{amax}\rfloor-e}$, with $e$ the exponent of the element's largest value, as the microscaling rule sets it [@rouhani2023microscaling]; it can lie well below $\mathrm{amax}/q_{\max}$, so a group's largest values saturate at $\pm q_{\max}s_g$, and those left farther from $x_i$ than rounding alone would leave them are marked as clipped. An E4M3 scale stores $\mathrm{amax}/q_{\max}$ in FP8 relative to one FP32 scale for the whole vector, the NVFP4 recipe [@nvidia2025nvfp4inference; @nvidia2025nvfp4]. The errors describe these two vectors, not the accuracy of a model."
+//| fig-cap: "Block-scaled quantization of two real vectors from layer 12 of Qwen2.5-0.5B: the 896 activations its query projection receives for the token “ mat” in one English sentence, and row 0 of that projection's weights, both from one FP32 forward pass. Each group of $g$ consecutive values shares a scale $s_g$ computed from the group's largest magnitude amax, and each value is stored as the element $q_i$ nearest to $x_i/s_g$, so $\hat x_i=s_g q_i$ with no zero point. The top panel draws every value with its group's range $\pm q_{\max}s_g$ and the error $|x_i-\hat x_i|$ on an axis fixed for each vector; the number line shows the selected group's representable values $s_g q$ and where each value lands. The readout evaluates the scale rule and the chapter's $b_{\mathrm{eff}}=b+b_s/g$ with $b_z=0$, and the bars give the relative error $\lVert x-\hat x\rVert/\lVert x\rVert$ of each named format on the same vector. INT4 uses the integers $-7$ to $7$ and FP4 E2M1, one sign, two exponent, and one mantissa bit, the values $0$, $\pm0.5$, $\pm1$, $\pm1.5$, $\pm2$, $\pm3$, $\pm4$, and $\pm6$. An FP32 or FP16 scale is $\mathrm{amax}/q_{\max}$ rounded to that format. An E8M0 scale is the power of two $2^{\lfloor\log_2\mathrm{amax}\rfloor-e}$, with $e$ the exponent of the element's largest value, as the microscaling rule sets it [@rouhani2023microscaling]; it can lie well below $\mathrm{amax}/q_{\max}$, so a group's largest values saturate at $\pm q_{\max}s_g$, and those left farther from $x_i$ than rounding alone would leave them are marked as clipped. An E4M3 scale stores $\mathrm{amax}/q_{\max}$ in FP8 relative to one FP32 scale for the whole vector, the NVFP4 recipe [@nvidia2025nvfp4inference; @nvidia2025nvfp4]. The errors describe these two vectors, not the accuracy of a model."
 ```
 
-Four-bit formats also appear as release formats chosen during training. When a
-lab applies quantization-aware training to some tensors, the checkpoint it
-publishes is already the low-precision artifact, and the numeric contract is
-part of the model instead of a deployment choice. In a large mixture-of-experts
-model the routed experts hold most of the parameters, so a four-bit expert
-format shrinks most of the footprint while attention and shared layers stay at
-higher precision. The deployment question that remains is whether the target
-hardware has a kernel for that exact layout, block size and scale type
-included. Hardware without a faster four-bit multiply can still keep the
-capacity and weight-read savings by converting values before the multiply, but
-it does not gain arithmetic speed.
+Below four bits, rounding stops being a small perturbation that trained weights
+absorb, and the model has to be trained for its format. Quantization-aware
+training simulates the rounding in the forward pass while backpropagation
+nudges floating-point copies of the weights as usual. Jacob and colleagues
+trained their phone models this way [@jacob2017integer]. Rounding has no
+useful gradient, so training passes the gradient through it as if it were the
+identity, a shortcut called the straight-through estimator. Apple's roughly
+3-billion-parameter on-device model stores its decoder weights at two bits
+after such training and recovers quality with low-rank adapters
+[@apple2025fmupdates; @li2025applemodels]. BitNet trained binary weights from
+scratch in 2023 [@wang2023bitnet], and BitNet b1.58 ternary weights in
+$\{-1,0,1\}$ [@ma2024bitnet]. A ternary weight turns each multiplication into
+a selection, a sign change, or a skip. A processor saves that work only with a kernel
+written for it, which bitnet.cpp provides on CPUs [@wang2024bitnetcpp].
+
+Some labs now release models in the format they trained. In a
+mixture-of-experts model, which routes each token through a few of many expert
+sub-networks, the experts hold most of the parameters, so four-bit experts
+shrink most of the checkpoint. On hardware without a fast four-bit multiply, a deployment
+keeps the capacity and read savings by converting values before the multiply,
+but gains no arithmetic speed.
 
 ::: {.callout-note .dated}
 ## As of September 2026
@@ -466,191 +415,126 @@ it does not gain arithmetic speed.
   release.
 :::
 
-A deployable path needs three parts to agree: artifact, kernel, and runtime.
-
-```{dot}
-//| label: fig-quantization-execution-path
-//| fig-cap: "Compression becomes a service result only when the artifact layout, executable kernel, and runtime dispatch agree. Each boundary must be measured rather than inferred from a format name."
-digraph {
-  bgcolor="transparent";
-  rankdir=TB;
-  nodesep=0.4; ranksep=0.5;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontsize=9, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
-  A [label="calibration or\nconversion recipe"];
-  B [label="artifact\nlayout + scales + metadata"];
-  C [label="kernel\nload + unpack/dequantize + multiply"];
-  D [label="runtime dispatch\nshape + batch + device"];
-  E [label="measured service\nquality + latency + throughput"];
-  A -> B [label="numeric contract"];
-  B -> C [label="layout must match"];
-  C -> D [label="kernel must be selected"];
-  D -> E [label="benchmark under load"];
-}
-```
-
-A runtime may accept an artifact by falling back to a generic conversion or
-kernel. Acceptance through such a fallback shows functional compatibility;
-only a measurement of the executed path shows whether the deployment is faster.
-Before conversion, check the engine's current compatibility matrix for the
-exact model architecture, quantization recipe, device generation,
-tensor-parallel layout (how each layer's weights are split across devices), and
-attention backend.
-Engine documentation, which changes between releases, is the source for that
-deployment check; paper results are not a compatibility guarantee.
-
-## FlashAttention removes an intermediate
-
-Conventional attention can be implemented as separate kernels that write a
-score block to high-bandwidth memory, read it for softmax (the normalization
-that turns each row of scores into weights summing to one), write
-probabilities, and read them again for the value product. FlashAttention
-instead tiles the calculation so query, key, and value blocks fit in fast
-on-chip @gls-sram, the small memory beside the compute units. It updates the
-softmax and output online, block by block as each tile is processed, without
-materializing the complete score tensor in high-bandwidth memory. This computes
-exact attention up to floating-point rounding; it is not a sparse or
-approximate attention rule [@dao2022flashattention].
-
-For one query row $i$, divide the keys and values into $T$ blocks
-$\mathcal B_1,\ldots,\mathcal B_T$, and start from $m_0=-\infty$, $\ell_0=0$,
-and $o_0=0$. For block $\mathcal B_t$,
-
-$$
-\begin{aligned}
-S_{ij} &= \frac{q_i k_j^\mathsf T}{\sqrt d},\\
-b_t &= \max_{j\in\mathcal B_t} S_{ij},\\
-m_t &= \max(m_{t-1},b_t),\\
-\alpha_t &= \exp(m_{t-1}-m_t),\\
-\ell_t &= \alpha_t\ell_{t-1}+\sum_{j\in\mathcal B_t}\exp(S_{ij}-m_t),\\
-o_t &= \alpha_t o_{t-1}+\sum_{j\in\mathcal B_t}\exp(S_{ij}-m_t)\,v_j,
-\end{aligned}
-$$
-
-and after the last block
-
-$$
-O_i=o_T/\ell_T.
-$$
-
-Here $q_i\in\mathbb R^d$ is query row $i$; $k_j$ and $v_j$ are the key and
-value rows of key $j$; $S_{ij}$ is their score, one entry of the score tensor
-$S$ above; $b_t$ is the largest score in block $t$; $m_t$ is the running
-maximum; $\alpha_t$ is the rescaling factor; $\ell_t$ is the running softmax
-denominator; $o_t$ is the unnormalized output accumulator; and $O_i$ is the
-final attention output for row $i$. When a later block raises the maximum,
-$\alpha_t<1$ rescales the earlier denominator and accumulator into the new
-numerical frame. This is the step missing from a naive block-by-block softmax.
-
-```{figure}
-//| figure: flash-attention
-//| label: fig-quantization-kernels-flashattention
-//| fig-cap: "FlashAttention's forward pass on illustrative data: $Q$, $K$, and $V$ are seeded random draws with $d=4$, and the recurrence runs in FP32. A query tile stays on chip while the key-value blocks $\mathcal B_t$ stream through; only the current tile of $S$ holds values, and no score or probability reaches HBM. The query tiles run one after another here and in parallel on a GPU. For the chosen row $i$, the strips show its scores against the running maximum $m_t$ and the weights $\exp(S_{ij}-m_t)$ of the keys seen so far, with dashed outlines at the heights they had before $\alpha_t$ rescaled them; the readout evaluates each term of the recurrence and checks $o_t/\ell_t$ against ordinary softmax over the same keys, within an FP32 rounding tolerance. With rescaling turned off, earlier blocks stay in the frame of their own maximum, the dashed outlines mark the heights they should have, and the output no longer matches. The traffic bars count minimum HBM traffic with 2-byte elements: separate kernels write $S$ and $P$ and read them back, while the tiled kernel rereads $K$ and $V$ once per query tile. The causal mask hatches the keys after each row and skips blocks that lie entirely after a tile's last row. @sec-compilers-kernels derives how this traffic depends on the size of on-chip memory."
-n: 24
-qtile: 8
-focus: 13
-seed: 67
-```
-
-Later versions keep the same IO-aware principle while changing work partition
-and hardware mapping. FlashAttention-2 reduces non-matrix operations and
-improves parallelism on A100-class hardware [@dao2023flashattention2].
-FlashAttention-3 overlaps data movement and matrix work on Hopper and adds an
-FP8 path [@shah2024flashattention3]. FlashAttention-4 redesigns the pipeline
-for Blackwell's different balance of tensor throughput, shared-memory traffic,
-and special functions [@zadouri2026flashattention4]. Their reported speedups
-hold for the stated hardware, precision, shapes, and baselines; another
-configuration needs its own measurement.
-
-Kernel fusion also appears outside attention. Quantized linear kernels
-commonly fuse weight unpacking, scale application, matrix multiply, and
-sometimes bias or activation work. Serving runtimes may fuse normalization,
-rotary position updates (the rotation that encodes token positions into
-queries and keys), cache writes, or sampling operations. Fusion removes traffic
-and launch overhead, but a larger fused kernel can also suffer from register
-pressure, poor occupancy (too few concurrent threads to keep the compute units
-busy), unsupported shapes, or extra compilation, so its net effect has to be
-measured on the executed path.
-
-## Choose and verify a deployment
-
-The choice begins with the workload, and the format is chosen after the
-constraint is located.
-
-1. **Record the baseline.** Fix the model revision, tokenizer, sampling policy,
-   engine version, kernel backend, hardware, tensor parallelism, prompt-length
-   distribution, output-length distribution, concurrency, and service-level
-   objective.
-2. **Locate the constraint.** Measure resident weights, KV usage, allocator
-   headroom, achieved memory bandwidth, arithmetic utilization, and kernel
-   time. Separate prefill from decode and inspect representative matrix shapes.
-3. **Choose the tensor target.** Use weight-only quantization when weight
-   capacity or decode reads dominate; consider weight-and-activation formats
-   when supported low-precision matrix multiplication dominates; quantize KV
-   state when retained context limits capacity or attention traffic.
-4. **Record the complete numeric contract.** Include method, bit width, element
-   format, group size and axis, scale and zero-point types, clipping rule,
-   calibration data, accumulator precision, tensors left unquantized, and the
-   artifact version.
-5. **Prove the path executes.** Confirm the runtime selected the intended
-   kernels for prefill and decode. Profile unpacking, dequantization, conversions,
-   graph breaks (points where compilation stops and execution falls back to
-   running operations one at a time), compilation, and fallback kernels.
-6. **Compare at matched admitted load.** Report time to first token, time per
-   output token, inter-token latency, end-to-end latency, request and token
-   throughput, goodput (completed requests that meet their latency targets),
-   peak device memory, energy or cost when relevant, and both median and tail
-   behavior.
-7. **Re-run quality evaluation.** Compare perplexity (a measure of how well the
-   model predicts reference text) where useful, but also task-specific quality,
-   long-context behavior, structured-output validity, safety checks, and any
-   product-critical slice. Use identical prompts, decoding rules, and versions
-   of any judge model that grades outputs. Evaluations of quantized
-   multilingual models, for example, have found task- and language-dependent
-   changes that a single aggregate score can hide [@marchisio2024quantized].
-8. **Keep a rollback.** Fall back to the measured baseline when quality,
-   compatibility, latency tails, or operational stability miss the declared
-   threshold.
-
-Test failures as well as the happy path. Exercise an unsupported layer, an
-odd matrix shape, a sequence near the maximum context, mixed prompt lengths,
-cache pressure, tensor-parallel boundaries, cancellation, and engine restart.
-Verify that loading rejects incompatible metadata instead of silently
-misinterpreting it. Confirm that a fallback is observable in metrics, because
-an unnoticed fallback can preserve correctness while erasing the expected
-speedup.
-
 ::: {.callout-important}
 ## What's contested
 
-There is no hardware-independent ranking of GPTQ, AWQ, SmoothQuant, FP8,
-MXFP4, NVFP4, or GGUF quantization types. They also fall into different categories:
-some are calibration methods, some are numeric formats, and one is a container.
-Quality and speed depend on the model, calibration set, group size, kernel,
-device, batch, and sequence shape. Claims such as “four bit is lossless” or
-“FP8 is faster” are incomplete until those conditions and the measured metric
-are stated.
+How much four bits cost is unsettled, largely because the answer depends on
+how it is measured. Method papers report small losses on aggregate metrics:
+0.03 points of perplexity for GPTQ's four-bit OPT model [@frantar2022gptq], and
+99 percent of zero-shot accuracy kept by QuaRot's Llama 2 70B
+[@ashkboos2024quarot]. Evaluations that look at slices find larger and uneven
+losses. Marchisio and colleagues found that quantization hurt some languages
+and tasks far more than others, and that automatic metrics understated changes
+human raters saw [@marchisio2024quantized]. The NVFP4 cache report above, which
+concerns the cache and not the weights, shows the same unevenness. Qwen3.8-27B
+lost 0.31 points on GSM8K but 1.60 on SWE-bench Verified, the task closest to
+a coding assistant's. That is 8 of 500 tasks in one run, so it shows a
+direction and no ranking [@lmsys2026nvfp4kv]. Models trained in four bits are
+harder to judge, since the two cards above compare against no
+higher-precision version.
 :::
+
+## What the kernel has to do
+
+A four-bit weight cannot enter the H100's tensor cores as stored. A W4A16
+kernel loads packed codes, eight to a 32-bit word, and unpacks them in
+registers, the fastest storage next to the arithmetic units. It multiplies each by its group's scale to get a BF16 value and only
+then runs the BF16 multiply. With one request the extra work hides behind the
+memory reads, since the arithmetic units wait anyway. As the batch grows, each
+weight serves more tokens. A step of $n$ tokens performs $2n$ operations per
+weight and reads half a byte of it, about $4n$ operations per byte, and the
+H100's BF16 arithmetic keeps pace with its bandwidth only up to about 295 per
+byte, its 989 trillion BF16 operations a second over 3.35 TB/s. Beyond about 70 tokens a step, then, even an ideal kernel stops being
+limited by its weight reads. A kernel that cannot overlap unpacking with
+loading stops gaining much earlier.
+
+Marlin (2024) was built for that gap. Its authors found that existing
+mixed-precision kernels came close to the ideal speedup for one input, 3.87
+times with the 4.125 bits computed above, but degraded quickly as inputs were
+added. On the Ampere-generation GPUs they tested, Marlin stayed
+near the ideal up to batches of 16 to 32 and kept a smaller gain up to
+64 to 128. Inside vLLM it generated tokens up to 2.8 times as fast as vLLM's 16-bit
+kernel [@frantar2025marlin]. This is how one four-bit checkpoint can be fast in
+one engine and slow in another, since the file is the same and the kernel is
+not. At the coding assistant's peak, 75 to 150 requests share a step on the
+pair, and each decoding request adds a token to it. That is mostly past the
+about 70 tokens where even an ideal kernel stops tracking its reads. Marlin's
+measurements are also on Ampere, so the 6 ms in the table is a bandwidth
+figure and not a measured H100 one. The full steps are bound by cache reads
+anyway, so on H100s the four-bit saving shows mostly as capacity.
+
+Attention needs a kernel of its own. Each request's cache sits in blocks
+scattered through the pool, and @sec-memory-scheduling's block table records
+where. FlashInfer (2025) treats a batch's block tables as one sparse matrix.
+It copies each request's blocks from scattered device memory into contiguous
+@gls-sram, the small fast memory beside the arithmetic units, and runs the
+tiled attention of @sec-compilers-kernels there [@ye2025flashinfer]. Its FP8
+kernels convert keys and values after loading them, so the cache crosses device
+memory at one byte per number. It was integrated into SGLang and vLLM. Both kinds
+of kernel fuse unpacking and scaling into the operation that uses the values,
+doing them in one pass, so the 16-bit copies never travel through device
+memory. The price is register
+pressure, which @sec-compilers-kernels weighs for fusion in general.
 
 ::: {.callout-tip}
-## Constraint arrow
+## Lower-layer constraint
 
-Quantization changes logits (the raw scores the model assigns to each candidate
-next token) and KV values, while fused kernels can change floating-point
-reduction order. A quantized deployment therefore needs two kinds of
-measurement: systems measurements from this chapter and capability measurements
-from @sec-benchmarks and @sec-judging-holistic. The next chapter adds structured
-decoding and long-context cache policies. Both can change shapes, kernel
-selection, and sensitivity to KV quantization, so profile and evaluate the
-combined path rather than multiplying isolated speedup factors.
+The GPU's native formats decide which quantization turns into speed. For the
+coding assistant on the H100, four bits speeds up a lone request and mostly
+adds capacity at peak, and FP8 speeds up both. Blackwell multiplies FP4 natively [@nvidia2025nvfp4inference], but the
+releases in the block above pair FP4 weights with FP8 activations, and, as the
+September 2026 report states, FP4 by FP8 multiplies at no higher peak rate
+than FP8 by FP8. They keep a memory saving, and an arithmetic one only if the
+activations are FP4 as well. On a GPU that cannot multiply FP4, they are
+converted before every multiply.
 :::
 
-## Payoff and boundary
+## When the runtime picks another kernel
 
-Quantization reduces representation cost. Fusion and IO-aware algorithms reduce
-movement and launch overhead. The benefit reaches users only when the artifact,
-kernel, runtime, workload, and quality threshold agree, so deployment decisions
-and measurements cover that full path.
+Which kernel runs is decided while the model runs. The engine reads the
+checkpoint's format, then dispatches a kernel by each operation's shape, the
+batch, and the GPU. Splitting a matrix across two devices changes the shapes
+the kernel sees. When none of its fast kernels matches, an engine may still
+accept the model through a generic path that converts the weights to 16 bits
+before each multiply. As an illustration, suppose the team's four-bit checkpoint
+uses a group size that the engine's mixed-input kernel lacks, or a two-way
+split leaves a matrix narrower than the kernel's alignment. The model loads, fits, and answers
+correctly, and only the step time shows that the saving is gone.
+
+```{dot}
+//| label: fig-quantization-execution-path
+//| fig-cap: "Where a quantized model can lose its speed without an error. The engine reads the checkpoint's format, then picks a kernel for each operation's shape, batch, and GPU. A matching mixed-input kernel reads the narrow format directly. Without one, a generic path converts the weights to 16 bits before the multiply, and the model still loads and answers correctly."
+digraph {
+    bgcolor="transparent";
+    rankdir=TB;
+    nodesep=0.12;
+    ranksep=0.32;
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, margin="0.07,0.045", color="#6b7280", fontcolor="#374151", fillcolor="#f1ece1"];
+    edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
+
+    A [label="checkpoint\ncodes + scales"];
+    B [label="engine loader\nreads the format"];
+    C [label="dispatch\nshape, batch, GPU"];
+    D [label="mixed-input\nkernel", fillcolor="#cfe8cf"];
+    E [label="convert to\n16 bits, multiply", fillcolor="#f2d6a2"];
+
+    A -> B -> C;
+    C -> D [label="match"];
+    C -> E [label="no match"];
+}
+```
+
+A profile of the kernels that ran in prefill and in decode catches the
+fallback, for example a conversion kernel taking a large share of decode, or a
+plain BF16 matrix multiply where a mixed-input kernel was expected. So does an
+engine that counts fallbacks in its metrics. A loader
+that rejects metadata it cannot interpret, instead of misreading it, guards
+against the worse case of wrong numbers. Speed is compared at matched load, by
+the procedure of @sec-serving-stack. Quality is checked the same way on the team's own repository tasks at long
+context, since a loss that averages out in aggregate can land on them
+[@marchisio2024quantized]. @sec-benchmarks covers how to measure it. Fused
+kernels also change the order of floating-point sums, so outputs can differ
+slightly even at the same precision.
 
 ## Further reading
 
