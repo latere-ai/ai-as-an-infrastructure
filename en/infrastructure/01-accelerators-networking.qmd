@@ -1,82 +1,49 @@
 # Accelerators and Networking {#sec-accelerators-networking}
 
-An accelerator specification does not predict application performance. Peak
-arithmetic, memory capacity, and link rates are ceilings for particular
-operations under particular conventions. A useful performance claim must also
-name the workload, tensor shape, precision, software stack, topology, and
-measurement method. Change any of them and the bottleneck may move.
+A datasheet lists an H100, an NVIDIA @gls-gpu, at 1,979 trillion operations a second in BF16, a 16-bit number format, but that figure assumes sparsity, a pattern of zeros the hardware can skip. Dense arithmetic, which is what training does, reaches half of it, 989 trillion. Meta trained Llama 3 405B on 16,384 H100s at about 400 trillion operations a second per GPU, about 40 percent of the dense peak [@grattafiori2024llama]. This chapter follows one step of the run and asks which boundary sets the time of each part, because the headline number mentions none of them.
 
-This chapter builds the hardware model needed to reason about that movement. It
-starts inside one accelerator, follows data through memory and interconnects,
-then shows how to measure the complete system. Parallel algorithms are covered
-in @sec-training-at-scale; cluster control, checkpointing, and the data plane
-belong to @sec-orchestration-data-infra.
+The layout is the one @sec-training-at-scale explains. Each server holds eight GPUs joined by NVLink, NVIDIA's GPU-to-GPU link. Each layer's matrices are split eight ways across one server (tensor parallelism), the 126 layers are cut into 16 pipeline stages, and the whole arrangement is replicated 128 times (data parallelism). One step processes 16 million tokens.
 
-## What an accelerator actually accelerates
+A forward pass costs about two operations per parameter per token and a backward pass about twice that, as @sec-scaling-laws counts, so a step is about $6\times405\times10^{9}\times16\times10^{6}\approx3.9\times10^{19}$ operations. Spread over 16,384 GPUs at the report's 400 trillion a second, that is about six seconds. Suppose a micro-batch is one sequence of 8,192 tokens, so each replica runs about 16 of them per step.
 
-An accelerator combines several kinds of hardware and runs under the control of
-a host CPU. The host starts the program, manages operating-system work, and
-launches device kernels. The device contains general-purpose parallel lanes,
-memory controllers, caches, and specialized matrix engines. On NVIDIA GPUs,
-groups of threads execute through the single-instruction, multiple-thread (SIMT)
-programming model. Other vendors use different names and execution details, so
-SIMT should not be treated as a universal accelerator instruction set
-[@nvidia2026cuda].
+Each part of the step raises the same question: which boundary sets its time, arithmetic, the bandwidth of device memory, the links inside a server, or the network between servers?
 
-A matrix engine performs tiled matrix multiply-accumulate operations. The tile
-shape, accepted input formats, accumulation precision, and instruction semantics
-vary by architecture. A systolic array is one possible dataflow design in which
-values move rhythmically through a grid of processing elements. Google's first
-TPU used a documented systolic matrix unit, but that fact does not establish the
-physical implementation of every GPU matrix engine or later accelerator
-[@kung1982systolic; @jouppi2017tpu].
+## What a peak number assumes
 
-A kernel is a program that the host launches to run on the device. Its
-performance depends on whether its tensor dimensions fit the available tile
-shapes, memory accesses coalesce, branches diverge, and enough independent work
-exists to occupy the device. Lower-precision inputs can reduce storage and
-traffic, and native low-precision matrix instructions can raise peak arithmetic.
-Those gains require compatible kernels and shapes. Casts, scaling, non-matrix
-operations, and numerical safeguards remain real costs [@micikevicius2022fp8].
-Likewise, a structured sparsity peak, the rate quoted for matrices whose zeros
-follow a hardware-supported pattern, applies only when that pattern and the
-supported instruction path are used. Dense and sparse peaks are not
-interchangeable.
+The 989 comes from matrix engines, circuits that multiply a small tile of numbers and add the product into an accumulator in one instruction. Tile shapes, input formats, and accumulator precision differ by architecture, and a kernel reaches the peak only when its matrices fill the tiles. Kung explained systolic arrays in 1982 as a way to exploit parallelism and data reuse [@kung1982systolic], and in 2017 Google described its first production TPU, built around a 256 by 256 matrix multiply unit [@jouppi2017tpu]. GPUs run the rest of their work as groups of threads executing one instruction together [@nvidia2026cuda].
 
-## The roofline bound
+A peak also belongs to a number format. A lower-precision format raises the peak only for kernels that use its native instructions, and casts and scaling still cost time [@micikevicius2022fp8].
 
-The roofline model relates arithmetic to data movement at one named memory
-boundary [@williams2009roofline], where $F$ denotes the number of floating-point
-operations performed by a kernel and $Q$ denotes the bytes transferred across
-that boundary. Their ratio is
+Beside the chip sit @gls-hbm stacks, the large pool of device memory that every operand of a matrix multiply must cross. The block below fixes the rates the chapter uses.
 
-$$
-I=\frac{F}{Q}
-$$
+::: {.callout-note .dated}
+## As of November 2026
 
-where $I$ represents arithmetic intensity in FLOPs per byte. Here,
-$P_{\mathrm{peak}}$ denotes peak arithmetic throughput for the chosen
-instruction and precision, while $B_{\mathrm{mem}}$ denotes sustainable
-bandwidth at the same boundary. The resulting bound is
+- NVIDIA lists the H100 SXM at 1,979 BF16 Tensor Core teraFLOPS "with sparsity", so its dense BF16 peak is half of that, 989 [@nvidia2026h100].
+- The same page lists 80 GB of GPU memory at 3.35 TB/s, NVLink at 900 GB/s, and PCIe Gen5 at 128 GB/s [@nvidia2026h100]. This chapter reads NVLink and PCIe as totals for both directions, the usual convention, so each direction carries half: 450 and 64 GB/s.
+- Meta's report says both Llama 3 training clusters used 400 Gb/s interconnects between GPUs [@grattafiori2024llama]. Suppose each GPU reaches the network at that rate, 50 GB/s in each direction.
+:::
+
+## Does a matrix multiply reach the peak?
+
+Take one matrix multiply from a layer: a micro-batch of 8,192 tokens against a slice of a weight matrix that is 16,384 by 2,048, all in BF16. It performs $2\times8{,}192\times16{,}384\times2{,}048\approx0.55$ trillion operations, which the matrix engines finish in 0.56 ms at the dense peak. It also reads two inputs and writes one output at 2 bytes per element, 0.37 GB in all, which HBM supplies in 0.11 ms. Arithmetic takes five times as long as the memory traffic, so arithmetic sets the time.
+
+Williams, Waterman, and Patterson gave this comparison a name in 2009, the roofline [@williams2009roofline]. Let $F$ be the operations a kernel performs and $Q$ the bytes it moves across one chosen boundary. The ratio $I=F/Q$ is its arithmetic intensity. With $P_{\mathrm{peak}}$ the peak arithmetic rate and $B_{\mathrm{mem}}$ the sustainable bandwidth at that boundary, the kernel cannot exceed
 
 $$
 P_{\mathrm{achieved}} \le
-\min\!\left(P_{\mathrm{peak}},\;I B_{\mathrm{mem}}\right).
+\min\!\left(P_{\mathrm{peak}},\;I B_{\mathrm{mem}}\right),
 $$
 
-Here, the two ceilings meet at the ridge point
+and the two limits cross at the ridge
 
 $$
 I^*=\frac{P_{\mathrm{peak}}}{B_{\mathrm{mem}}}.
 $$
 
-Below $I^*$, data movement bounds throughput; above it, arithmetic can become
-the tighter bound. Achieved throughput can still fall below the bound for
-reasons the model does not represent: launch cost, dependencies, occupancy,
-cache misses, imbalance, power limits, and unsupported tile shapes.
+Left of the ridge, bytes set the time, and right of it arithmetic does. The H100's ridge at HBM is about 295 operations per byte. The matrix multiply above has an intensity near 1,500, far to the right.
 
-@fig-accelerators-networking-roofline draws the bound for six operations on
-three accelerators.
+@fig-accelerators-networking-roofline draws the bound for six operations on three accelerators, from an element-wise add and a one-token matrix-vector product on the left to a large matrix multiply on the right. Its first view is decode with 64 sequences, left of the ridge.
 
 ```{figure}
 //| figure: roofline
@@ -86,40 +53,13 @@ op: gemm64
 intensity: 63
 ```
 
-The byte count also needs a boundary. A kernel may have high intensity when
-traffic is counted at high-bandwidth memory (HBM), but low intensity at a cache
-level. Report whether $Q$ means HBM traffic, host-device traffic, or network
-traffic, and use a measured sustainable bandwidth rather than silently
-substituting the vendor peak.
+An operation left of the ridge shows what falling there costs. Adding a residual to the layer's 8,192 by 16,384 activation reads two 268 MB tensors, writes a third, and does one operation per element. HBM needs 0.24 ms for that traffic whatever the arithmetic rate, and a layer has many such operations. Merging them into one pass over memory is the job of the compilers in @sec-compilers-kernels. The same shift happens when a model generates text: batching more sequences moves the weight reads right, though the cache reads do not amortize (@sec-serving-problem).
 
-## Capacity, bandwidth, latency, and traffic
+The bound needs two cautions. The bandwidth in it is the one a kernel sustains, lower than the datasheet figure, so measure it. And $Q$ must name its boundary, because a kernel can have high intensity against HBM and low intensity against a cache.
 
-Inside a typical GPU, data can move among registers, software-managed shared
-memory, cache, and device memory. The @gls-hbm stacks packaged beside the
-accelerator provide the large device-memory pool. These levels do
-different jobs:
+## What each link costs
 
-- **Capacity** decides whether weights, gradients, optimizer states,
-  activations, temporary workspaces, collective buffers, and allocator headroom
-  fit at all. Serving adds the KV cache, per-request state that the model keeps
-  from tokens it has already processed, described in @sec-serving-problem.
-- **Bandwidth** limits how many bytes can cross a boundary per second under a
-  given access pattern.
-- **Latency** is the delay before a dependent access can be used. Parallelism
-  can hide some latency, but not an unmet dependency.
-- **Traffic** is the number of bytes the program actually causes to move. Kernel
-  fusion, recomputation, sharding, caching, and layout can change it without
-  changing a link's rated bandwidth.
-
-Capacity is not bandwidth, and neither is utilization. A workload can fit in
-HBM yet run slowly because it repeatedly streams data. Another can be
-compute-bound even on a machine with the same HBM. State explicitly where
-traffic is counted before comparing results.
-
-The same caution applies as data moves outward.
-@fig-accelerators-networking-bandwidth-tiers puts datasheet rates on four of
-these boundaries for one server. Actual systems differ in domain size,
-directionality, endpoint injection, and sustained throughput.
+The same comparison applies when data leaves the chip. @fig-accelerators-networking-bandwidth-tiers puts four boundaries of one server side by side. A transfer of $n$ bytes takes about $\alpha+n/B$, where $\alpha$ is the startup delay and $B$ the bandwidth in one direction. Hiding that transfer behind arithmetic requires the work per byte moved to exceed the boundary's own ridge, $P_{\mathrm{peak}}/B$. At the rates in the block above that is about 295 operations per byte for HBM, 2,200 for NVLink, 15,000 for PCIe, and 20,000 for the network adapter. Small payloads pay $\alpha$ whatever the bandwidth.
 
 ```{figure}
 //| figure: boundary-transfer
@@ -127,89 +67,38 @@ directionality, endpoint injection, and sustained throughput.
 //| fig-cap: "Transfer time $T_{\mathrm{msg}}(n)=\alpha+n/B$, the latency-bandwidth model used for collectives below, at four boundaries of one H100 SXM server against payload size $n$; the dashed line is the arithmetic $F/P=I n/P$ that consumes the payload. With perfect overlap, a transfer in the shaded region below the dashed line hides behind that arithmetic. For large payloads that needs $I\ge P/B$, the ridge of that boundary; small payloads stay near $\alpha$ whatever the bandwidth. The rates $B$ are per GPU and per direction from NVIDIA datasheets, $P$ is the dense BF16 peak, and the startup latencies $\alpha$ are illustrative orders of magnitude, not measurements."
 ```
 
-## An interconnect is a stack
+Compare links per direction. NVLink's 900 GB/s against the adapter's 50 suggests a factor of 18, but the per-direction factor is 9.
 
-“The network” hides three separate design layers:
+## Scale-up, scale-out, and the network Meta built
 
-1. **Physical topology.** Links and switches determine hop count, path
-   diversity, failure domains, endpoint injection, bisection bandwidth, and
-   oversubscription. A fast endpoint link does not make an oversubscribed fabric
-   non-blocking.
-2. **Transport.** PCIe and NVLink move data within some systems, forming a
-   scale-up domain of directly linked accelerators; InfiniBand or Ethernet with
-   RoCE move it across a scale-out fabric that joins such domains. The physical
-   domain of each transport is product-specific. Some NVSwitch systems connect a
-   small server, while newer designs can extend an NVLink domain across a rack
-   [@nvidia2026nvl72].
-3. **Collective library.** Software such as NCCL maps collectives,
-   communication operations among a group of processes called ranks, onto
-   available paths and algorithms. It is topology-aware, but it cannot create
-   bisection bandwidth or repair a poor rank placement [@nvidia2026nccl].
+The links form two tiers. A scale-up domain is the set of accelerators joined by the system's fastest links, and a scale-out fabric connects such domains. In Meta's cluster the domain is one server of eight GPUs on NVLink. Between servers the 405B run used RDMA over Ethernet (RoCE), and the smaller Llama 3 models ran on InfiniBand tuned to match [@grattafiori2024llama]. With @gls-rdma, a network adapter moves data between registered memory regions without the host CPU on the data path, and GPUDirect variants extend that to GPU memory, though registration and placement still matter [@nvidia2026gpudirect].
 
-Through @gls-rdma, a network adapter transfers data between registered memory
-regions without putting the host CPU on the data path.
-RoCE supplies RDMA semantics over Ethernet; InfiniBand supplies them in its own
-network stack. GPU-direct variants can expose GPU memory to a peer device, but
-memory registration, PCIe placement, drivers, and synchronization still matter
-[@nvidia2026gpudirect]. “Bypasses the CPU” describes the data path, not a system
-with no CPU setup or control work.
+Topology adds two more limits. In Meta's RoCE cluster two servers form a rack of 16 GPUs under one switch. 192 racks make a pod of 3,072 GPUs with full bisection bandwidth, the capacity between any two halves of the network. Eight pods meet at an aggregation layer that is oversubscribed seven to one. Oversubscription means that if every GPU in a pod sent across pods at once, each would get a seventh of its adapter's rate.
 
-Scale-up and scale-out are therefore useful descriptions, not fixed synonyms for
-“inside a node” and “outside a node.” Record the actual endpoints and switches.
-Do not compare a bidirectional aggregate NVLink figure with a one-direction NIC
-rate, or an aggregate switch number with per-device injection.
+Llama 3 used up to 16,384 of the cluster's 24,000 GPUs, and Meta made its parallelism and its job scheduler aware of the topology to minimize traffic across pods [@grattafiori2024llama]. A collective library such as NCCL maps each operation onto these paths, but it cannot add bisection bandwidth or repair a poor placement of ranks, the processes in a group [@nvidia2026nccl].
 
-## Collectives have semantics and algorithms
+## How long does a collective take?
 
-A collective describes what a group of ranks receives:
+A collective is an operation among a group of ranks. All-reduce combines one buffer from every rank and returns the sum to all of them. Reduce-scatter combines and leaves each rank with one shard of the result, all-gather concatenates every rank's shard at every rank, and all-to-all sends a distinct piece from each rank to every other. Reduce-scatter followed by all-gather gives the same result as all-reduce [@nvidia2026nccl].
 
-- **broadcast:** copy one root's buffer to every rank;
-- **all-reduce:** combine values across ranks and return the result to every
-  rank;
-- **all-gather:** concatenate every rank's shard at every rank;
-- **reduce-scatter:** combine values and leave each rank with one result shard;
-- **all-to-all:** send a distinct shard from every rank to every other rank.
-
-These semantics do not choose the algorithm. An all-reduce may use a ring, a
-tree, a hierarchical composition, or another schedule. The library can also
-split one semantic operation into phases; reduce-scatter followed by all-gather
-is equivalent to all-reduce for matching reductions and layouts
-[@nvidia2026nccl].
-
-A simple latency-bandwidth model makes the trade-off visible. For a message of
-$n$ bytes,
-
-$$
-T_{\mathrm{msg}}(n)=\alpha+n\beta,
-$$
-
-where $\alpha$ is the per-message startup latency and $\beta$ is seconds per
-byte, the reciprocal of effective bandwidth. Under an idealized ring with $p$
-ranks, equal links, no contention, and no overlap, a large all-reduce is
-approximately
+The ring all-reduce, in which ranks pass chunks of the buffer around a circle, is the algorithm of @sec-training-at-scale. Patarasuk and Yuan showed in 2009 that this is bandwidth-optimal for large messages under stated topology assumptions [@patarasuk2009allreduce]. Each rank sends about $2(p-1)/p$ times the buffer, nearly two buffers however many ranks join. The cost is $2(p-1)$ sequential steps. Model a message of $n$ bytes as $T_{\mathrm{msg}}(n)=\alpha+n\beta$, where $\beta$ is seconds per byte, the reciprocal of bandwidth. Then, with equal links and no contention,
 
 $$
 T_{\mathrm{ring}}(n,p)\approx
-2(p-1)\alpha+\frac{2(p-1)}{p}n\beta.
+2(p-1)\alpha+\frac{2(p-1)}{p}n\beta .
 $$
 
-The ring is bandwidth-efficient for large messages because each rank transfers
-about $2(p-1)n/p$ bytes, but its $2(p-1)$ phases make startup expensive for
-small messages [@patarasuk2009allreduce]. A tree changes the latency term and
-traffic pattern. Real results also include protocol choice, chunking, reduction
-work, routing, congestion, and unequal links.
+Apply this inside one server. A micro-batch's activation is 8,192 by 16,384 values of 2 bytes, 268 MB. Tensor parallelism all-reduces it twice per layer in the forward pass [@shoeybi2019megatron], and suppose the backward pass does the same. Across eight GPUs each rank sends about 470 MB per all-reduce. At 450 GB/s that is 1.0 ms, and the startup terms, a few tens of microseconds, vanish beside it.
 
-The cell below runs two all-reduce schedules on 64 simulated ranks and counts
-what each rank sends. The ring takes $2(p-1)$ steps and sends $2(p-1)n/p$
-elements per rank; recursive doubling, which adds a partner's whole buffer at
-distances 1, 2, 4, and so on, takes $\log_2 p$ steps and sends $n\log_2 p$. Both
-results are checked against the sum over ranks, and the ring's count against the
-bandwidth term above. The plot turns the counted steps and bytes into time with
-$\alpha=5\,\mu\text{s}$ and a 50 GB/s link and marks the message size where the
-ring becomes faster. The animation replays a six-rank ring: after $p-1$
-reduce-scatter steps each rank holds one fully reduced chunk, and $p-1$
-all-gather steps copy it around. Change `alpha`, `beta`, or `p`: the crossover
-scales with $\alpha/\beta$ and grows with the number of ranks.
+A layer's forward arithmetic per GPU is 2 operations times about 3.2 billion parameters in each layer (405 billion over 126) times 8,192 tokens, divided by 8 ranks. At the run's 400 trillion a second that takes 16 ms, and at the dense peak 7 ms, so the two forward all-reduces add 2 ms to a layer that computes for 7 to 16 ms, an increase of 13 to 30 percent. Nothing hides them in this schedule, because the next matrix multiply waits for the result.
+
+Over a step each GPU sends 16 micro-batches times about 8 layers per stage times 4 all-reduces times 470 MB, about 240 GB, which is 0.5 s of link time, roughly a tenth of the step.
+
+Suppose instead the split had been sixteen-way across two servers. A flat ring then has hops over a 50 GB/s adapter, so one all-reduce needs 10 ms and a layer's two need 20 ms against 3 to 8 ms of arithmetic. That is an upper bound, because libraries use hierarchical schedules. Each GPU first reduce-scatters inside its server over NVLink, 0.5 ms, then exchanges only its 33 MB shard with its partner over the adapter, 0.7 ms, then all-gathers inside the server, 0.5 ms. At 1.7 ms per all-reduce that is still 70 percent more link time than the single server, and every layer now waits on the network's startup and its variation. This fits Meta's choice to keep tensor parallelism inside the server.
+
+Latency matters when the message is tiny. Gradient clipping needs one number, the global gradient norm. Because the run shards gradients, that sum spans all 16,384 ranks. Suppose $\alpha=5\,\mu\text{s}$. A flat ring would take $2\times16{,}383$ steps, about 160 ms for a few bytes, so libraries use trees and hierarchies. Recursive doubling, where each rank adds its partner's whole buffer at distances 1, 2, 4 and so on, shows the idea. It takes $\log_2 p=14$ steps, 70 µs, but sends the whole buffer at every step, $n\log_2 p$ bytes in all. For a large buffer that is far worse than the ring's two. A schedule with fewer steps sends more bytes, and libraries choose among such schedules by message size.
+
+The cell below runs both schedules on 64 simulated ranks and counts what each rank sends. It checks every rank's result against the sum, and the ring's traffic against the $2(p-1)/p$ term. The plot turns steps and bytes into time with $\alpha=5\,\mu\text{s}$ and a 50 GB/s link and marks the message size above which the ring wins, several megabytes. At eight ranks the crossover falls near 2 MB, so the tensor-parallel all-reduce at 268 MB is far above it and the clipping norm far below. The animation replays a six-rank ring: five reduce-scatter steps, then five all-gather steps. Change `alpha`, `beta`, or `p`: the crossover grows with $\alpha/\beta$ and with the number of ranks.
 
 :::: {.runnable}
 ```python
@@ -280,228 +169,35 @@ plt.show()
 ```
 ::::
 
-Communication overlaps compute only when the dependency graph exposes
-independent work and the runtime schedules both successfully. Bucket size (how
-much gradient data one collective carries), kernel duration, stream priority,
-memory pressure, and concurrent traffic alter the overlap window. Here,
-$T_{\mathrm{comp}}$ denotes isolated compute time, $T_{\mathrm{comm}}$ denotes
-isolated communication time, and $T_{\mathrm{overlap}}$ denotes their overlap.
-The accounting identity
+Overlap decides whether a collective costs time at all. Communication is hidden only when the dependency graph exposes independent computation. Data parallelism offers the standard example. Gradients of the last layers are final while earlier layers are still in their backward pass, so their reduction can run underneath it, in buckets whose size sets how much is in flight at once. A profile can show a collective hidden for one batch size and exposed after a change of placement or software.
 
-$$
-T_{\mathrm{step}}=T_{\mathrm{comp}}+T_{\mathrm{comm}}-T_{\mathrm{overlap}},
-\qquad
-0\le T_{\mathrm{overlap}}\le
-\min(T_{\mathrm{comp}},T_{\mathrm{comm}})
-$$
+## Which traffic goes on which links?
 
-makes the condition explicit. A profile may show a collective fully hidden in
-one model shape and exposed after a batch-size, placement, or software change.
+Each parallelism method creates its own traffic (@sec-training-at-scale). Tensor parallelism, as above, reduces activations inside every layer, data parallelism reduces gradients once per step, and a pipeline passes activations and gradients once per stage boundary, not in every layer. Expert parallelism sends tokens to experts and back in all-to-all exchanges, developed in @sec-moe-ssm-hybrids.
 
-## Mapping communication graphs onto topology
+The case shows why placement follows frequency. One replica of this run spans 8 times 16 GPUs, so each GPU owns about 3.2 billion parameters. Suppose, as a simplification, a ring all-reduce of BF16 gradients over 128 replicas. Each GPU then sends about 13 GB per step, which an adapter moves in about 0.25 s. Meta's run used sharded state and FP32 accumulation, which would roughly double the bytes. Even doubled, that is a tenth of the 240 GB that tensor parallelism moves, and it happens once per step, so data parallelism can live outside the server.
 
-Each parallelism method divides a model's work across devices along a different
-axis, such as the batch, the layers, the matrices inside a layer, the token
-sequence, or the experts. Experts are the parallel subnetworks of a
-mixture-of-experts model, each of which processes only the tokens routed to it.
-Each division creates a different communication graph. The table gives common
-patterns, not fixed operation counts.
+It still has to hide. A layer's gradient is final only after the last micro-batch's backward pass, which takes about 0.25 s. The 0.25 s transfer just fits that window, doubled bytes would not, and if all of it crossed the oversubscribed layer at once, the seven-fold slowdown to 1.8 s would not. The report gives no breakdown of the rest of the six seconds, which includes pipeline fill and drain (@sec-training-at-scale) and kernels that run below the peak.
 
-| Method | Common traffic | Placement question |
-|---|---|---|
-| Tensor parallelism | Layer-local all-reduce, reduce-scatter, all-gather, or point-to-point traffic, depending on the formulation | Can the frequent activation traffic fit the measured scale-up domain without making small-message latency dominant? |
-| Sequence parallelism | Activation shards exchanged around operations that span the sequence dimension | Does the memory saved repay the extra collectives and layout changes? |
-| Context parallelism | Attention key/value or partial-result exchange across context shards | How do sequence length, causal load balance, and ring or all-to-all traffic map to the topology? |
-| Expert parallelism | Dispatch and combine all-to-all traffic | Can placement and capacity absorb skewed expert loads and bursty bisection demand? |
-| Data parallelism | Bucketed gradient reductions, often overlapped | Is one replicated model affordable, and which buckets expose communication? |
-| Fully sharded data parallelism | Parameter all-gathers and gradient reduce-scatters, with optimizer state sharded | Does lower memory use justify repeated parameter traffic and prefetch buffers? |
-| Pipeline parallelism | Forward activations and backward gradients for every microbatch at stage boundaries | Do stage balance, boundary tensor size, and the pipeline bubble justify more stages? |
+## A reconfigurable torus, for contrast
 
-The original Megatron tensor-parallel layout is one concrete case: its
-transformer layer uses two all-reduces in the forward pass and corresponding
-reductions in backward [@shoeybi2019megatron]. Later compositions change the
-operations and overlap schedule. Data-parallel systems may use all-reduce, or
-reduce-scatter and all-gather under ZeRO and fully sharded designs
-[@rajbhandari2020zero]. Pipeline traffic repeats with microbatches rather than
-appearing as one hand-off per step [@narayanan2021efficient]. Expert parallelism
-and its all-to-all behavior are developed in @sec-moe-ssm-hybrids.
+Meta's cluster is a switched network fixed at build time. Google's TPU v4 pods joined chips with an @gls-ici and used optical circuit switches to configure three-dimensional torus slices, including a twisted torus, and to route around unavailable components [@jouppi2023tpuv4]. For that generation, a @gls-tpu pod lets the job shape the topology, where a GPU cluster fixes it and asks the software to adapt. The compiler side is GSPMD, which propagates a user's sharding annotations through the graph onto a logical device mesh [@xu2021gspmd] and is explained in @sec-frameworks-autodiff. On either kind of machine the compiler and runtime need an accurate map of the physical wiring.
 
-A practical mapper measures or estimates bytes, frequency, latency sensitivity,
-memory saved, and available overlap for every edge. It then maps the heaviest or
-most latency-sensitive mesh dimensions, the axes of the logical device grid that
-the parallelism methods occupy, onto the fastest adequate physical dimensions.
-“TP inside, DP outside,” which keeps tensor parallelism within the fastest domain
-and spreads data parallelism across domains, is often a useful starting
-heuristic. It still has to be checked against measurements, especially on
-rack-scale fabrics, asymmetric networks, or workloads whose context and expert
-traffic dominate.
+## Checking the bound against the machine
 
-## TPU v4 as one bounded case study
-
-The @gls-tpu pod, a cluster of Google's TPU chips, illustrates why topology
-claims must name a hardware generation. TPU v4 joined its chips with an
-@gls-ici and used optical circuit switches to configure three-dimensional torus
-slices. A twisted torus was one supported
-choice; the switches also helped reconfigure around unavailable components
-[@jouppi2023tpuv4]. These statements describe TPU v4 and do not imply that every
-TPU pod uses the same torus.
-
-GSPMD is a compiler partitioning system. It propagates user sharding annotations
-through a computation graph and targets a logical device mesh
-[@xu2021gspmd]. It does not by itself make a physical topology fast or remove
-multi-hop communication. Similarly, a @gls-gpu cluster may expose several
-logical meshes over
-PCIe, NVLink, InfiniBand, or Ethernet. In both cases, the compiler and runtime
-need an accurate physical map.
-
-Topology conclusions are therefore generation-specific, and accelerator
-architecture, logical sharding, and physical topology have to be analyzed
-together.
-
-## Precision and portability are separate contracts
-
-A precision setting combines several separate choices. Input storage,
-multiplication, accumulation precision, output format, scaling policy, and
-reduction precision may all differ. FP8, for example, defines E4M3 and E5M2
-interchange formats, but an accurate training recipe also chooses which tensors
-use them and where wider accumulation or scaling is required
-[@micikevicius2022fp8]. Compare peak rates only for the same dense or structured
-sparsity convention and an instruction path the workload actually uses.
-@sec-quantization-kernels covers the numerical and kernel consequences.
-
-Portability also has layers: source compatibility, numerical correctness,
-feature availability, and performance portability. A framework backend may run
-the same model on two accelerator families while custom kernels, collective
-algorithms, supported formats, and best tensor shapes still differ. Keep model
-and sharding intent above vendor adapters, isolate custom kernels, and repeat
-the same correctness and performance matrix on every target.
-
-## MFU is an accounting ratio
-
-Model FLOPs utilization (MFU) compares an analytical estimate of useful model
-work with a selected hardware peak [@chowdhery2023palm], where
-$F_{\mathrm{model}}$ denotes estimated useful model FLOPs per global step,
-$N_{\mathrm{device}}$ denotes the number of accelerators,
-$P_{\mathrm{peak}}$ denotes the per-device theoretical peak FLOP/s for the
-declared precision and dense or sparse path, and $t_{\mathrm{step}}$ denotes
-measured seconds per step. The ratio is
-
-$$
-\mathrm{MFU}=
-\frac{F_{\mathrm{model}}}
-{N_{\mathrm{device}}P_{\mathrm{peak}}t_{\mathrm{step}}}.
-$$
-
-Publish the FLOP-count convention, global batch and sequence shape, advertised
-precision used for the peak, accelerator count, and timing boundary. An MFU
-computed with a dense peak is not directly comparable with one computed using a
-structured-sparse peak. Sparse and mixture-of-experts models also need an
-explicit active-parameter and routed-token convention.
-
-Hardware FLOPs utilization (HFU) uses an estimate of executed arithmetic in the
-numerator, which can include rematerialization, also called activation
-recomputation: intermediate results of the forward pass are discarded and
-recomputed during the backward pass to save memory. With consistent accounting,
-rematerialization can make HFU higher than MFU because the hardware repeats
-forward work. Neither ratio is a hardware counter, and MFU is not a diagnosis.
-Low MFU can come from memory traffic, exposed collectives, pipeline bubbles,
-small kernels, input stalls, thermal throttling, failures, or an inconsistent
-FLOP estimate. Pair it with tokens per second, step-time distributions, achieved
-memory and collective bandwidth, kernel timelines, power, clocks, and error
-telemetry.
-
-## Measure from components to the run
-
-Use a ladder of evidence. A full-model benchmark alone shows that something
-changed; component measurements locate the boundary where it changed.
-
-| Rung | Measure | A change here locates |
-|---|---|---|
-| 1. Health | Device count, memory capacity, ECC state, link state, clocks, power limits, and topology, before any speed measurement | A degraded or misconfigured machine rather than a slow program |
-| 2. Local movement | Sustainable HBM bandwidth, cache-sensitive kernels, host-device copies, and peer-to-peer paths at representative sizes | The memory and host boundaries of one device |
-| 3. Communication | All-reduce, reduce-scatter, all-gather, and all-to-all across message sizes, group shapes, rank placements, and concurrent groups | The scale-up and scale-out fabrics, rank placement, and the collective algorithm |
-| 4. Operators | Representative tensor dimensions and precisions, keeping kernel, launch, memory, and synchronization timelines | Kernels, shapes, and precisions that fall short of their bound |
-| 5. End to end | The real batch, sequence distribution, sharding plan, tokens per second, MFU convention, and convergence or quality boundary | Integration: overlap, sharding, and input |
-| 6. Operations | A run long enough to show tails, congestion, power and temperature drift, degraded links, failure recovery, and checkpoint overhead | Behavior that appears only over time |
-
-For every benchmark, record hardware SKU and revision; driver and firmware;
-compiler, framework, and collective-library version; precision and sparsity
-mode; tensor dimensions; batch and sequence distribution; message size;
-physical topology and oversubscription; rank placement; algorithm and protocol;
-warm-up and measured iterations; one-way or bidirectional accounting; p50, p95,
-and p99; concurrent flows; and power and temperature. A single-node microbenchmark
-does not establish cluster scaling.
-
-The operating record should preserve enough context to reproduce and compare a
-result:
-
-```yaml
-accelerator_system:
-  hardware: {device: ..., count: ..., memory: ..., power_limit: ...}
-  software: {driver: ..., firmware: ..., compiler: ..., framework: ..., collective_library: ...}
-  workload: {model_revision: ..., batch: ..., sequence_distribution: ..., precision: ..., flop_convention: ...}
-  topology: {scale_up_domain: ..., scale_out_fabric: ..., oversubscription: ..., rank_placement: ...}
-  measurements: {window: ..., warmup: ..., repetitions: ..., throughput: ..., mfu: ..., latency_percentiles: ...}
-  health: {link_errors: ..., ecc: ..., device_errors: ..., clocks: ..., power: ..., temperature: ...}
-```
-
-Correlate those records with synchronized job, rank, node, accelerator, NIC,
-switch, rack-power, and cooling-domain identifiers. A collective timeout may be
-a software ordering bug, a failed rank, a degraded link, or congestion. One
-utilization counter cannot distinguish them. Reliability and silent failures
-are treated in @sec-machine-breaks; facility power and cooling constraints are
-treated in @sec-powering-ai.
-
-### Regression scenarios
-
-- **Small-message latency:** reduce message sizes until startup dominates and
-  verify that the selected collective algorithm and p99 remain acceptable.
-- **Large-message bandwidth:** sweep beyond cache and confirm sustained, not
-  peak, bandwidth without assuming linear cluster scaling.
-- **Oversubscribed uplink:** place communicating ranks across the constrained cut
-  and verify admission, routing, and performance alarms.
-- **Degraded link:** lower or remove one path and confirm topology discovery,
-  rerouting behavior, and the resulting tail latency.
-- **Rank-placement change:** permute ranks over the same hardware and detect a
-  performance regression caused by a larger communication cut.
-- **Collective timeout:** stop one rank or violate collective ordering in a test
-  job and verify bounded failure, diagnosis, and cleanup.
-- **Silent data corruption:** inject a detectable fault and verify end-to-end
-  checks, quarantine, and recovery rather than relying only on a device alarm.
-- **Thermal throttling:** run a soak or controlled power cap and verify that
-  clock, power, temperature, throughput, and scheduler evidence stay linked.
-- **Software change:** alter one driver, compiler, kernel, or collective-library
-  version and rerun the same shapes, placements, and statistical comparison.
-- **Capacity edge:** approach the memory budget, including temporary buffers and
-  allocator headroom, and verify deterministic admission or failure. This
-  connects to @sec-memory-scheduling.
+Run the collective alone first. The datasheet's 450 GB/s is a ceiling, so a 268 MB all-reduce across the eight GPUs of one server takes at least 1 ms, and a healthy server reaches only a fraction of the ceiling. Record that fraction on a known-good server and compare later runs with it. If a server falls well below it in isolation, the cause lies in the fabric, the placement, or the library. If it is fast alone and slow inside the job, the cause is overlap or contention with other traffic, and a profile of the job shows it. A test on one server says nothing about a cluster, because it never touches the oversubscribed layer.
 
 ::: {.callout-important}
 ## What's contested
 
-The scale-up boundary is moving. Rack-scale fabrics can enlarge the domain in
-which frequent model-parallel traffic is affordable, but they also change cost,
-power density, failure domains, and software assumptions. Scale-out fabrics are
-also improving, while parallelism methods reduce, reshape, or overlap traffic.
-No fixed device count marks where tensor parallelism must stop; that limit is a
-measured property of a workload and a deployed system.
+How large the scale-up domain should be is unsettled. A rack-scale NVLink domain, such as NVIDIA's 72-GPU design [@nvidia2026nvl72], lets frequent model-parallel traffic stay on fast links across many more GPUs than one server holds, but it enlarges the unit that fails together and the power drawn from one rack, as @sec-compute-frontier works through. The other position is that scale-out fabrics keep improving and parallelism reshapes traffic. Meta's report supports it in one respect: its Ethernet and InfiniBand clusters were tuned to equal performance, and the 24,000-GPU Ethernet network ran without traditional congestion control, which slows senders when switches fill. Deep-buffer switches and spreading each transfer over 16 flows did that work instead [@grattafiori2024llama]. No device count marks where tensor parallelism must stop. It is a measured result for one workload on one deployed system.
 :::
 
 ::: {.callout-tip}
 ## Lower-layer constraint
 
-Hardware constrains the algorithm above it through a vector of limits rather
-than one bandwidth ratio: usable memory, sustainable local traffic, collective
-latency, bisection bandwidth, topology, power, and failure domains. The mapping
-chosen in @sec-training-at-scale must fit all of them. The operating system and
-scheduler must then preserve device locality and memory headroom, as
-@sec-memory-scheduling explains. A paper parallelism plan is only a hypothesis
-until the measured communication graph fits the physical machine.
+Hardware limits a parallelism plan through several numbers at once: usable memory, sustainable local traffic, collective latency, bisection bandwidth, and failure domains. The layout of @sec-training-at-scale must fit all of them. Llama 3's tensor-parallel degree of eight matches the size of the NVLink domain. The report gives no reason, but a sixteen-way split would add the adapter to every layer's all-reduce. The operating system and scheduler then have to preserve device locality and memory headroom, as @sec-memory-scheduling explains. A plan on paper is a hypothesis until the measured traffic fits the physical machine, and failures and power limits can still change what the machine delivers (@sec-machine-breaks, @sec-powering-ai).
 :::
-
-The method of this chapter has four steps: name the boundary, define the
-accounting, measure the real shape, and preserve the context. Peak FLOPs, link
-rate, and MFU have a definite meaning only after those steps.
 
 ## Further reading
 
