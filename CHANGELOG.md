@@ -16,9 +16,10 @@ committed: the commit log already holds that.
   one running case. For the help desk: *Human Interfaces and Oversight
   Loops*, *Factuality, Grounding, and Evidence*, and *Adoption and
   Productivity*. For the agent that fixes a flaky test: *Evaluation and
-  Observability*. For Llama 3: *Wiring the Training Stack*. *Programs,
-  Solvers, and Symbolic Scaffolds* keeps the quoting assistant of
-  *Eliciting Reasoning*. With a case of their own: *Personalization
+  Observability*. For Llama 3: *Wiring the Training Stack*, which also
+  follows the reinforcement learning run of *Training Agents to Act*.
+  *Programs, Solvers, and Symbolic Scaffolds* keeps the quoting assistant
+  of *Eliciting Reasoning*. With a case of their own: *Personalization
   Memory* and *The Verification Frontier*.
 - **The eight were tightened and cut for repeats before release.** Where
   one of them explained what another chapter explains, it gives the idea
