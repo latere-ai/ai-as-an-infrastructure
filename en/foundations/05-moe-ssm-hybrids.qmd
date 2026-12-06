@@ -1,63 +1,24 @@
 # Beyond Dense Transformers: MoE, SSMs, Hybrids {#sec-moe-ssm-hybrids}
 
-@sec-transformer-architecture described a causal decoder with two dense
-sublayers: attention mixes positions, and a feed-forward network (FFN)
-transforms each position. This chapter varies those two sublayers along
-independent axes.
+@sec-transformer-architecture ended with two bills for Llama 3.1 8B. Each of its 32 feed-forward networks (FFNs) holds 176 million parameters, most of every layer, and a request that fills the 128,000-token window keeps about 17 GB of key-value (KV) cache, more than the 16 GB of weights. The first bill buys quality and grows with the parameter count. The second grows with context. This chapter asks whether either can be paid differently: can a model store more parameters than one token uses, and can attention's growing cache be replaced by a state that stops growing?
 
-A mixture-of-experts (MoE) FFN stores many expert networks, each a separate
-FFN with its own weights, but evaluates only a selected subset for each token.
-It changes which parameters a token activates and leaves attention unchanged. A
-state-space or linear-recurrent layer changes how the sequence is mixed and
-what state is retained during decoding, and leaves the FFN as it was. A hybrid
-can use either change, or both, in one stack. Keeping the axes separate
-prevents three quantities from being confused: stored parameters, arithmetic
-executed for one token, and state retained for one sequence.
+Keep the team of @sec-serving-problem in view. It serves an 8B model on one 80 GB H100, with 16 GB of weights and a KV pool of about 56 GB. Each change below swaps one sublayer and leaves the other alone, and each moves three quantities that a parameter count hides: the parameters a model stores, the arithmetic one token executes, and the state one sequence keeps while it decodes.
 
-## Two independent architecture axes
+## Can a layer store more than a token uses?
 
-For a dense Transformer block, every token evaluates the same FFN weights, and
-every attention layer retains keys and values for every cached position. That
-is one specific design for a language model. The alternatives change it along
-two separate axes:
+A dense model spends arithmetic on every parameter for every token, so capacity and cost rise together. Shazeer and colleagues broke that link in 2017 with a sparsely gated mixture-of-experts (MoE) layer inside recurrent language models: many separate FFNs, the experts, of which a learned gate picks a few for each token [@shazeer2017outrageously]. GShard carried the idea into Transformers and automatic sharding across devices [@lepikhin2020gshard], and Switch Transformer simplified it to one expert per token at trillion-parameter scale, reporting up to 7 times faster pre-training than T5 at equal arithmetic [@fedus2021switch]. What they share is narrower than their scale claims: a layer can store more expert weights than one token evaluates.
 
-| Axis | Dense choice | Alternative | Resource primarily changed |
-|---|---|---|---|
-| FFN parameter activation | Evaluate one dense FFN | Route each token through a few experts | Stored parameters relative to expert-path arithmetic |
-| Sequence mixing | Attend to cached positions | Update a recurrent state | Work and persistent state as context grows |
+Suppose the team's 8B keeps its attention but replaces each FFN with eight experts of the same shape, two per token. That is the shape of Mixtral, with width 4,096, FFN width 14,336, 32 layers, eight experts and two per token [@jiang2024mixtral]. Mixtral's own totals, 47 billion stored and 13 billion used, differ slightly from the case's below because its vocabulary has 32,000 entries and Llama 3's has 128,000.
 
-These substitutions introduce new costs. MoE routing creates dispatch,
-imbalance, and communication. A recurrence compresses history into a state
-whose width is fixed by the architecture, so past positions are no longer
-individually represented in a growing key-value cache. The comparison therefore
-has to be made over a whole workload, counting quality, training arithmetic,
-memory, communication, batch shape, and serving latency.
+### How does a token pick its experts?
 
-## MoE routes tokens through conditional FFNs
-
-Sparse expert models predate Transformers. Shazeer et al. introduced a
-sparsely gated MoE layer at large scale in 2017 inside recurrent language
-models [@shazeer2017outrageously]. GShard then combined conditional experts
-with Transformer models and automatic sharding [@lepikhin2020gshard], while
-Switch Transformer studied top-1 routing and trillion-parameter models
-[@fedus2021switch]. The idea these systems share is narrower than their scale
-claims. A layer can store more expert weights than one token evaluates.
-
-### Routing is a defined mathematical operation
-
-In one common top-$k$ formulation, used by Mixtral, the first two terms score
-and select experts [@jiang2024mixtral]:
+A router, one learned matrix $W_r$, scores every expert for the token's hidden vector $h_t$, the vector the layer holds for position $t$. The two best scores choose the experts, and a softmax over just those scores gives each chosen expert its gate, the weight on its output:
 
 $$
 z_t=W_rh_t,
 \qquad
-\mathcal{S}_t=\operatorname{TopK}(z_t,k).
-$$
-
-The normalized gate for each selected expert, the weight that scales that
-expert's output, is
-
-$$
+\mathcal{S}_t=\operatorname{TopK}(z_t,k),
+\qquad
 g_{t,e}=
 \begin{cases}
 \dfrac{\exp(z_{t,e})}
@@ -66,27 +27,7 @@ g_{t,e}=
 \end{cases}
 $$
 
-Each selected expert then contributes to the output:
-
-$$
-m_t=\sum_{e=1}^{E}g_{t,e}F_e(h_t).
-$$
-
-Here $h_t\in\mathbb{R}^{d}$ is the hidden vector at token position $t$;
-$E$ is the number of routed experts; $W_r\in\mathbb{R}^{E\times d}$ is the
-router matrix; $z_{t,e}$ is expert $e$'s routing logit, its unnormalized
-score for that token;
-$\mathcal{S}_t$ is the set of $k$ selected expert indices;
-$g_{t,e}$ is the selected expert's normalized gate weight;
-$F_e:\mathbb{R}^{d}\rightarrow\mathbb{R}^{d}$ is expert $e$; and
-$m_t\in\mathbb{R}^{d}$ is the MoE output. A residual connection and any
-shared expert are outside this equation.
-
-These equations specify one router among several in use. Switch uses top-1
-routing; some systems apply softmax before selection, some after it, and some
-use sigmoid affinities. The gate value may or may not be renormalized after
-top-$k$. These choices change gradients and checkpoint semantics, so a model
-description must state them.
+The layer outputs $m_t=\sum_{e=1}^{E}g_{t,e}F_e(h_t)$, where $F_e$ is expert $e$'s FFN and $E$ is the number of experts. Only the $k$ selected experts run. Write $p_t=\operatorname{softmax}(z_t)$ for the scores as probabilities over all $E$ experts, which the balance loss below uses. This is one router among several. Switch uses $k=1$, some systems apply the softmax before selecting, and some use sigmoid affinities. Some designs also add a shared expert that every token uses besides the routed ones. Each choice changes gradients and what a checkpoint means, so "top-2 of 8" alone does not define a model.
 
 ```{dot}
 //| label: fig-moe-routing
@@ -94,18 +35,18 @@ description must state them.
 digraph moe {
   bgcolor="transparent";
   rankdir=TB;
-  nodesep=0.32; ranksep=0.42;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
+  nodesep=0.12; ranksep=0.32;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1, margin="0.07,0.045"];
   edge [fontsize=9, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
 
   h [label="token state h_t"];
   r [label="router W_r\nE scores"];
   k [label="top-2 selection"];
-  e1 [label="routed expert i"];
-  e2 [label="routed expert j"];
-  idle [label="other experts\nnot evaluated", style="rounded,dashed"];
-  mix [label="g_i F_i(h_t) + g_j F_j(h_t)"];
-  shared [label="optional shared expert\n(always evaluated)"];
+  e1 [label="expert i"];
+  e2 [label="expert j"];
+  idle [label="other experts\nnot run", style="rounded,dashed"];
+  mix [label="g_i F_i(h_t)\n+ g_j F_j(h_t)"];
+  shared [label="shared expert\n(optional,\nalways run)"];
   out [label="MoE output"];
 
   h -> r -> k;
@@ -120,70 +61,35 @@ digraph moe {
 }
 ```
 
-### Stored parameters, selected weights, and runtime are different
+### What does the layer store, and what does a token use?
 
-Suppose every expert is a bias-free SwiGLU FFN with model width $d$ and expert
-hidden width $d_f$. From @sec-transformer-architecture, one expert contains
-approximately
-
-$$
-P_e=3dd_f
-$$
-
-parameters, where $P_e$ counts the gate, value, and down projections; $d$ is
-the input and output width; and $d_f$ is the expert's intermediate width.
-With $E$ routed experts and no shared expert, the layer stores and evaluates
+An expert is a SwiGLU FFN with $P_e=3dd_f$ parameters, where $d$ is the model width and $d_f$ the FFN width (@sec-transformer-architecture). A layer with $E$ experts and a router of $Ed$ weights stores and evaluates
 
 $$
 P_{\mathrm{stored}}=EP_e+Ed,
 \qquad
-P_{\mathrm{evaluated}}(t)=kP_e+Ed.
+P_{\mathrm{evaluated}}=kP_e+Ed.
 $$
 
-Here $Ed$ is the router matrix, whose $E$ scores are all evaluated for token
-$t$; $EP_e$ counts every stored expert; and $kP_e$ counts only the selected
-expert weights. Biases and always-on block parameters are omitted. Reported
-"active parameter" counts often include additional embeddings, attention,
-normalization, and shared experts, so the reporting convention must be stated.
-
-@fig-moe-ssm-hybrids-2 evaluates these equations for
-$d=4096$, $d_f=14336$, and $k=2$. The selected-expert term stays fixed as
-$E$ grows, but the router term grows, and none of the lines measures
-wall-clock time. Runtime also depends on token dispatch, padding or ragged kernels,
-all-to-all communication, memory traffic, and the slowest expert shard.
+For the case, $P_e$ is 176 million, so one layer stores 1.41 billion expert weights and evaluates 352 million, and the router adds only 32,768. Over 32 layers, adding the attention (42 million per layer) and the two vocabulary matrices (0.5 billion each), the model stores 47.5 billion parameters and evaluates 13.7 billion per token, against 8.0 billion for the dense 8B. The team would pay 1.7 times the arithmetic for 5.9 times the parameters, and about a third of the arithmetic of a dense model of 47 billion. Raising $k$ raises arithmetic and dispatch together, and approaches a dense layer only as $k$ approaches $E$. @fig-moe-ssm-hybrids-2 draws the one-layer version as $E$ grows.
 
 ![Stored versus evaluated parameter values for one bias-free SwiGLU MoE layer with model width 4096, expert width 14336, and top-2 routing, on a logarithmic axis. Stored parameters include every expert and the router. Evaluated parameters include two experts and all router scores. The lowest line is the router term $Ed$ alone: it grows with $E$, but at 64 experts it is still under 0.1 percent of the evaluated count, which is why that line looks flat. Attention and other always-on weights are excluded.](/figures/moe-ssm-hybrids-2.svg){#fig-moe-ssm-hybrids-2}
 
-### Routing creates a dispatch problem
+The same split at frontier scale is DeepSeek-V3's, which stores 671 billion parameters and evaluates 37 billion for each token [@deepseek2024deepseekv3]. Meta kept Llama 3 405B dense and gave training stability as the reason [@grattafiori2024llama]. Quoted "active parameter" counts differ in whether they include embeddings, attention, and shared experts, so a comparison needs the counting convention.
 
-Expert weights are commonly partitioned across an expert-parallel group, a set
-of devices that each hold a subset of the experts. A forward pass then has four
-stages: compute router scores, group token copies by destination expert,
-exchange those copies to the expert owners, and return the expert outputs to
-their original token order. Implementations often use one
-all-to-all collective for dispatch and another for the return path, but an
-all-to-all is not intrinsic when all experts are local or the placement differs.
+Two costs follow, and neither shows in the evaluated count. The stored weights are 95 GB in BF16, which does not fit on the team's H100 before one byte of KV cache is allocated. And a decode step is limited by reading weights, not by arithmetic. With 100 requests in a batch, every expert is chosen by some token with near certainty, assuming the router spreads tokens evenly. The step then reads nearly all 95 GB, spread over the devices that hold the experts. That is about six times the dense 16 GB, as much as a dense 47-billion model reads, and the arithmetic saving buys no time there. It pays in training and in prefill, which are limited by arithmetic.
 
-The arithmetic saved inside expert FFNs can therefore be replaced by network
-time or small, poorly utilized matrix multiplications. Useful measurements
-include bytes dispatched, tokens per expert, padded versus useful expert slots,
-collective time, overlap with computation, and tail latency. None of these can
-be derived from the active-parameter count.
+### Where do the tokens go?
 
-For a routing group with $T$ tokens, $E$ experts, and $k$ assignments per token,
-the even-share load is $kT/E$ assignments per expert. A fixed-capacity
-implementation may reserve
+Expert weights are spread over an expert-parallel group, a set of devices that each hold some of the experts (@sec-training-at-scale places this axis in the device mesh). A forward pass then has four stages: score, group each token's copies by destination expert, send the copies to the devices that own those experts, and bring the outputs back into token order. Implementations usually use one all-to-all collective, in which every device sends a slice to every other, for the trip out and another for the trip back. The arithmetic saved inside the experts can be spent again on network time, or on small matrix multiplications that keep the GPU poorly busy. Useful measurements are bytes dispatched, tokens per expert, padded against useful slots, and tail latency, and none of them follows from the evaluated-parameter count. In the case, a group of 4,096 tokens sends each 8 KiB hidden vector to two experts, which is 64 MiB out and 64 MiB back per layer.
+
+Fixed-shape kernels need a fixed number of slots per expert. Take a routing group of $T$ tokens, $E$ experts, and $k$ experts per token. An even split gives each expert $kT/E$ assignments, and an implementation reserves
 
 $$
 C_e=\left\lceil c\frac{kT}{E}\right\rceil
 $$
 
-slots per expert, where $c>0$ is the capacity factor; $C_e$ is the assignment
-capacity of expert $e$; $T$ is the number of tokens in the routing group; $kT$
-is the total number of routed assignments; and $E$ is the expert count. An
-overflow policy may skip, reroute, or defer assignments. Switch's published
-formula is the $k=1$ case [@fedus2021switch]. Other systems use dropless ragged
-or block-sparse execution instead of a fixed cap [@gale2023megablocks].
+slots, where $c$ is the capacity factor, a margin over the even share. With 24 tokens, eight experts and two per token, the even share is 6. At $c=1.25$ each expert has 8 slots, and a ninth assignment to a full expert is dropped. The token then skips that expert and rides its residual path, or is rerouted to its best expert with a free slot. A larger $c$ drops less and wastes more padding. Switch's published formula is the case $k=1$ [@fedus2021switch]. Dropless designs avoid the trade by running ragged, block-sparse kernels with no fixed cap [@gale2023megablocks].
 
 ```{figure}
 //| figure: moe-dispatch
@@ -191,12 +97,9 @@ or block-sparse execution instead of a fixed cap [@gale2023megablocks].
 //| fig-cap: "One routing group of 24 tokens dispatched to $E$ experts with top-$k$ routing, one assignment per step: in token order, every token's first choice claims a slot before any second choice. Each expert has $C_e=\lceil c\,kT/E\rceil$ slots. An assignment that finds its expert full is dropped, so it contributes nothing and a token that loses every assignment leaves the layer on its residual path, or, with rerouting, it goes to the token's best-scoring unselected expert that still has a free slot. The token panel follows one token through $p_t$, $\mathcal{S}_t$, and $g_{t,e}$. The chart reruns the whole group at every capacity factor, so dropped assignments and empty slots move in opposite directions. Router logits are seeded illustrative values; the router-load setting adds a per-expert bias to them. The balance term is Switch's $E\sum_e f_eq_e$ from the next section."
 ```
 
-### Balance losses shape optimization
+### What keeps the experts evenly used?
 
-Unregularized routing can concentrate assignments, under-train some experts,
-and make overloaded expert ranks into stragglers. Shazeer et al. used separate
-importance and load objectives [@shazeer2017outrageously]. Switch introduced a
-simpler top-1 auxiliary loss, an extra term added to the training loss:
+Left alone, a router sends most tokens to a few experts. The others get little training, and the busiest expert's device becomes the straggler every other device waits for. Shazeer's layer used separate importance and load objectives [@shazeer2017outrageously]. Switch added a simpler auxiliary loss, an extra term in the training loss, for top-1 routing:
 
 $$
 \mathcal{L}_{\mathrm{bal}}
@@ -208,38 +111,11 @@ f_e=\frac{1}{T}\sum_{t=1}^{T}
 q_e=\frac{1}{T}\sum_{t=1}^{T}p_{t,e}.
 $$
 
-Here $p_t=\operatorname{softmax}(z_t)$ is the full router distribution for
-token $t$; $f_e$ is the realized fraction of tokens sent to expert $e$;
-$q_e$ is its mean router probability; $T$ is the routing-group token count;
-$E$ is the expert count; $\alpha\ge0$ is the loss coefficient; and
-$\mathbf{1}[\cdot]$ is an indicator. The product penalizes jointly large
-traffic and probability mass. Top-$k$ systems use related but not identical
-definitions.
+Here $f_e$ is the fraction of tokens sent to expert $e$, $q_e$ its average router probability, and $\alpha$ the coefficient. The product is large only when an expert has both heavy traffic and high probability, and with uniform routing the loss equals $\alpha$, its minimum. The factor $f_e$ is a count and carries no gradient, so the router learns through $q_e$. Top-$k$ systems use related definitions. The coefficient sets a trade between two failures: too little pressure leaves experts idle, and too much overrides what the router would pick on merit.
 
-The coefficient sets the balance between two failure modes. Too little balance
-pressure can leave experts poorly utilized, while too much can override
-task-driven routing.
-DeepSeek-V3 primarily steers top-$k$ selection with per-expert biases that are
-adjusted from recent load, while retaining a small sequence-wise auxiliary
-loss to prevent extreme imbalance [@deepseek2024deepseekv3;
-@wang2024auxiliaryfree]. The bias affects selection, not the gate weight used
-to combine expert outputs. Describing the model as having removed all
-balancing losses is therefore inaccurate.
+DeepSeek-V3 steers instead with a bias added to each expert's score before selection, which is raised for experts with recent low load and lowered for the others. It keeps a small sequence-level auxiliary loss only to prevent extreme imbalance [@deepseek2024deepseekv3; @wang2024auxiliaryfree]. The bias picks experts but never enters a gate, so the output weights are unchanged.
 
-The cell below runs that bias controller on a fixed router whose sigmoid
-affinities favor the low-numbered experts. After each batch of 2,048 tokens it
-raises the bias of every expert below its even share of top-2 assignments by
-`gamma` and lowers the others by the same step; the animation shows the load
-of each expert settle over 40 updates. On held-out tokens the cell asserts that
-the busiest expert's load falls by at least 40%, from 2.9 times its share to
-about 1.15 here, and that every token whose expert set did not change keeps
-exactly the same gate weights,
-since the gates are normalized from the affinities without the bias. The
-printed line gives the price: most tokens change at least one of their two
-experts, while the summed affinity of the selected experts drops by about 5%.
-Set `gamma = 0.002` and after 40 updates the busiest expert still carries about
-1.6 times its share, while fewer tokens change experts: a slower controller
-trades balance for less rerouting.
+The cell below runs that controller on a fixed router whose sigmoid affinities favor the low-numbered experts. After each batch of 2,048 tokens it raises the bias of every expert below its even share of top-2 assignments by `gamma` and lowers the others by the same step, and the animation shows the load settle over 40 updates. On held-out tokens it asserts that the busiest expert's load falls by at least 40%, from 2.9 times its share to about 1.15 here, and that every token whose expert set did not change keeps exactly the same gates. The printed line gives the price: most tokens change at least one of their two experts, and the summed affinity of the selected experts drops by about 5%. That is the price on a fixed router that cannot adapt, and a router trained with the bias can recover part of it. The cell is a toy with 16 experts and a synthetic router, not the eight-expert layer of the case. With `gamma = 0.002` the busiest expert still carries about 1.6 times its share after 40 updates and fewer tokens change experts, so a slower controller trades balance for less rerouting.
 
 :::: {.runnable}
 ```python
@@ -299,161 +175,31 @@ print(f"held-out tokens: max load {load0.max():.2f} -> {load1.max():.2f}; "
 ```
 ::::
 
-ST-MoE also introduced a router z-loss, a penalty that keeps router logits from
-growing large [@zoph2022stmoe]:
+ST-MoE added a router z-loss, a penalty on the size of the router logits that keeps the softmax from saturating [@zoph2022stmoe]. Switch computed the router in float32 inside a model otherwise in bfloat16, a 16-bit format [@fedus2021switch]. Both are stabilizers that worked in experiments.
 
-$$
-\mathcal{L}_{z}
-=\frac{\beta}{T}\sum_{t=1}^{T}
-\left(\log\sum_{e=1}^{E}\exp z_{t,e}\right)^2.
-$$
+### Which other routing designs exist?
 
-Here $z_{t,e}$ is the router logit defined earlier; the log-sum-exp term is the
-router log-partition for token $t$; $T$ and $E$ retain their earlier meanings;
-and $\beta\ge0$ controls the penalty. Switch also reported selectively using
-float32 for router computations inside a model otherwise computed in the
-16-bit bfloat16 format [@fedus2021switch]. Both are stabilizers supported by
-experiments. Neither result shows that hard top-$k$ selection or low precision
-causes every MoE failure.
+Expert Choice turns the assignment around: each expert takes a fixed bucket of tokens, which removes overflow but lets a token receive any number of experts, even none [@zhou2022expert]. BASE Layers pose routing as a balanced assignment problem [@lewis2021base]. DeepSeekMoE splits capacity into many smaller experts and adds shared experts that every token uses. Small experts give a token far more combinations: suppose 64 experts and eight per token, which allows over 4 billion sets, against 28 for two of eight. DeepSeekMoE reports better specialization in its experiments, though the label "shared" does not prove that a network keeps only general knowledge there [@dai2024deepseekmoe].
 
-### Refinements solve different routing problems
+An FFN trained dense can also be copied into several experts and trained on with a new router, which is sparse upcycling [@komatsuzaki2022sparse]. It lowers only the cost of getting started. The result serves and dispatches like any MoE with the same configuration. GLaM and Mixtral show different points in the design space [@du2022glam; @jiang2024mixtral], and none of these results fixes a best expert count, $k$, or capacity factor, which depend on the budget, topology, kernels, and target latency.
 
-Each of the following designs addresses a different routing problem, and they
-coexist as alternatives:
+## Can attention's cache be replaced by a state that does not grow?
 
-- **Top-1 and top-$k$.** Switch evaluates one expert; Mixtral evaluates two.
-  Increasing $k$ raises expert arithmetic and communication, approaching dense
-  expert evaluation only as $k$ approaches $E$.
-- **Expert-choice and balanced assignment.** Expert Choice gives each expert a
-  fixed token bucket, eliminating expert-side overflow but giving tokens a
-  variable number of selected experts, possibly zero [@zhou2022expert]. BASE
-  Layers instead formulate routing as a balanced assignment problem
-  [@lewis2021base].
-- **Fine-grained and shared experts.** DeepSeekMoE divides expert capacity into
-  smaller routed experts and adds always-evaluated shared experts
-  [@dai2024deepseekmoe]. In that construction, shared outputs are added without
-  a routed gate. The paper reports improved specialization in its experiments;
-  the label "shared" does not guarantee that a network has learned only general
-  knowledge.
-- **Sparse upcycling.** A dense FFN can be copied into several experts, followed
-  by continued training with a new router [@komatsuzaki2022sparse]. Upcycling
-  affects only the initialization cost; the resulting model has the dispatch
-  and serving behavior of any MoE model with the same configuration.
+The second bill is the cache. Llama 3.1 8B keeps 128 KiB of keys and values per token, so one 61,000-token agent session of the team holds about 8 GB, and seven nearly fill the KV pool. A model with the older kind of layer needs none of it. A recurrent layer folds everything it has read into one state of fixed size, updates that state for each new token, and reads its output from it. Recurrent networks did this before attention. Attention first repaired their fixed vector, which could not keep every detail of a long source, and the Transformer then dropped recurrence so that training could run in parallel (@sec-transformer-architecture). The cost it left is that attention work grows with the square of the length and every decode step rereads the whole cache. The question is how much a fixed state can keep when it is updated well and still trains in parallel.
 
-GLaM and Mixtral demonstrate other points in the design space
-[@du2022glam; @jiang2024mixtral]. Their results do not establish a universal
-best expert count, $k$, capacity factor, or routing loss. Those values depend on
-the training budget, batch shape, topology, memory, kernels, and target latency.
-
-## State-space layers replace a growing history with a recurrence
-
-The second axis concerns sequence mixing. A state-space model (SSM) carries a
-fixed-size state vector: each input updates it, and each output is read from
-it. SSMs originate in dynamical-systems and control formulations, long before
-their use in neural sequence models. S4 showed in 2022 that a structured
-linear state-space layer could model long sequences efficiently [@gu2021s4].
-Mamba then made key parts of the recurrence input-dependent and supplied a
-hardware-aware selective scan [@gu2023mamba].
-
-### From a continuous system to a discrete layer
-
-A linear time-invariant state-space system is
-
-$$
-\frac{dh(t)}{dt}=Ah(t)+Bx(t),
-\qquad
-y(t)=Ch(t)+D_{\mathrm{skip}}x(t).
-$$
-
-Here continuous time is $t$; $x(t)\in\mathbb{R}^{d_{in}}$ is the input;
-$h(t)\in\mathbb{R}^{n}$ is the state; $y(t)\in\mathbb{R}^{d_{out}}$ is the
-output; $A\in\mathbb{R}^{n\times n}$ is the state transition;
-$B\in\mathbb{R}^{n\times d_{in}}$ writes the input into state;
-$C\in\mathbb{R}^{d_{out}\times n}$ reads the state; and
-$D_{\mathrm{skip}}\in\mathbb{R}^{d_{out}\times d_{in}}$ is a direct input
-path. The dimensions $d_{in}$, $n$, and $d_{out}$ are fixed by the layer.
-
-Discretization replaces the continuous derivative with one update per token
-position. After discretization at a fixed step, the same layer can be written
+State-space models (SSMs) come from control theory, where a linear system updates a hidden state from its input. S4 showed in 2022 that a structured linear state-space layer could model long sequences efficiently [@gu2021s4], and Mamba made parts of the recurrence depend on the input and supplied a hardware-aware scan, reporting Transformer-quality language modeling [@gu2023mamba]. Discretized to one update per token, the layer is
 
 $$
 h_t=\bar A h_{t-1}+\bar Bx_t,
 \qquad
-y_t=Ch_t+D_{\mathrm{skip}}x_t.
+y_t=Ch_t+D_{\mathrm{skip}}x_t,
 $$
 
-Here integer $t$ is a token position; $x_t$, $h_t$, and $y_t$ are the sampled
-input, state, and output; and $\bar A$ and $\bar B$ are the discretized
-transition and input matrices. They are not the continuous matrices $A$ and
-$B$, even when an implementation derives them from those parameters.
+where $x_t$ is the input at position $t$, $h_t$ the state, $y_t$ the output, $\bar A$ and $\bar B$ the discretized transition and input matrices, and $C$ and $D_{\mathrm{skip}}$ the read-out and a direct skip path. Training needs this recurrence to run in parallel over a sequence. With fixed matrices, unrolling it gives $y_t=\sum_{j\le t}K_{t-j}x_j+D_{\mathrm{skip}}x_t$ with kernel $K_i=C\bar A^{i}\bar B$, so the layer is also a convolution that can be computed for all positions at once. S4 exploits structure in $\bar A$ to build long kernels cheaply, though generating them has its own cost.
 
-### Fixed coefficients give recurrence-convolution equivalence
+A fixed kernel treats every token alike, which is the weakness. Content that matters and filler get the same decay. Mamba lets a small learned projection of $x_t$ produce a step size $\Delta_t$ and input and output maps $B_t$ and $C_t$, so that $\bar A_t=\exp(\Delta_tA)$ with $A$ itself fixed, and the recurrence becomes $h_t=\bar A_th_{t-1}+\bar B_tx_t$, $y_t=C_th_t+D_{\mathrm{skip}}x_t$, with $\bar B_t$ the matching discretized input map. A small $\Delta_t$ leaves the state nearly unchanged, so a filler token passes through, and a large one writes the token in and shrinks what came before. @fig-moe-ssm-hybrids-ssm-vs-attention draws that difference in the weights an earlier token keeps. Input dependence destroys the single kernel $K$, so Mamba recovers parallel training with an associative scan, a parallel prefix computation over the affine updates, and decodes with the recurrence [@gu2023mamba]. The two paths must agree numerically, and packed training samples need the state reset at each document boundary. Mamba-2 relates a restricted class of these layers to structured matrices and uses chunked matrix multiplication, and its paper reports a core layer 2 to 8 times faster than Mamba's scan in the settings tested, a result of those implementations and not a general ratio [@dao2024mamba2].
 
-With $h_0=0$ and fixed $\bar A$, $\bar B$, and $C$, the terms in the unrolled
-recurrence are
-
-$$
-K_i=C\bar A^{i}\bar B,
-\qquad
-y_t=\sum_{j=1}^{t}K_{t-j}x_j+D_{\mathrm{skip}}x_t.
-$$
-
-Here $i\ge0$ is a lag; $K_i\in\mathbb{R}^{d_{out}\times d_{in}}$ is the
-convolution kernel at that lag; $\bar A^i$ is the $i$-th matrix power; $j$ is
-an earlier token position; and all other symbols retain their definitions
-above. The recurrent and convolutional views compute the same linear operator.
-S4 exploits structure in $A$ to generate and apply long kernels efficiently.
-Its filter generation and FFT steps carry their own costs, so the statement
-that every SSM implementation is $O(S)$ in sequence length $S$ is too coarse.
-
-### Mamba makes the recurrence selective
-
-For one simplified Mamba channel, a single feature dimension with its own
-recurrent state, the token-dependent terms produced by the selection mechanism
-are
-
-$$
-(\Delta_t,B_t,C_t)=s_\theta(x_t),
-\qquad
-\bar A_t=\exp(\Delta_tA),
-\qquad
-\bar B_t=
-\int_{0}^{\Delta_t}\exp\!\bigl((\Delta_t-\tau)A\bigr)B_t\,d\tau.
-$$
-
-These terms define the discrete recurrence:
-
-$$
-h_t=\bar A_th_{t-1}+\bar B_tx_t,
-\qquad
-y_t=C_th_t+D_{\mathrm{skip}}x_t.
-$$
-
-Here $s_\theta$ is a learned projection with parameters $\theta$;
-$\Delta_t>0$ is an input-dependent discretization step; $B_t$ and $C_t$ are
-input-dependent write and read maps; $A$ remains a learned but
-input-independent continuous transition; $\exp$ is the matrix exponential;
-$\tau$ is the integration variable; and $\bar A_t$ and $\bar B_t$ are the
-token-dependent discrete maps. Production Mamba layers batch many channels and
-use structured parameterizations, but the distinction is the same:
-$\Delta_t$, $B_t$, and $C_t$ are selective; continuous $A$ is not
-[@gu2023mamba].
-
-Input dependence removes the single stationary convolution kernel $K$ from the
-previous section. Mamba recovers parallel training through a fused associative
-scan, a parallel prefix computation, over affine recurrence updates, then uses
-the recurrent form for autoregressive decoding. Mamba-2 relates a restricted
-class of SSM transitions to semiseparable mixing matrices, structured
-matrices whose submatrices in the lower-triangular part have low rank, and
-uses chunked matrix multiplication; its paper reports a 2 to 8 times faster
-core layer than Mamba's selective scan in the tested settings
-[@dao2024mamba2]. That is a measured result under those
-implementations, not an architecture-independent speed ratio.
-
-### Linear attention is another fixed-state route
-
-Kernelized causal attention can also reorder its computation into a recurrent
-state. A simplified gated form is
+Linear attention reaches a fixed state from the other side. Katharopoulos and colleagues showed in 2020 that replacing the softmax by a kernel feature map lets causal attention be reordered into a recurrence, hence the title "Transformers are RNNs" [@katharopoulos2020transformers]. In a simplified gated form,
 
 $$
 S_t=\lambda_tS_{t-1}+\phi(k_t)v_t^{\top},
@@ -461,50 +207,23 @@ S_t=\lambda_tS_{t-1}+\phi(k_t)v_t^{\top},
 z_t=\lambda_tz_{t-1}+\phi(k_t),
 \qquad
 y_t=\frac{\phi(q_t)^{\top}S_t}
-{\phi(q_t)^{\top}z_t+\varepsilon}.
+{\phi(q_t)^{\top}z_t+\varepsilon},
 $$
 
-Here $q_t$, $k_t$, and $v_t$ are query, key, and value vectors;
-$\phi$ is a feature map that makes the kernel factorable;
-$S_t$ is a fixed-shape key-value summary matrix; $z_t$ is its normalizer state;
-$\lambda_t\in[0,1]$ is an optional learned forgetting gate;
-$\varepsilon>0$ prevents division by zero; and $y_t$ is the output. The
-associative factorization, not merely removing softmax, eliminates the need to
-form every query-key pair. Gated DeltaNet adds targeted delta-rule updates to
-this family [@yang2024gateddeltanet].
+where $q_t$, $k_t$, and $v_t$ are the query, key, and value, $\phi$ is the feature map, $S_t$ is a fixed-shape matrix summarizing all past keys and values, $z_t$ its normalizer, and $\lambda_t\in[0,1]$ a learned forgetting gate. The reordering is the point. Without the softmax, $(\phi(Q)\phi(K)^{\top})V$ can be computed as $\phi(Q)(\phi(K)^{\top}V)$, and the middle term $\phi(K)^{\top}V$ has a fixed shape, which is $S_t$ built up one token at a time, so no query-key pair is ever formed. Gated DeltaNet adds targeted delta-rule updates to this family [@yang2024gateddeltanet].
 
-### Sequence-length growth and decode state
+### What does the state cost?
 
-With model dimensions fixed, dense full-sequence attention forms a number of
-query-key relationships proportional to $S^2$, while a recurrent scan performs
-a number of state updates proportional to $S$. @fig-moe-ssm-hybrids-1 plots
-only that sequence-length growth, normalized at 1,000 tokens. It does not plot
-FLOPs or measured runtime; projection width, state size, kernel fusion, memory
-traffic, and hardware determine the constants.
-
-![Growth of the dominant sequence-length term, normalized at a 1,000-token context. Dense attention relationships grow quadratically with context length; recurrent state updates grow linearly when model dimensions are fixed. The curves are asymptotic accounting, not a runtime benchmark.](/figures/moe-ssm-hybrids-1.svg){#fig-moe-ssm-hybrids-1}
-
-During decode, one dense attention layer compares a new query with a retained
-key for each cached position. A recurrent layer instead updates a state whose
-shape is independent of context length. "Independent of context length" does
-not mean small or free. In the original Mamba implementation, a useful
-approximation for persistent decode state is
+"Fixed" does not mean small. One recurrent layer keeps $d_{\mathrm{inner}}(n_{\mathrm{state}}+d_{\mathrm{conv}})b$ bytes per sequence, and over a batch and all recurrent layers the state is about
 
 $$
 M_{\mathrm{rec}}
 =B_{\mathrm{batch}}L_{\mathrm{rec}}d_{\mathrm{inner}}
 \bigl(n_{\mathrm{state}}+d_{\mathrm{conv}}\bigr)b
-\quad\text{bytes}.
+\quad\text{bytes},
 $$
 
-Here $B_{\mathrm{batch}}$ is the number of resident sequences;
-$L_{\mathrm{rec}}$ is the number of recurrent layers;
-$d_{\mathrm{inner}}$ is the number of recurrent channels;
-$n_{\mathrm{state}}$ is the SSM state width per channel;
-$d_{\mathrm{conv}}$ is the short-convolution buffer length; and $b$ is bytes
-per stored element. Exact layouts vary by implementation. The state scales
-with batch, layers, channel width, state width, convolution width, and
-precision, but not with cached context length.
+with $B_{\mathrm{batch}}$ sequences resident, $L_{\mathrm{rec}}$ recurrent layers, $d_{\mathrm{inner}}$ recurrent channels, $n_{\mathrm{state}}$ the state width per channel, $d_{\mathrm{conv}}$ a short convolution buffer, and $b$ bytes per element. Layouts vary by implementation, but the context length is absent. Take the layer shapes in the configuration file of the released Jamba v0.1 checkpoint, $d_{\mathrm{inner}}=8192$, $n_{\mathrm{state}}=16$, $d_{\mathrm{conv}}=4$. One Mamba layer then keeps 320 KiB per sequence in BF16, where an attention layer with the 8B's eight KV heads keeps 4 KiB per token. The two are equal at 80 tokens. A sequence of 4,000 tokens already holds about 16 MiB of KV in that attention layer, and a 120,000-token session holds 469 MiB, while the Mamba layer still holds 320 KiB.
 
 ```{figure}
 //| figure: recurrent-state
@@ -512,19 +231,11 @@ precision, but not with cached context length.
 //| fig-cap: "Twenty-four tokens, four content digits among filler, read by an attention layer and by one channel and one state dimension of a selective recurrence with $A=-1$. The attention layer appends one KV record per token and keeps it unchanged. The recurrent state holds one number per state dimension, so the bars show the weight each earlier input still has in it, $w_{t,j}=\bar B_j\prod_{i=j+1}^{t}\bar A_i$ with $\bar A_i=\exp(\Delta_iA)$. With a fixed $\Delta$, every token, filler included, multiplies what came before by the same $\exp(-\Delta)$. With a selective $\Delta_t$, filler tokens take a small step that leaves the state almost unchanged, and each content token shrinks what came before by $\exp(-\Delta)$ as it writes. The $\Delta_t$ values are illustrative, not taken from a trained model, and the weights describe how the state mixes inputs, not how well a trained model recalls them. A full layer has $d_{\mathrm{inner}}\times n_{\mathrm{state}}$ such dimensions; the byte counts use Jamba v0.1's layer shapes in bf16."
 ```
 
-The two mechanisms also represent history differently. Attention retains a
-separate cached representation for each past position and permits direct
-content-based access.
-A recurrent layer repeatedly compresses prior information into a fixed-shape
-state, so information can interfere or be lost. Neither mechanism guarantees
-recall. Retrieval quality must be measured on the target distribution, at the
-target length, after matched training.
+The price is what the state forgets. Attention keeps a separate record for every past position and reads any of them by content. A recurrent layer compresses the past into a fixed shape, so earlier information can interfere or be overwritten, and no mechanism guarantees recall. Retrieval has to be measured on the target distribution at the target length, after matched training.
 
-## Hybrids choose a layer schedule
+## Can both changes share one stack?
 
-MoE and recurrent sequence mixing compose because they occupy different block
-slots. A hybrid may use attention in some layers, a recurrence in others, and
-either dense or expert FFNs after each mixer. There is no required ratio.
+They occupy different slots of the block, so they compose. A layer can mix with attention or with a recurrence, and its FFN can be dense or expert. Jamba combined all four options [@lieber2024jamba]. Suppose the team's 32 layers kept one attention layer in eight and made the other 28 Mamba. The cache falls from 128 KiB to 16 KiB per token, or from 15.6 GiB to about 2 GiB at 128,000 tokens, plus 8.75 MiB of recurrent state per sequence. Four attention layers keep exact lookup available. Whether four are enough is what has to be measured. These figures compare state only, since a Mamba layer has its own projection weights and the stored parameter count changes as well.
 
 ```{figure}
 //| figure: hybrid-schedule
@@ -532,7 +243,12 @@ either dense or expert FFNs after each mixer. There is no required ratio.
 //| fig-cap: "A 32-layer stack with Jamba v0.1's layer shapes and the two schedule fields set independently. The mixer row chooses attention or Mamba for each layer and sets the state one sequence keeps while it decodes: $2SH_{kv}d_hb$ bytes per attention layer, which grows with the context length $S$, and $d_{\mathrm{inner}}(n_{\mathrm{state}}+d_{\mathrm{conv}})b$ per Mamba layer, which does not. The FFN row chooses expert or dense FFNs and changes only the stored and evaluated FFN parameters. Values are computed in bf16 from the KV-cache equation of @sec-transformer-architecture and this chapter's $M_{\mathrm{rec}}$ and parameter counts. Schedules other than Jamba's reuse the same layer shapes and are not released models. Rings mark the KV cache sizes the Jamba paper reports at 256K tokens where they fall on a drawn line [@lieber2024jamba]."
 ```
 
-Released models illustrate different schedules and reporting conventions:
+The schedule is a free choice with no required ratio, and a stack has to be judged as a whole. Both axes need their own kernels, and a hybrid also needs serving support, because recurrent state must be allocated beside the per-token cache (@sec-memory-scheduling).
+
+::: {.callout-note .dated}
+## As of November 2026
+
+Released hybrids use different schedules, and each report's evidence has its own scope.
 
 | Model | Sequence mixers | FFN sparsity | Scope of the reported evidence |
 |---|---|---|---|
@@ -541,91 +257,22 @@ Released models illustrate different schedules and reporting conventions:
 | Qwen3-Next-80B-A3B | Twelve repetitions of three Gated DeltaNet layers and one gated-attention layer | 512 routed experts, 10 selected, plus one shared expert | The official card reports 80B total, 3B activated, and a native 262,144-token context [@qwen2025qwen3next] |
 | Nemotron-H | Mamba-2, attention, and dense FFN layers | Dense FFNs | The authors report 8B, 56B, and distilled 47B variants, with throughput comparisons scoped to their benchmark setup [@nvidia2025nemotronh] |
 
-These examples establish that the components can be trained and implemented at
-large scale. They leave open whether a hybrid outperforms full attention on a
-given quality measure or serving workload. MiniMax later chose full attention
-for M2
-and reported that hybrid weaknesses appeared on complex multi-hop tasks at
-larger scale, while low-precision state, prefix caching, speculative decoding,
-kernel maturity, and evaluation remained practical concerns
-[@minimax2025m2attention]. That retrospective reports one team's first-party
-evidence and is not a general result about recurrent or hybrid models.
+vLLM's serving example for Qwen3.8-2.4T counts 69 Gated DeltaNet layers beside 23 full-attention layers [@vllm2026qwen38pd].
+:::
+
+These releases show that the parts can be trained and served at scale. They do not show that a hybrid beats full attention on a given quality measure. MiniMax built MiniMax-01 on Lightning Attention and then chose full attention for M2, reporting that the hybrid's weaknesses appeared on complex multi-hop tasks at larger scale, and that low-precision state, prefix caching, speculative decoding, and kernel maturity remained practical concerns [@minimax2025m2attention]. That is one team's first-party account and not a general result about recurrent models.
 
 ::: {.callout-important}
 ## What's contested
 
-The open question is where the quality, state capacity, and implementation
-costs of subquadratic mixers cross the full-attention baseline for a particular
-workload. Small or saturated benchmarks can hide retrieval and multi-step
-reasoning deficits; theoretical linear work can still be memory-bound; and an
-attention-heavy software stack may erase an architecture's nominal advantage.
-Comparisons need matched data, tokens, parameters, training compute, kernels,
-hardware, context lengths, and serving features.
+The open question is where the quality, state capacity, and implementation costs of subquadratic mixers cross the full-attention baseline for a given workload. MiniMax moved from linear attention to full attention after finding multi-hop deficits at scale [@minimax2025m2attention], while Qwen3-Next and Nemotron-H keep recurrent layers as the majority [@qwen2025qwen3next; @nvidia2025nemotronh]. Small or saturated benchmarks can hide retrieval and multi-step deficits, a linear operation can still be memory-bound, and an attention-heavy software stack can erase a nominal advantage. A fair comparison matches data, tokens, parameters, training compute, kernels, hardware, and context length.
 :::
 
 ::: {.callout-tip}
-## Constraint arrow
+## Lower-layer constraint
 
-The architecture fixes two sets of requirements for @sec-training-at-scale.
-MoE fixes expert placement, dispatch volume, and load imbalance across the device
-topology. Recurrent and hybrid mixers fix scan kernels, state precision, and
-which layers still allocate a KV cache. Those choices then constrain batching,
-prefix reuse, speculative decoding, and memory scheduling in
-@sec-serving-problem. An asymptotic saving is useful only if the distributed
-and serving implementations can realize it.
+The device sets what these layers are worth. The team's H100 holds 80 GB and the MoE variant's weights are 95 GB, so device memory alone forces the experts onto several devices and makes dispatch traffic part of every step. This chapter does not develop serving MoE across many devices, and @sec-training-at-scale covers expert parallelism only for training. A recurrent layer pays on the other side: it removes the per-token cache but adds scan kernels, state precision, and a state that prefix reuse must save as checkpoints (@sec-memory-scheduling). An asymptotic saving counts only if the training and serving stack can realize it.
 :::
-
-## Record sparse and recurrent architecture as a contract
-
-A reproducible architecture description should name at least:
-
-- which layers use attention, an SSM, linear attention, or another mixer;
-- every attention mask, head layout, position rule, and KV-cache data type;
-- recurrent state shapes, discretization or gate parameterization,
-  convolution width, reset semantics, and state precision;
-- expert count, shared-expert count, selected routed experts, expert FFN
-  shapes, and which layers are sparse;
-- router scoring, normalization, top-$k$ tie-breaking, gate renormalization,
-  and output-combination rule;
-- balance and z-loss equations with coefficients, plus any bias-update rule;
-- routing-group size, capacity factor, overflow or dropless policy, and token
-  ordering after combine;
-- expert placement, expert-parallel group, dispatch collective, router
-  precision, and reported total/activated-parameter convention.
-
-Names such as "MoE," "Mamba hybrid," or "80B-A3B" leave most of this contract
-undefined. Checkpoint tensors, training code, inference kernels, and model cards
-must agree on it.
-
-## Validate each axis before scaling
-
-1. **Check parameter accounting.** Reconcile stored, selected, shared, router,
-   and always-on parameters with the serialized checkpoint.
-2. **Test routing exactly.** On a small batch, compare sharded dispatch and
-   combine with a single-device reference, including ties, overflow, padding,
-   and zero-token experts.
-3. **Measure the load distribution.** Report assignments per expert, imbalance,
-   dropped or rerouted assignments, padding, entropy, and the slowest expert
-   rank over training and evaluation data.
-4. **Measure communication.** Record dispatch and combine bytes, collective
-   time, compute overlap, and end-to-end tokens per second at realistic batch
-   sizes.
-5. **Compare scan and recurrence.** Confirm the parallel training path and
-   token-by-token recurrent path agree within declared numerical tolerances.
-6. **Test state boundaries.** Reset state at document and sequence boundaries;
-   test packed samples, prefix reuse, state copying, and speculative rollback.
-7. **Stress retrieval and state tracking.** Evaluate direct lookup, order,
-   repeated keys, distractors, and multi-hop use across the deployed length,
-   rather than relying on one needle test, which retrieves a single planted
-   fact.
-8. **Benchmark the complete workload.** Compare quality, training throughput,
-   prefill, decode, memory, batch capacity, and failure recovery against dense
-   and attention-only baselines under matched budgets.
-
-MoE and recurrent layers each remove one dense assumption, and both still
-require resource accounting. The architecture contract records that
-accounting: which weights a token evaluates, where those weights live, how
-sequence state evolves, and which costs move into communication or serving.
 
 ## Further reading
 
