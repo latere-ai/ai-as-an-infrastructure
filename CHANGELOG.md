@@ -10,6 +10,15 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Repeats between chapters are cut in thirty-five rewritten chapters.**
+  Where a chapter explained again what another chapter explains, it now
+  gives the idea in one clause and points there. Most facts that one
+  chapter stated three or more times are now stated once or twice, and
+  openings that retold a running case are shorter. Together the chapters
+  lost 1,768 of 97,543 words of prose.
+
 ## v0.11.5 - 2026-12-06
 
 ### Changed
