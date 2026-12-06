@@ -38,6 +38,10 @@ committed: the commit log already holds that.
   proof, the Clay Mathematics Institute's update of 4 December, and the
   shutdown of OpenAI's hosted Evals platform on 30 November.
   *Personalization Memory* gains a dated note on deleting a memory.
+- **Three entries on the References page changed.** METR's post of
+  February 2026 on its experiment design names its five authors, the
+  ClickHouse announcement about Langfuse has its own title, and Anthropic's
+  prospectus gives the date on the document and the date it was filed.
 
 ### Fixed
 
@@ -52,18 +56,22 @@ committed: the commit log already holds that.
   Cloud's free Hobby plan includes 50,000 units, not 100,000. Neither
   cited page gives 31 October 2026 as the day OpenAI's hosted Evals became
   read-only, and that date is removed.
-- ***Adoption and Productivity* misstated three sources.** METR's
+- ***Adoption and Productivity* misstated five sources.** METR's
   follow-up did assign tasks at random, and METR judged its estimates
   unreliable; the chapter had said no randomized trial had been published
   since early 2025. The Census Bureau asks about 200,000 businesses in
   each two-week cycle, from a sample of about 1.2 million. And Anthropic's
   study says agents in interactive sessions worked six times as many hours
   as the people directing them, not that agent hours outnumbered employees
-  six to one.
+  six to one. The St. Louis Fed's figure counts adults who use generative
+  AI, not AI, and Anthropic's interview study covers 58 U.S. companies
+  that are its customers, which the chapter had called enterprise
+  customers.
 - ***The Verification Frontier* said Anthropic's formal-math repository
   runs Comparator and the nanoda kernel on each project.** Its continuous
   integration runs them on the projects it submits to the Palomar
-  registry.
+  registry. The days on which two of its projects were added are removed,
+  since the repository's page does not state them.
 
 ## v0.11.9 - 2026-12-06
 
