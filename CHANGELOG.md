@@ -10,6 +10,60 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Eight more chapters are rewritten** in English and Chinese, each around
+  one running case. For the help desk: *Human Interfaces and Oversight
+  Loops*, *Factuality, Grounding, and Evidence*, and *Adoption and
+  Productivity*. For the agent that fixes a flaky test: *Evaluation and
+  Observability*. For Llama 3: *Wiring the Training Stack*. *Programs,
+  Solvers, and Symbolic Scaffolds* keeps the quoting assistant of
+  *Eliciting Reasoning*. With a case of their own: *Personalization
+  Memory* and *The Verification Frontier*.
+- **The eight were tightened and cut for repeats before release.** Where
+  one of them explained what another chapter explains, it gives the idea
+  in one clause and points there. Three chapters released earlier changed
+  with them: *Retrieval and Document Intelligence* points to *Factuality,
+  Grounding, and Evidence* for citation precision and recall, *The
+  Deployment Lifecycle* points to *Statistical Reliability as a Decision
+  Contract* for its offline comparison, and *The Capability Horizon and
+  Its Measurement* gives METR's developer trial in one sentence.
+- **Dated notes were checked again on 6 December 2026** in *Wiring the
+  Training Stack*, *Adoption and Productivity*, *Evaluation and
+  Observability*, and *The Verification Frontier*. They now give the
+  current releases of the training toolkits, the Census Bureau's cycle for
+  2 to 15 November, METR's research note of 30 November, the statement of
+  21 November by the Lean FRO and the Mathlib Initiative on Alpöge's
+  proof, the Clay Mathematics Institute's update of 4 December, and the
+  shutdown of OpenAI's hosted Evals platform on 30 November.
+  *Personalization Memory* gains a dated note on deleting a memory.
+
+### Fixed
+
+- ***Wiring the Training Stack* showed a prime-rl run file with a key
+  prime-rl does not have.** `max_off_policy_steps` is replaced by
+  `max_staleness` and `strict_staleness`, and `group_size` sits in its
+  own table. By default prime-rl masks stale tokens and keeps the run; it
+  drops the whole run only in strict mode. The dated note said prime-rl
+  uses vLLM's weight-transfer API, where vLLM's post says the prime-rl
+  team validated it on a 16-node run.
+- ***Evaluation and Observability* misstated two sources.** Langfuse
+  Cloud's free Hobby plan includes 50,000 units, not 100,000. Neither
+  cited page gives 31 October 2026 as the day OpenAI's hosted Evals became
+  read-only, and that date is removed.
+- ***Adoption and Productivity* misstated three sources.** METR's
+  follow-up did assign tasks at random, and METR judged its estimates
+  unreliable; the chapter had said no randomized trial had been published
+  since early 2025. The Census Bureau asks about 200,000 businesses in
+  each two-week cycle, from a sample of about 1.2 million. And Anthropic's
+  study says agents in interactive sessions worked six times as many hours
+  as the people directing them, not that agent hours outnumbered employees
+  six to one.
+- ***The Verification Frontier* said Anthropic's formal-math repository
+  runs Comparator and the nanoda kernel on each project.** Its continuous
+  integration runs them on the projects it submits to the Palomar
+  registry.
+
 ## v0.11.9 - 2026-12-06
 
 ### Changed
