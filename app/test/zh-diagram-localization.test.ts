@@ -36,7 +36,7 @@ test("hand-authored zh diagrams do not keep English explanatory labels", () => {
   const rag = read("zh/orchestration/08-rag-retrieval.qmd");
   expect(rag).toContain('source [label="来源 + ACL"]');
   expect(rag).toContain('scope [label="已授权范围"]');
-  expect(rag).toContain('answer [label="回答、引用或不作答"]');
+  expect(rag).toContain('answer [label="回答、引用\\n或不作答"]');
   expect(rag).not.toContain('label="authorized scope"');
   expect(rag).not.toContain("bi-encoder (retrieve)");
 });
