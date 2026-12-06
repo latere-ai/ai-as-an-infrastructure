@@ -12,8 +12,38 @@ committed: the commit log already holds that.
 
 ### Changed
 
-- **More chapters are rewritten** in English and Chinese under the same
-  conventions.
+- **Fourteen more chapters are rewritten** in English and Chinese under the
+  same conventions. Chapters that share a case are listed together.
+  - Four Foundations chapters follow Meta's Llama 3. *Data Curation* takes
+    its 15.6-trillion-token corpus through extraction, deduplication,
+    quality filters, and the mix, with stage numbers from FineWeb, DCLM,
+    and RefinedWeb because Meta published none. *Tokenization* follows the
+    move from Llama 2's 32,000 SentencePiece pieces to 128,256 ids.
+    *Transformer Architecture* follows Llama 3.1 8B from token ids to the
+    17 GB of keys and values a 128,000-token request keeps, against 67 GB
+    with the attention layout of 2017. *Training at Scale* lays the 405B
+    model over 16,384 H100s as a mesh of tensor, pipeline, and data
+    parallelism.
+  - Two Adaptation chapters follow a 40-person consultancy that turns an 8B
+    open-weight model into its engineers' assistant. *Supervised
+    Fine-Tuning and PEFT* trains it on 6,000 demonstrations, where a
+    rank-16 adapter of 84 MB matches a full fine-tune. *Behavior
+    Specifications and Preference Data* covers the one hard rule of its
+    specification and the 30,000 pairs its engineers mark.
+  - Three Inference chapters continue the coding assistant. *Quantization
+    and Kernels* moves it to a 70-billion-parameter model on two H100s and
+    tests each precision step against what the kernel delivers.
+    *Structured and Long-Context Inference* adds an agent mode whose turn
+    must end in a JSON edit that parses, read from a 120,000-token session
+    whose cache crowds one H100. *Serving Multimodal Models* lets it accept
+    screenshots, about 2,700 positions each, and then serves an image
+    generator within a one-second target.
+  - Two chapters continue the agent that fixes a flaky test. *Memory
+    Systems* takes it through a lost reply to its comment, a checkout that
+    has to be rewound, and a lesson a later run reads. *Security and
+    Authorization* runs it on a developer's personal token over three
+    repositories, where a comment on a public issue makes it post private
+    settings, and then narrows it to a one-repository, one-hour token.
   - *Law, Regulation, and Policy* follows one resume screener that a German
     HR-software company sells in the European Union and in Colorado: which
     kind of source each rule is, the AI Act's parallel classifications, how
@@ -22,15 +52,6 @@ committed: the commit log already holds that.
     a 64-billion-parameter model across four, eight, and sixteen H100s and
     then a GB300 rack, and names the term that sets the step time at each
     change: memory bandwidth, arithmetic, or the startup delay of a network.
-  - *Transformer Architecture* follows Llama 3.1 8B from token ids to the
-    17 GB of keys and values a 128,000-token request keeps, against 67 GB
-    with the attention layout of 2017.
-  - *Memory Systems* follows the agent that fixes a flaky test through a
-    lost reply to its comment, a checkout that has to be rewound, and a
-    lesson a later run reads.
-  - *Structured and Long-Context Inference* adds an agent mode to the coding
-    assistant: its turn must end in a JSON edit that parses, read from a
-    120,000-token session whose cache crowds one H100.
   - *Diffusion Language Models* asks whether a code-completion team should
     switch to a diffusion sibling of its model, with a translation toy that
     measures what parallel reveals break.
@@ -50,6 +71,22 @@ committed: the commit log already holds that.
 - **Two statements about Llama 3 name the right model.** The 128K context
   window and its six-stage extension are what the report states for the 405B
   model, and the chapters on architecture and long context now say so.
+- **The behavior-specification chapter names the Model Spec version it
+  describes.** It presented OpenAI's December 2025 Model Spec as current.
+  The version current in November 2026 is dated 29 October 2026, and a
+  dated note now names it. The chapter also said Anthropic uses its
+  constitution to generate synthetic training data. The page says Claude
+  itself does.
+- **Two statements in the security chapter match their sources.** Invariant
+  Labs' proof of concept of May 2025 is no longer described as using a
+  personal access token. The post says the GitHub server was connected to
+  the user's account. Okta's post on agents is from March 2026, and Okta
+  now calls the product generally available.
+- **A serving result carries its conditions.** The multimodal serving
+  chapter said vLLM's encoder separation gave about 2 to 2.5 times the
+  goodput. The post reports that for prompts of about 2,000 text tokens.
+  With about 400 text tokens, goodput rose from 23 to 24 requests a second
+  at one image per request and from 6 to 12 at four.
 
 ## v0.11.3 - 2026-12-06
 
