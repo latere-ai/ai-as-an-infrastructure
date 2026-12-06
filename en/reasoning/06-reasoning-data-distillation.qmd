@@ -1,78 +1,12 @@
 # Reasoning Data and Distillation {#sec-reasoning-data-distillation}
 
-A final answer records whether a model reached a destination. Reasoning data
-records more of the route: the prompt, a visible trace, the answer, the checks
-applied to both, and the conditions under which the trace was generated. Those
-extra fields make it possible to train on successful demonstrations, learn a
-verifier from labeled failures, form preference pairs, or audit why a data
-pipeline accepted a sample.
+The team from @sec-training-to-reason has a 7B base model, 20,000 math problems with single-number answers, and a checker that compares the last number in a response with the key. Its reinforcement learning (RL) run samples groups of 8 responses from the 7B itself. Suppose the team first tries a cheaper route: sample 8 solutions per problem from a large open-weight reasoning model, the teacher, keep the ones the checker passes, and fine-tune the 7B, the student, on them with ordinary supervised fine-tuning (@sec-sft-peft).
 
-The pipeline behind these uses has four distinct operations. Sampling creates a
-pool of candidates. Selection changes the distribution of that pool. Supervised
-fine-tuning imitates selected text. Distillation transfers a teacher's output
-distribution or selected outputs to a student, the model being trained. None of
-those steps, by itself, establishes that a written rationale faithfully reports
-the computation inside either model. This chapter follows the data through each
-step and states what the resulting model has been trained to reproduce.
+That is 160,000 samples. Each is a trace, the visible reasoning, followed by a final answer.
 
-## What a reasoning record must preserve
+## What does the checker leave behind?
 
-For training item $i$, $x_i$ denotes the prompt, $z_{i,1:T_i}$ the visible
-reasoning trace, and $y_{i,1:U_i}$ the final-answer tokens. A language model
-trained on traces by supervised fine-tuning (SFT) usually masks the prompt and
-predicts the trace and answer. One explicit per-example loss is
-
-$$
-\mathcal L_i(\theta)
-=
--\frac{1}{Z_i}
-\left[
-\alpha_z\sum_{t=1}^{T_i}
-\log p_\theta(z_{i,t}\mid x_i,z_{i,<t})
-+
-\alpha_y\sum_{u=1}^{U_i}
-\log p_\theta(y_{i,u}\mid x_i,z_i,y_{i,<u})
-\right].
-$$
-
-Here $\theta$ denotes the student parameters; $T_i$ and $U_i$ are the trace
-and answer lengths; $\alpha_z$ and $\alpha_y$ weight those two regions; and
-$Z_i$ is the normalization. Setting $Z_i=1$ gives a long completion more total
-weight because it contributes more token losses. Setting
-$Z_i=T_i+U_i$ gives every example the same total weight, so each token in a
-long completion contributes less. Neither choice is neutral. If prompt $i$ has
-$K_i$ accepted traces, storing every trace as an ordinary row also weights that
-prompt roughly in proportion to $K_i$. Sampling a prompt first and one of its
-traces second, or weighting each trace by $1/K_i$, preserves equal prompt
-weight instead.
-
-The text fields are only part of the record. A useful corpus keeps enough
-metadata to reproduce each decision to admit or reject a sample and to detect
-leakage, where evaluation items or their paraphrases reach the training data:
-
-```yaml
-prompt: {text, source_dataset, source_item_id, split_group}
-completion: {trace, final_answer, language, token_count, tool_calls}
-checks: {answer_result, process_result, policy_result, checker_versions}
-generation: {teacher, checkpoint, prompt_template, temperature, seed}
-provenance: {license, parent_hashes, generated_at}
-disposition: {accepted_for_sft, preference_role, audit_only, rejection_reason}
-```
-
-Each field has a job. `split_group` keeps paraphrases and shared source
-problems in one partition. Checker versions make later re-grading possible.
-Generation settings explain why two nominally identical runs produced
-different coverage. The disposition prevents a failed trace from silently
-entering positive supervised data. Metadata that no filtering, sampling,
-weighting, conditioning, or audit step reads is storage overhead.
-
-## From samples to an accepted distribution
-
-Let $s=(z,y)$ denote a complete trace and answer sampled from a teacher or
-proposal distribution $q_\phi(s\mid x)$. Let
-$a(x,s)\in\{0,1\}$ be the admission rule. Rejection sampling does not recover
-an abstract distribution of correct reasoning. It produces the proposal
-distribution conditioned on that rule:
+Let $s=(z,y)$ be a trace and answer that the teacher samples from $q_\phi(s\mid x)$ for prompt $x$, and let $a(x,s)$ be the probability that the pipeline keeps it. For a checker it is 1 or 0, and it is a fraction when the pipeline also subsamples. The kept set is not a sample of correct reasoning. It is the teacher's own distribution with the rejected samples cut away and the rest rescaled:
 
 $$
 q_A(s\mid x)
@@ -81,26 +15,21 @@ q_A(s\mid x)
 {\mathbb E_{s'\sim q_\phi(\cdot\mid x)}[a(x,s')]}.
 $$
 
-The denominator is the teacher's acceptance probability for prompt $x$ and
-normalizes the retained samples. The teacher and the admission rule therefore
-co-author the dataset. If the teacher never proposes a valid path, filtering
-cannot create one. If the checker accepts a spurious path, supervised training
-will imitate it.
+The denominator is the teacher's overall acceptance probability for the prompt. The result is the retained distribution, and it has two authors, the teacher and the checker. A filter only reweights what the generator already writes.
 
-Sampling more candidates changes which prompts enter the corpus. If one sample
-for prompt $x$ passes with probability $p_x$ and the pipeline draws $K$
-independent samples, the probability that the prompt contributes at least one
-demonstration is
+Two failures follow. If the teacher never proposes a valid path to a problem, no filter creates one. Suppose the teacher fails all 8 samples on 2,000 of the 20,000 problems: those problems add nothing, however carefully the checker runs. And if the checker accepts a path it should not, supervised training imitates it. The team's checker reads only the last number, so a trace with two cancelling arithmetic errors passes, and the student learns both errors at the same weight as sound steps. Rejection-sampling fine-tuning imitates what passed, accidents included.
 
-$$
-P(\text{at least one accepted trace}\mid x)=1-(1-p_x)^K.
-$$
+A stricter checker could look at the steps. A process reward model or a human label can do that, but a learned step scorer is still an imperfect proxy (@sec-verifiers-process-supervision). A third kind of admission asks whether the sample adds anything: a distinct solution structure, a permitted license, a length the target system can afford. The rejected traces are useful only if some objective consumes them, as negatives for a verifier (@sec-verifiers-process-supervision) or losers in a preference pair (@sec-behavior-specs). Positive-only fine-tuning learns nothing from a rejected row that merely stays in storage.
 
-Here, easy prompts with large $p_x$ enter readily; prompts with tiny $p_x$ may
-disappear. Keeping every passing sample adds another bias because easy prompts
-produce more accepted rows. A defensible pipeline records both empty groups
-and accepted groups, then decides deliberately whether to balance prompts,
-difficulty bands, domains, or trace families.
+Each stored row needs three fields for these decisions. Suppose the team finds a bug in the checker after generation: it can re-grade 160,000 rows only if each row carries the checker's version. A failed trace must never reach the positive set, so each row carries a disposition. And each row carries a split group, so that a problem and its paraphrase stay on one side of the train and test line (@sec-training-practice). Lineage, deduplication, and decontamination belong to @sec-data-curation. Licenses and deletion belong to @sec-data-rights-economics, and the teacher's terms of use decide whether its outputs may be trained on at all.
+
+What the student learns is teacher-like visible text. Whether a written rationale reports the computation inside either model is a separate question, taken up in @sec-eliciting-reasoning.
+
+## Which problems do the kept traces favor?
+
+Sampling more candidates changes which problems enter the set at all. A problem $x$ whose one sample passes with probability $p_x$ enters when at least one of its $K$ samples passes, which is the coverage $1-(1-p_x)^K$ of @sec-inference-time-scaling. A problem the teacher solves half the time is almost certain to enter at $K=8$, with probability 0.996. A problem it solves one time in twenty enters about a third of the time.
+
+Keeping every passing sample adds a second tilt. The easy problem supplies about $Kp_x=4$ rows and the hard one about 0.4, so the easy one carries ten times the weight in a plain pile of rows. The remedy is to draw one trace per problem, or to weight each trace by $1/K_i$ when problem $i$ has $K_i$ accepted traces. It has a price: a trace that passed once by luck now counts as much as a problem the teacher always solves.
 
 ```{figure}
 //| figure: acceptance-weighting
@@ -108,29 +37,20 @@ difficulty bands, domains, or trace families.
 //| fig-cap: "A synthetic pool of 40 prompts whose one-sample pass rates $p_x$ have normal log-odds, grouped into pass-rate bands, and the expected share of training weight each band receives after the pipeline draws $K$ samples per prompt and keeps those that pass. With equal weight per prompt (one trace per prompt, or weight $1/K_i$ per trace), a prompt counts when any of its samples passes, with probability $1-(1-p_x)^K$, so the mix approaches the pool's as $K$ grows and the hardest prompts are the last to enter. When every passing trace is its own row, a prompt contributes $Kp_x$ rows on average, $K$ cancels, and at every $K$ the mix leans toward easy prompts by the factor $p_x$. The pool is illustrative; every share is computed from these definitions."
 ```
 
-Answer, process, and data-utility checks answer different questions:
+Trace length adds a third weight. Write the trace and answer of example $i$ as one token sequence $s_i$ of length $T_i$. The student is trained to predict it given the prompt $x_i$, which is read but not predicted:
 
-- **Outcome admission** asks whether the extracted final answer passes a rule.
-  It does not validate the route to that answer.
-- **Process admission** asks whether steps satisfy human labels, a process
-  reward model, a proof checker, or another stated criterion. A learned process
-  scorer remains an imperfect proxy, as @sec-verifiers-process-supervision
-  explains.
-- **Data-utility admission** asks whether the sample adds something useful:
-  a distinct solution structure, an underrepresented difficulty, a permitted
-  license, or a trace length appropriate for the target system.
+$$
+\mathcal L_i(\theta)
+=
+-\frac{1}{Z_i}\sum_{t=1}^{T_i}
+\log p_\theta(s_{i,t}\mid x_i,s_{i,<t}),
+$$
 
-Rejected traces are useful only when an objective consumes them. They may
-become negative examples for a verifier, losers in preference pairs, targets
-for an error classifier, or audit records. Positive-only SFT learns nothing
-from a rejected row merely because the row was retained in storage.
+where $\theta$ denotes the student's parameters and $Z_i$ is the normalization. With $Z_i=1$ every token counts equally, so a long trace weighs more in total. Suppose a hard problem's trace runs 8,000 tokens and an easy one's 800: the hard one then carries ten times the weight. With $Z_i=T_i$ every trace weighs the same, and each token of the long solution counts a tenth as much. The team should pick one on purpose and log which.
 
-## Bootstrapping traces without confusing answer checks with proof
+## Where did sample, filter, train come from?
 
-STaR, the Self-Taught Reasoner, established an influential iterative recipe in
-2022 [@zelikman2022star]. It starts with a pretrained checkpoint, a small set of
-rationale demonstrations, and questions with known answers. The reported loop
-can be written as pseudocode:
+STaR, the Self-Taught Reasoner, set the recipe in 2022 [@zelikman2022star]. It starts from a pretrained checkpoint, a few rationale demonstrations, and questions with known answers. Each round generates rationales, keeps those whose answer matches, and trains again. Questions the model fails get a second chance with the correct answer shown as a hint.
 
 ```text
 M_0 := pretrained checkpoint
@@ -148,77 +68,42 @@ for round n = 0, 1, ...:
     M_(n+1) := fine-tune a fresh copy of M_0 on all retained samples
 ```
 
-Each round restarts from $M_0$; the original algorithm does not continue
-fine-tuning the previous round's model. The rationalization branch also needs careful
-interpretation. A trace generated while the answer is visible is a post-hoc
-explanation conditioned on that answer, not evidence that the model derived
-the answer independently. STaR filtered on answer correctness, not on a proof
-of every rationale step. The paper explicitly notes that tasks with high
-chance-level accuracy can admit poor rationales.
+Each round restarts from the original checkpoint $M_0$, and the original algorithm does not continue fine-tuning the previous round's model. The hinted branch needs care. A trace written with the answer in view is a post-hoc explanation, and it is not evidence that the model could derive the answer alone. STaR filtered on the answer, not on a proof of each step, and its authors note that tasks with high chance-level accuracy can admit poor rationales [@zelikman2022star].
 
-Rejection sampling fine-tuning (RFT) applies the same sample-filter-train
-pattern without requiring STaR's exact reset and rationalization procedure.
-In the mathematical-reasoning study that named RFT, an SFT model sampled 100
-solutions per GSM8K problem at temperature 0.7, rejected wrong answers and
-incorrect calculations using Python, extracted ordered equation lists, and
-selected diverse paths by edit distance [@yuan2023scaling]. In that reported
-setup, combining rejection samples from multiple models raised LLaMA-7B from
-35.9% to 49.3% on GSM8K.
-The result supports both sampling and structural diversity within that recipe.
-It does not show that every accepted trace is a valid derivation.
+Rejection-sampling fine-tuning (RFT) keeps the sample, filter, train pattern and drops the restart and the hints. In the mathematical-reasoning study that named it, an SFT model sampled 100 solutions per GSM8K problem, rejected wrong answers and wrong calculations, and kept paths whose equation lists differed [@yuan2023scaling]. Pooling samples from several models raised LLaMA-7B from about 36 to about 49 percent on GSM8K. That supports diversity within the recipe. It does not show that every kept trace is a valid derivation. RAFT applied the same loop to alignment: sample several candidates per prompt, keep the reward-ranked winner, and fine-tune on the winners [@dong2023raft].
 
-STaR and RFT are offline data construction. Self-consistency instead samples
-several answers at inference time and aggregates them. Online reinforcement
-learning (RL) samples from a changing policy, the model under training, and
-applies gradient updates using rewards. All three may
-sample multiple completions, but they spend the samples at different stages and
-optimize different objectives.
+These routes differ in where they stop. Best-of-$N$ at inference ends after selection and pays for the samples on every request (@sec-inference-time-scaling). RFT writes the selected responses into a dataset and updates the model once. Online RL keeps sampling from the changing policy, the model under training (@sec-training-to-reason). A stored RFT set therefore goes stale: it was written by an earlier model than the one now being updated. And its records are demonstrations, not preference pairs, unless the losers are kept for a preference objective.
 
-## Small curated sets are a conditional result
+For the team, self-bootstrapping would make the 7B its own generator. As @sec-training-to-reason noted, about a third of the pool, around 6,700 problems, is failed in all 8 samples before training. A first round of self-generated traces holds nothing for them, and STaR's hints reach them only by adding post-hoc explanations. A teacher widens the retained distribution at a different cost: its tokens are dearer, and its style comes with them.
 
-Two 2025 studies showed that reasoning SFT can be data-efficient on an already
-capable base model. s1 selected 1,000 questions and Gemini-generated traces for
-difficulty, diversity, and formatting quality, then fine-tuned
-Qwen2.5-32B-Instruct [@muennighoff2025s1]. Its final paper reports that the
-authors' grader judged only 53.6% of the s1K generations correct. The system's
-headline results also combine the dataset with budget forcing, a decoding-time
-intervention discussed in @sec-inference-time-scaling. s1 therefore
-demonstrates a compact, effective recipe; it is not evidence that 1,000 fully
-correct traces suffice in general.
+## Does fine-tuning on traces beat the RL run?
 
-LIMO used 800 selected mathematical examples with Qwen2.5-32B-Instruct. Those
-800 rows were the end of a much larger production pipeline that began with
-tens of millions of problems and used repeated teacher sampling, heuristics,
-and manual review. The final COLM paper reports 63.3% on AIME 2024 and 95.6%
-on MATH-500 and proposes that strong pretrained domain knowledge lowers the
-number of demonstrations needed to elicit a useful response pattern
-[@ye2025limo]. That hypothesis is conditional on the base checkpoint, teacher,
-prompt distribution, evaluation protocol, and domain. Changing any of them
-changes the meaning of "800 examples."
+The comparison needs a unit. Three meters decide the cost of a route: tokens generated, checker calls, and tokens the student is trained on. Suppose a trace averages 3,000 tokens and the teacher passes 60 percent of its samples.
 
-Scale is a separate axis. OpenThoughts ran more than 1,000 controlled pipeline
-experiments and built a 1.2-million-example corpus using QwQ-32B as the teacher.
-Its ICLR 2026 report compares data recipes while holding the
-Qwen2.5-7B-Instruct student family fixed and reports 53.3% on AIME 2025 for
-OpenThinker3-7B [@guha2025openthoughts]. This is evidence that a curated
-pipeline can continue to benefit from scale in that matched setup. It is not a
-controlled refutation of s1 or LIMO because the teachers, students, data, and
-evaluations differ.
+| | Tokens generated | Checker calls | Tokens trained on |
+|---|---|---|---|
+| Teacher route | 480 million | 160,000 | 288 million per epoch (96,000 traces) |
+| RL run, one pass over the pool | 480 million | 160,000 | the same rollouts, inside the update |
 
-Comparing these results therefore requires reporting how performance changes
-along independent axes: unique prompt families, accepted traces per prompt,
-teacher and checkpoint, difficulty distribution, verifier quality, duplicate
-rate, trace length, and total training tokens.
+The counts match at the start, because one pass over the pool at group size 8 is also 160,000 rollouts. The RL run then makes as many passes as its log shows, and its generator is the 7B. The teacher is larger, so each of its tokens costs more. Equal token counts are therefore not equal cost, and the comparison should be made in GPU-hours or dollars, with the checker's cost included.
 
-## What distillation actually optimizes
+The routes also fail differently. The offline file needs no rollouts on the training cluster, and it can come from a teacher behind an API. But it does not follow the student as the student improves, as an RL run does. What it can do, and a filter over the 7B's own samples cannot, is add paths the 7B never wrote.
 
-Knowledge distillation originally trained a student to match the softened class
-distribution of a larger teacher [@hinton2015distilling]. For language
-generation, there are two common targets.
+DeepSeek-R1's report gives the clearest evidence, matched on student size and base model but not on cost, since the teacher's own RL training sits outside the comparison. Its released Qwen and Llama students were fine-tuned on 800,000 samples curated with R1. A distilled Qwen-32B outperformed a Qwen-32B trained directly with more than 10,000 RL steps on the reported reasoning benchmarks [@guo2025deepseek]. That holds for one strong teacher and one recipe. It does not show that SFT generally beats RL.
 
-With **soft token distillation**, the student matches the teacher's next-token
-distribution at each history $h_t=(x,s_{<t})$, where $x$ is the prompt and
-$s_{<t}$ is the generated prefix before token $t$:
+So the team's answer is a measurement. It runs four arms with the same generation budget, priced in dollars: SFT on the teacher's kept traces, RFT on the 7B's own kept samples, on-policy distillation from the same teacher, and the RL run. Each is scored on held-out problems by pass@1 and pass@256, with one prompt template, temperature, and answer extractor, as @sec-training-to-reason does. The on-policy arm has conditions and a price of its own, given below. Tülu 3 suggests the arms need not compete, since it combines supervised training, preference optimization, and RL with verifiable rewards in one pipeline [@lambert2024tulu].
+
+## How many traces does the team need?
+
+Possibly not all of the 96,000, if two 2025 studies carry over to a 7B student. Both used a 32B student, so the team would test it, training on 1,000, 10,000, and all of the kept traces and scoring each on held-out problems. s1 selected 1,000 questions and Gemini-generated traces for difficulty, diversity, and format, and fine-tuned Qwen2.5-32B-Instruct. Its own grader judged only 53.6 percent of those generations correct, and its headline results also use budget forcing, a decoding-time intervention from @sec-inference-time-scaling [@muennighoff2025s1]. So s1 shows a compact recipe. It does not show that 1,000 fully correct traces suffice.
+
+LIMO used 800 examples, the end of a pipeline that began with tens of millions of problems and used repeated teacher sampling, heuristics, and manual review. Its authors propose that strong pretrained knowledge lowers the number of demonstrations needed to elicit a useful response pattern [@ye2025limo]. Its student was Qwen2.5-32B-Instruct, and the claim is conditional on that base model, the teacher, the prompts, and the evaluation. Change any one and "800 examples" means something else.
+
+Scale is a separate axis. OpenThoughts ran more than 1,000 controlled pipeline experiments and built a 1.2-million-example corpus with QwQ-32B as the teacher. With the Qwen2.5-7B student fixed, it found that a curated pipeline kept improving with scale [@guha2025openthoughts]. That is not a refutation of s1 or LIMO, because their teachers, students, data, and evaluations differ. Comparing them needs the unique problems, accepted traces per problem, and total training tokens reported side by side.
+
+## What does the student learn from the teacher's text?
+
+Knowledge distillation began as training a student to match the softened class distribution of a larger teacher [@hinton2015distilling]. For language generation there are two targets. In soft token distillation the student matches the teacher's next-token distribution at each history $h_t=(x,s_{<t})$:
 
 $$
 \mathcal L_{\mathrm{soft}}
@@ -229,36 +114,9 @@ D_{\mathrm{KL}}
 p_S^\tau(\cdot\mid h_t)\right).
 $$
 
-Here $q_T^\tau$ and $p_S^\tau$ are teacher and student token distributions
-softened by temperature $\tau>0$, and $D_{\mathrm{KL}}$ is Kullback-Leibler
-divergence, which measures how far the student's distribution is from the
-teacher's. This target requires comparable vocabularies and access to teacher
-logits, the unnormalized scores from which each token distribution is computed.
-A closed API usually does not provide them.
+Here $q_T^\tau$ and $p_S^\tau$ are the teacher's and student's token distributions softened by a temperature $\tau>0$ that flattens the peaks, and $D_{\mathrm{KL}}$ is Kullback-Leibler divergence, a measure of how far the student's distribution is from the teacher's. This needs a shared vocabulary and the teacher's logits, the raw scores behind each distribution, which a closed API usually withholds.
 
-With **hard sequence distillation**, the teacher generates a completion
-$\tilde s$, where the symbol denotes one sampled sequence, and the student
-learns it with ordinary sequence loss:
-
-$$
-\mathcal L_{\mathrm{hard}}
-=
--\mathbb E_{x,\,\tilde s\sim q_T(\cdot\mid x)}
-\sum_t \log p_S(\tilde s_t\mid x,\tilde s_{<t}).
-$$
-
-Teacher samples give a Monte Carlo view of the teacher distribution; greedy or
-beam outputs emphasize selected modes. If a checker filters the samples first,
-the student imitates the accepted distribution $q_A$, not the unfiltered
-teacher. Sequence-level distillation predates reasoning models
-[@kim2016sequence], while rationale-based methods later showed that intermediate
-text can serve as a training target alongside the label
-[@hsieh2023distilling].
-
-The target can include only the answer, the visible trace plus answer, or
-separate answer and rationale tasks. These choices train the student to produce
-different output formats. A trace-trained student is trained to reproduce teacher-like visible
-text; that is not proof that it recovered the teacher's internal algorithm.
+In hard sequence distillation the teacher writes a completion and the student learns it with ordinary sequence loss. That is the route the team's file takes, and with a checker in front, the student imitates $q_A$ and not the raw teacher. Sequence-level distillation predates reasoning models [@kim2016sequence]. Rationale-based methods later showed that intermediate text can be a target alongside the label [@hsieh2023distilling]. Choosing answer only, trace plus answer, or separate tasks trains different output formats.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -282,17 +140,9 @@ distillation attacks against frontier labs today" [@openai2026gpt62card]. This
 edition's search found no response from Moonshot AI.
 :::
 
-In both targets, the histories the student is scored on come from the teacher.
-The soft target uses teacher forcing, which feeds fixed prefixes as input instead
-of the student's own generations; the hard target uses teacher-sampled
-sequences. At inference the student conditions on
-its own text instead, so an early divergence carries it into a region of history
-space that no training example covered, and every later token compounds the gap.
-This mismatch between the training distribution and the generation distribution
-is called exposure bias.
+In both targets the histories the student is scored on come from the teacher, while at inference it reads its own text, so an early slip compounds (teacher forcing and exposure bias, @sec-sft-peft). Ross, Gordon, and Bagnell had met the same problem in imitation learning in 2011, and the cell below reproduces its pattern. Their remedy was to train on the distribution of observations the learner's own policy induces [@ross2011dagger].
 
-**On-policy distillation** removes the mismatch by sampling from the student and
-scoring with the teacher:
+On-policy distillation carries that remedy to language models. The student samples, and the teacher scores:
 
 $$
 \mathcal L_{\mathrm{on}}
@@ -302,22 +152,11 @@ $$
 D\!\left(q_T(\cdot\mid x,s_{<t})\,\middle\|\,p_S(\cdot\mid x,s_{<t})\right).
 $$
 
-The main change from $\mathcal L_{\mathrm{soft}}$ is the expectation. Here $s$
-is a sequence the student sampled rather than one the teacher produced, so the
-student is corrected on the histories it reaches during generation. The
-divergence is also left open, and the formula omits the temperature: $D$ is
-any divergence between the two next-token distributions, and the choice of
-divergence changes what the student learns.
-Forward KL asks the student to put mass wherever the teacher does, including
-modes a smaller student cannot represent; reverse KL asks it to put mass only
-where the teacher does, which concentrates a limited student on modes it can
-produce. Agarwal et al. introduced the on-policy form as generalized knowledge
-distillation and reported reduced error compounding on summarization,
-translation, and arithmetic reasoning [@agarwal2023gkd]. Gu et al. reached the
-same sampling scheme from the divergence side, optimizing reverse KL on student
-samples and reporting better calibration (agreement between predicted confidence
-and accuracy) and long-text generation for students from 120M to 13B parameters
-[@gu2023minillm].
+The change from $\mathcal L_{\mathrm{soft}}$ is the expectation: $s$ is now a sequence the student wrote, so the student is corrected on the histories it reaches.
+
+The divergence $D$ is left open, and the choice matters. Forward KL asks the student to put mass wherever the teacher does, including peaks, called modes, that a smaller student cannot represent. Reverse KL asks it to put mass only where the teacher does, which settles a limited student on modes it can produce.
+
+Agarwal et al. introduced the on-policy form as generalized knowledge distillation and reported gains on summarization, translation, and arithmetic reasoning from closing the mismatch between training and generated sequences [@agarwal2023gkd]. Gu et al. reached the same sampling scheme from the divergence side by optimizing reverse KL on student samples [@gu2023minillm].
 
 ```{figure}
 //| figure: divergence-direction
@@ -325,21 +164,9 @@ and accuracy) and long-text generation for students from 120M to 13B parameters
 //| fig-cap: "A synthetic two-mode teacher next-token distribution $q_T$ over 40 tokens ordered along one axis, and the best student from a family that can form only one peak, $p_S(v)\propto\exp(-(v-\mu)^2/2\sigma^2)$, under each direction of the divergence. The forward-KL fit minimizes $D_{\mathrm{KL}}(q_T\|p_S)$, the divergence in $\mathcal L_{\mathrm{soft}}$ at $\tau=1$ and, up to the teacher's entropy, the expected loss of imitating teacher samples; it stretches over both modes and puts mass on the shaded tokens, where $q_T<0.1\%$. The reverse-KL fit minimizes $D_{\mathrm{KL}}(p_S\|q_T)$, an expectation over the student's own samples; once the modes are far enough apart it sits on the heavier one (on either, at equal mass). The lower panel splits the selected divergence into per-token terms: forward KL weights each token's log ratio by $q_T(v)$, so a missed teacher mode is expensive, while reverse KL weights it by $p_S(v)$, so a missed mode costs nothing and mass where the teacher puts almost none is expensive. With the modes close together the teacher has one peak and the two fits nearly agree. The teacher is illustrative; every value is computed from these definitions."
 ```
 
-The runnable cell below isolates the change of expectation at toy scale. A
-sequence is a walk of $T$ steps whose state is the offset from the teacher's path,
-from −8 to 8. The teacher's next step always heads back to offset 0. The student
-copies the teacher's step at every state it was trained on, uses the step of the
-nearest trained state elsewhere, and slips to a random step with probability
-`eps = 0.01`. Teacher-forced data contains only offset 0, because the teacher never
-leaves its path, so after a slip that student carries on as if it were still on the
-path and never returns. The on-policy student is trained for two rounds on the states
-its own rollouts reach, each labeled with the teacher's step. The cell computes each
-student's expected number of steps off the path exactly from its Markov chain, asserts
-that 4,000 sampled rollouts agree, and asserts that the teacher-forced cost grows
-about as $T^2$ while the on-policy cost grows as $T$. At $T=100$ the teacher-forced
-student spends 25 steps off the path and the on-policy student 0.7, one step per slip.
-Set `T = 1000`: by the end nearly every teacher-forced sequence has left the path, its
-curve turns linear at 698 steps, and the on-policy student stays at 6.7.
+Does the gap really grow with length? The cell below asks that at toy scale. A sequence is a walk of $T$ steps whose state is the offset from the teacher's path, and the teacher always steps back toward offset 0. The student slips to a random step with probability `eps = 0.01`. Teacher-forced data contains only offset 0, so after a slip that student never returns. The on-policy student is trained for two rounds on the states its own rollouts reach.
+
+At $T=100$ the teacher-forced student spends 25 steps off the path and the on-policy student 0.7, because the first pays for every step after a slip and the second only for the slip. The assertions check that the cost grows about as $T^2$ in one case and as $T$ in the other.
 
 :::: {.runnable}
 ```python
@@ -399,40 +226,13 @@ print(f"trained states: teacher forcing {int((x == 0).sum())}, on-policy {int(kn
 ```
 ::::
 
-On-policy distillation with a separate teacher keeps that teacher resident
-during training. Off-policy distillation generates a corpus once and then
-trains against a file, so the teacher can be a closed API and the training job
-is ordinary supervised fine-tuning. On-policy distillation needs teacher scores for every student
-rollout, a sequence the student samples during training, which puts two models
-in the training loop and makes the run's cost closer to RL than to SFT. It also
-needs a shared tokenizer and comparable vocabulary, so an API that returns text
-but not token distributions cannot serve as an on-policy teacher.
+The price of on-policy distillation is that the teacher stays resident during training and scores every student rollout. That puts two models in the loop and makes the run's cost closer to RL than to SFT. It also needs a shared tokenizer, so an API that returns text but no token distributions cannot serve. Off-policy distillation generates a corpus once and trains against a file, so a closed API can be the teacher.
 
-The benefit of that cost is denser supervision. A verifiable reward returns one
-scalar for a whole trajectory (@sec-training-to-reason), while the teacher
-returns a full next-token distribution at every position of the same rollout.
-That density makes on-policy distillation usable for combining capabilities as
-well as for compressing them. MOPD, multi-teacher on-policy distillation,
-trains separate specialists with RL, then distills all of them into one student on the student's own rollouts, and reports better
-integration than mixing the specialists' tasks in one run, running them in
-sequence, fine-tuning off-policy on their outputs, or merging their parameters
-[@ma2026mopd]. That evidence comes from one industrial post-training pipeline, so
-it compares recipes under a single setup rather than ranking the four strategies
-in general.
+What the price buys is denser supervision. A verifiable reward returns one scalar for a whole trajectory (@sec-training-to-reason), and the teacher returns a full distribution at every position. That density lets on-policy distillation combine capabilities as well as compress them. MOPD, multi-teacher on-policy distillation, trains separate specialists with RL, then distills all of them into one student on the student's own rollouts. It reports better integration than mixing the tasks in one run, running them in sequence, fine-tuning off-policy on the specialists' outputs, or merging parameters [@ma2026mopd].
 
-The teacher need not be a separate model. In on-policy self-distillation, the
-teacher is the student's own weights given privileged context that the student
-does not see, such as a verified solution to the same problem. The student sees
-only the question and samples a rollout, and training minimizes the per-token
-divergence between the two distributions over that rollout [@zhao2026opsd].
-With one network on both sides, no second model stays resident, and tokenizer
-and vocabulary match by construction. The teacher pass remains: every student
-rollout is scored again under the privileged context, so the run's cost stays
-closer to RL than to SFT, and every training prompt needs a reference solution
-to condition on. The teacher distribution is conditioned on the answer, as
-STaR's rationalization samples were. The difference is that here it scores
-tokens the student wrote without the answer, instead of supplying text written
-with the answer in view.
+The evidence comes from one industrial pipeline, so it compares recipes under one setup and does not rank the four in general.
+
+The teacher need not be a separate model. In on-policy self-distillation the teacher is the student's own weights given context the student does not see, such as a verified solution to the same problem. The student samples a rollout from the question alone, and training minimizes the per-token divergence between the two distributions over it [@zhao2026opsd]. No second model stays resident, but the teacher pass remains, and every training problem needs a reference solution. The teacher's distribution is conditioned on the answer, as STaR's hinted samples were. The difference is that it scores tokens the student wrote without the answer, instead of supplying text written with the answer in view.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -446,129 +246,30 @@ revised as v4 on 20 November 2026, with the arXiv comment "ICML 26")
 
 ## Smaller models and shorter outputs are different goals
 
-Model-size compression changes parameter count. Output-length compression
-changes generated tokens. Either may be pursued without the other.
+Model-size compression changes the parameter count. Output-length compression changes the generated tokens, and either can be pursued without the other. The R1 students are smaller than their teacher, but the comparison above measures accuracy, so it does not establish short-output behavior.
 
-DeepSeek-R1 is evidence for model-size distillation. Its released Qwen and
-Llama students were fine-tuned on 800,000 samples curated with DeepSeek-R1.
-For the paper's direct comparison, a distilled Qwen-32B model outperformed one
-Qwen-32B run trained with more than 10,000 RL steps on the reported reasoning
-benchmarks [@guo2025deepseek]. The comparison is specific to that recipe and
-does not show that SFT generally beats RL. The students are smaller than the teacher,
-but they may still emit long traces. The result does not establish short-output
-behavior.
+Kimi k1.5 studied length directly. Its long2short experiments compared averaging the weights of a long-chain and a short-chain model, SFT on the shortest correct response among 8 samples, preference pairs that favor the shortest correct response, and a second RL phase with a length penalty and a shorter rollout limit [@kimi2025k15]. The SFT variant is the retained distribution again, with a length rule added to the admission. In this proprietary, self-reported comparison the RL variant gave the best token-efficiency trade-off, and it differs from teacher SFT because it optimizes correctness and length together.
 
-Kimi k1.5 studied output-length compression directly [@kimi2025k15]. Its
-long2short experiments separated four mechanisms:
+A smaller model that keeps its accuracy by writing far more tokens may save memory and not latency, so quality should be reported next to generated tokens.
 
-1. average the weights of long- and short-chain models;
-2. sample eight responses and use the shortest correct one for SFT;
-3. train with preference pairs that favor the shortest correct response over
-   longer correct or incorrect responses; and
-4. run a second RL phase with a length penalty and a shorter rollout limit.
+## Can a weaker model teach?
 
-The proprietary, self-reported system also used large SFT stages before these
-experiments. Within its published comparison, the long2short RL variant gave
-the best token-efficiency trade-off. Unlike ordinary teacher SFT, that variant
-optimizes correctness and length together.
-
-A production evaluation should therefore report at least three quantities
-together: task quality under a fixed sampling protocol, generated tokens or
-latency, and model-serving cost. A smaller model that preserves accuracy by
-producing far more tokens may save memory but not latency. A short model that
-works only on familiar templates may fail when the prompt requires recovery
-from an early error.
-
-## Weak supervision changes who can be a teacher
-
-A teacher need not be larger than its student. The EACL 2026 weak-to-strong
-study trained 7B-to-32B Qwen students on traces from weaker 0.5B-to-14B
-reasoners [@yuan2025weak]. Those weak teachers had themselves received RL, so
-the method relocates that cost to smaller teachers rather than eliminating it.
-In one Qwen2.5-Math pairing, supervision from a 1.5B
-reasoner recovered 94.34% of the direct-RL gain for a 7B student on MATH. That
-number is a normalized reasoning-gap result for a particular teacher, student,
-benchmark, and training recipe, not a universal fraction of RL capability.
-
-The study compared all traces, final-answer-correct traces, and
-final-answer-incorrect traces. Correct-only filtering usually helped most, but
-even imperfect traces sometimes improved the student. The authors found that a
-teacher's structured trace behavior mattered more than parameter count alone.
-This makes weak supervision a useful design option, while also reinforcing the
-need to log teacher identity, filtering policy, and benchmark-specific
-conditions.
-
-## Building a defensible reasoning corpus
-
-A production data loop needs stricter controls than a benchmark script:
-
-1. **Register prompt families before generation.** Group originals,
-   paraphrases, translated variants, and shared source documents so they cannot
-   cross train, validation, and test splits.
-2. **Freeze the generation settings.** Version the teacher checkpoint, system
-   prompt, sampling parameters, tools, token budget, and random seed.
-3. **Store every decision, not only winners.** Keep raw candidates, checker
-   outputs, extraction failures, rejection reasons, and later human audits.
-4. **Separate admission dimensions.** Record answer validity, process quality,
-   policy compliance, provenance, and data utility independently before
-   combining them into a final disposition.
-5. **Deduplicate before splitting and again after generation.** Compare source
-   items, normalized answers, trace shingles (overlapping n-gram fragments),
-   code structure, and provenance
-   hashes. A text-only exact match is not enough.
-6. **Weight deliberately.** Report examples, unique prompts, accepted traces per
-   prompt, predicted tokens, and domain mix. These quantities imply different
-   training distributions.
-7. **Judge the corpus by the student it trains.** Use held-out and adversarial
-   prompt families, matched inference budgets, trace audits, calibration, and
-   general-capability regressions. Compare against answer-only SFT and a
-   compute-matched non-distilled baseline.
-
-The data card, the documentation published with the dataset, should also report
-licenses and deletion lineage. A generated
-trace can carry obligations from its source prompt, teacher terms, embedded
-code, or quoted text. Provenance that cannot be traced backward cannot be
-reliably removed later.
+A teacher need not be larger than its student. The EACL 2026 weak-to-strong study trained 7B-to-32B Qwen students on traces from weaker 0.5B-to-14B reasoners [@yuan2025weak]. Those teachers had themselves received RL, so the method moves that cost to smaller models and does not remove it. In one Qwen2.5-Math pairing, a 1.5B reasoner's supervision recovered about 94 percent of the direct-RL gain for a 7B student on MATH, a normalized result for one teacher, student, benchmark, and recipe. Keeping only final-answer-correct traces usually helped most, though imperfect traces sometimes helped too, and the authors found that the structure of a teacher's traces mattered more than its parameter count.
 
 ::: {.callout-important}
 ## What's contested
 
-Small curated datasets produce large benchmark gains in some strong base
-models, but why they do so is unsettled. The gain may reflect reusable
-reasoning patterns, adaptation to a benchmark family, imitation of a teacher's
-surface conventions, or some combination. Million-example pipelines show that
-scale can still help under matched recipes, but they do not resolve that causal
-question. Distillation results are equally conditional: a student can exceed
-its teacher on a benchmark because its pretrained knowledge, capacity, and
-training objective differ, yet still inherit the teacher's blind spots or fail
-under a new distribution. Claims about "transferring reasoning" should name
-the teacher, student, filter, token budget, and evaluation that make the claim
-observable.
+Small curated datasets produce large benchmark gains in some strong base models, and why is unsettled. The gain may reflect reusable reasoning patterns, adaptation to a benchmark family, imitation of a teacher's surface conventions, or some mix. Million-example pipelines show that scale can still help under matched recipes, but they do not settle that causal question. 
 :::
 
 ::: {.callout-tip}
-## Constraint Arrow
+## Lower-layer constraint
 
-Reasoning data inherits the ordinary constraints of @sec-data-curation and
-@sec-synthetic-data: provenance, contamination, duplicates, licensing, and
-distribution coverage. It adds trace-specific constraints: answer-conditioned
-rationalization, process-label quality, prompt reweighting through acceptance,
-teacher-style transfer, and length-dependent training weight. Those fields tie
-forward to @sec-eval-practice. Production failures become valuable training
-prompts only when the system records enough context to reproduce the failure
-and keeps the resulting family out of the evaluation set.
+Reasoning data inherits the constraints of @sec-data-curation and @sec-synthetic-data, which are provenance, contamination, duplicates, licensing, and coverage. It adds constraints that come from the trace: answer-conditioned hints, prompt reweighting through acceptance, and length-dependent weight. These constraints tie forward to @sec-eval-practice. A
+production failure becomes a useful training prompt only if the system recorded
+enough to reproduce it, and only if the problem's family is kept out of the
+evaluation set.
 :::
-
-## Payoff and boundary
-
-Reasoning traces can turn expensive sampling into reusable training data and
-can transfer useful output behavior across models. The reusable asset is the
-versioned relation among prompt, teacher, trace, checks, selection rule, student
-objective, and held-out result, of which the trace text is one part. Those
-relations make a million traces auditable and let the same corpus support SFT,
-verifier training, preference learning, distillation, and future data rounds,
-with each accepted explanation recorded as a sample that passed a named check,
-not as a proof.
 
 ## Further reading
 
