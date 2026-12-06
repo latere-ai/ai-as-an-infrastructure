@@ -1,48 +1,34 @@
 # Data Curation and the Training Distribution {#sec-data-curation}
 
-@sec-scaling-laws turns a compute budget into a model size and a number of
-training tokens. It does not say which tokens to use. That choice is the job of
-data curation.
+@sec-scaling-laws fixed how much text Llama 3 405B would read, 15.6 trillion
+tokens, but not which tokens [@grattafiori2024llama]. Meta's report gives the
+answer in outline: text from many sources with knowledge up to the end of 2023,
+cleaned and deduplicated, then mixed so that roughly half the tokens were
+general knowledge, a quarter mathematics and reasoning, 17 percent code, and 8
+percent other languages.
 
-At fixed architecture, optimizer, and token budget, selection and sampling are
-major determinants of the model that training produces. They decide which
-languages, domains, styles, and repeated patterns the model sees. They also
-decide whether later evaluations measure generalization or accidental exposure
-to benchmark answers. These effects must be measured for the target model and
-evaluation suite; no universal quality score can choose the corpus in advance.
+An engineer's first design would be a batch job: download a public web crawl,
+strip the HTML, and point the trainer at the folder of text. Common Crawl, a
+public archive of monthly web captures, makes the download easy, and the rest
+fails. When Raffel et al. built the C4 corpus from it, they found that
+most of its extracted text was not natural language but menus, error messages,
+and text copied from page to page [@raffel2020t5].
 
-The output of curation is therefore a versioned training distribution:
-source-specific shards, a sampling policy, exclusion decisions, lineage records,
-and an **@gls-decontamination report** that states which benchmark-overlap
-checks were run and what they removed.
+The folder is also the wrong picture of what the run reads, because most of the
+crawl is discarded and the rest is not read in proportion to its size. The run
+reads a training distribution, the proportions in which the trainer draws text
+of each kind, and data curation is the work of building it. Meta published neither its data nor its stage counts, so the stage numbers below come from open pipelines.
 
-## The run consumes a distribution, not a folder
+## From a crawl to a corpus
 
-Four quantities are easy to confuse:
-
-1. The **acquisition pool** is everything collected from source snapshots.
-2. The **retained corpus** is what remains after policy, extraction,
-   deduplication, and quality decisions.
-3. The **mixture** assigns sampling probabilities to retained sources.
-4. The **training stream** is the ordered sequence of token instances consumed
-   by the run.
-
-A source can occupy 20 percent of stored bytes but receive 5 percent of sampled
-tokens. A small source can be sampled for several effective epochs, meaning
-several full passes over its data, while a large source is only partly read.
-Corpus inventory is therefore not the same as the distribution learned by the
-model.
-
-The useful unit also changes by stage. Acquisition works with files, pages, and
-repository revisions. Deduplication may work with documents, paragraphs, or
-spans. The model consumes tokens. Every report should name its unit instead of
-moving silently between documents, bytes, and tokens.
-
-## Build lineage into every stage
-
-The pipeline narrows the acquisition pool, but each rejection also creates
-evidence. Counts, reason codes, policy versions, and stable record identifiers
-must travel with the data.
+Little of the crawl survives. @fig-data-curation-pipeline shows three open
+pipelines that published what each stage removed. FineWeb, a 15-trillion-token
+corpus from 96 monthly crawls, was cut from the 36 trillion tokens left after
+its first filters [@penedo2024fineweb], and DCLM-Baseline keeps 1.4 percent of the
+documents in its pool [@li2024dclm]. The units need care, because the pages a
+stage drops are rarely of average length. RefinedWeb counts documents for its
+first three stages and tokens after them, so its overall kept share is neither
+a document share nor a token share [@penedo2023refinedweb].
 
 ```{figure}
 //| figure: curation-retention
@@ -50,123 +36,64 @@ must travel with the data.
 //| fig-cap: "Per-stage retention in three published web-curation pipelines. The blue trunk is what survives; each branch is what one stage removed, colored by the kind of decision and labeled with the share of that stage's input it removed. DCLM-Baseline reports every share as a fraction of the original DCLM-Pool documents [@li2024dclm]. RefinedWeb reports document rates for URL filtering, text extraction, and language identification and token rates after them, so its later kept shares multiply the two units [@penedo2023refinedweb]. FineWeb counts tokens from the 36T left after base filtering, whose input it does not report [@penedo2024fineweb]. All numbers are as published."
 ```
 
-These requirements can be stated as an algorithm:
 
-```text
-1. Freeze every acquired source as an immutable snapshot.
-2. Attach provenance and a policy decision before content filtering.
-3. Preserve stable record IDs through extraction and normalization.
-4. Apply versioned policy, deduplication, and quality transforms.
-5. Compare every retained stage, including synthetic data, with the
-   frozen evaluation registry.
-6. Write per-source shards, membership manifests, rejection statistics,
-   and the sampling schedule.
-7. Tokenize and pack with a pinned tokenizer and deterministic ordering.
-```
 
-This work usually runs on CPU-heavy batch infrastructure before the accelerator
-training job begins. The pipeline needs resumability as well as throughput: a
-failed stage should restart from immutable inputs without changing which records
-survive.
+## Extracting the text of a page
 
-## Decide whether a source may enter
+A captured page is HTML, with menus, cookie notices, and footers around the
+text a reader came for. Common Crawl publishes its own extracted text next to
+the raw captures [@raffel2020t5], but FineWeb's authors found that it kept too
+much boilerplate, and a model trained on text they extracted from the raw
+captures did clearly better [@penedo2024fineweb]. Meta wrote its own parser,
+tuned to cut boilerplate while keeping the structure of mathematics and code
+[@grattafiori2024llama].
 
-Publicly reachable, crawlable, licensed, and consented are different
-properties. Common Crawl supplies timestamped web captures; it does not grant a
-single license over every captured page. Books, papers, code repositories,
-licensed collections, and model-generated records need the same source-level
-review.
+What an extractor keeps decides what the model can learn. C4 dropped every page
+containing a curly bracket, to keep code out of a corpus meant for natural
+language [@raffel2020t5], while Llama 3 was meant to write code. A new extractor changes every document's bytes, and with them which documents
+count as duplicates, so it makes a new corpus version.
 
-A provenance record should include the source URL or repository revision,
-retrieval time, raw-content digest, creator or publisher when known, stated
-license and its evidence URL, and dated observations of relevant site terms or
-crawl preferences. It should also record the project's documented basis for
-use. Unknown or incompatible cases go to quarantine rather than quietly
-entering the corpus. Longpre et al. found widespread missing and incorrectly
-categorized licenses in their audit of more than 1,800 text datasets, which is
-why a dataset-level label is not enough [@longpre2023provenance]. Legal
-permissibility remains policy- and jurisdiction-dependent; @sec-data-rights-economics
-covers those legal questions.
+Language identification follows, and it is weakest where data is thinnest.
+Meta sorted text into 176 languages with fastText, a fast linear classifier [@grattafiori2024llama], and a hand audit of 205 language-specific web corpora found labeling and quality failures worst in languages with little digital text [@kreutzer2022quality]. A rule that looks neutral can
+also remove one group's text: C4 discarded any page with a word from a public
+list of bad words, which removed text from and about minority groups
+disproportionately [@dodge2021documenting]. Such costs show only when retention is broken down by language and source.
 
-Personal-information control is also a multi-step process, in which pattern
-matching such as a regular expression is one step. Define which classes are
-excluded, combine rules and model-based detectors, review locale-specific
-samples, and record detector versions and error rates. No detector proves that a
-corpus contains no personal information. Flagged content needs restricted
-access, and a complaint or removal request must be traceable forward to every
-derived shard and training run. Audits of public corpora have found personal
-information alongside duplicates, synthetic text, and benchmark material
-[@elazar2024wimbd].
+## Duplicates
 
-## Extract and normalize without erasing the source
+The web repeats itself, and repeated text spends tokens on what the model has seen and gets memorized. Lee et al. found that deduplication cut verbatim memorization
+tenfold and reached the same or better accuracy in fewer steps
+[@lee2022deduplicating], and Kandpal et al. measured substantially lower
+extraction risk, the chance that prompting a model recovers a training
+sequence, after deduplicating [@kandpal2022deduplicating].
 
-Web captures contain markup, menus, cookie notices, broken character encodings,
-and boilerplate copied across many pages. Extraction identifies the main text
-and document boundaries. Normalization then applies a documented Unicode form,
-repairs chosen extraction artifacts, and standardizes only the features the
-pipeline has explicitly decided are irrelevant.
+Llama 3 removed three kinds of duplicate [@grattafiori2024llama]. By URL it kept the most recent
+capture of each address. By document it used MinHash, described below, across
+the whole corpus. By line it removed any line that appeared more than six times
+in a bucket of 30 million documents. That took out navigation menus and cookie warnings and some frequent high-quality text, yet the evaluations improved.
 
-The raw and normalized content digests should both remain in lineage. A change
-in Unicode handling, boilerplate removal, or whitespace rules changes exact
-identity and can change later deduplication. Rebuilding with a new extractor
-therefore produces a new corpus version and should be recorded as one.
-
-Language identification is similarly fallible. A low confidence score may mean
-mixed-language text, code switching (alternating languages within a passage),
-transliteration, or a language the classifier represents poorly. Kreutzer et
-al. found severe labeling and content quality problems in the multilingual web
-corpora they audited, especially for lower-resource languages, those with little
-available digital text [@kreutzer2022quality]. Report retention by language
-and review affected samples with relevant language knowledge.
-
-Filtering can also erase legitimate language varieties while appearing to
-remove only undesirable text. Dodge et al. showed that C4's blocklist
-disproportionately removed text from and about minority groups
-[@dodge2021documenting]. Rules are easier to inspect than learned scorers,
-which are trained models that rate text, but neither is inherently unbiased.
-
-## Deduplicate at the unit that matters
-
-Deduplication serves several different purposes:
-
-- **Exact document deduplication** hashes canonicalized document bytes and
-  removes identical records.
-- **Exact span deduplication** uses a suffix array or another repeated-substring
-  index to find long copied passages inside otherwise different documents.
-- **Fuzzy document deduplication** compares sets of shingles, such as
-  overlapping word sequences, to find documents with small edits.
-- **Semantic deduplication** uses embeddings, vectors that place texts with
-  similar meaning near one another, to find meaning-level similarity.
-  It can catch rewrites that lexical methods miss, but it also imports the
-  embedding model's definition of similarity [@abbas2023semdedup].
-
-Removing redundancy can reduce memorization and save training steps. Lee et al.
-found a tenfold reduction in verbatim memorization in their experiments, as well
-as the same or better accuracy with fewer steps [@lee2022deduplicating]. The
-result does not imply that more deduplication is always better. A global policy
-can remove useful recurring material or leave an unusual remainder. FineWeb,
-for example, selected per-crawl rather than global fuzzy deduplication after
-controlled ablations, training comparisons that change one pipeline choice at a
-time [@penedo2024fineweb].
+More removal is not always better. FineWeb ran MinHash across all 96 crawls at
+once, as Meta did, and kept about 4 trillion of the 36 trillion tokens, which
+trained little better than undeduplicated data. In the oldest crawl, the tenth that survived held more ads, keyword lists, and
+broken formatting than the nine tenths removed, which had reappeared in later
+crawls. Deduplicating each crawl on its own kept 20 trillion tokens and trained
+as well as RefinedWeb [@penedo2024fineweb].
 
 ### Jaccard similarity and MinHash
 
-Represent a document $d$ as a set of shingles $S(d)$. The Jaccard similarity of
-documents $a$ and $b$ is
+Near-duplicate detection compares documents as sets of shingles, the
+overlapping runs of $w$ consecutive words. For the shingle set $S(d)$ of a
+document $d$, the Jaccard similarity of $a$ and $b$ is the share they share,
 
 $$
-J(a,b)=\frac{|S(a)\cap S(b)|}{|S(a)\cup S(b)|}.
+J(a,b)=\frac{|S(a)\cap S(b)|}{|S(a)\cup S(b)|},
 $$
 
-Here $S(a)$ and $S(b)$ are the distinct shingle sets, $\cap$ is set
-intersection, $\cup$ is set union, and $|\cdot|$ counts set elements. The value
-is zero for disjoint sets and one for identical sets.
-
-The formula requires $n(n-1)/2$ comparisons when applied to every pair of $n$
-documents. @gls-minhash, introduced for document resemblance by Broder in 1997,
-replaces each shingle set with a short randomized signature
-[@broder1997resemblance]. For random permutation $\pi_i$ of the shingle
-universe, define
+zero for disjoint sets and one for identical ones. Comparing every pair of $n$
+documents takes $n(n-1)/2$ comparisons, too many for billions of pages.
+@gls-minhash, introduced by Broder in 1997, replaces each set with a short
+signature [@broder1997resemblance]. Apply a random permutation $\pi_i$ to the
+universe of shingles and keep the smallest value in the set:
 
 $$
 h_i(S)=\min_{x\in S}\pi_i(x),
@@ -175,33 +102,24 @@ h_i(S)=\min_{x\in S}\pi_i(x),
 \mathbf{1}\!\left[h_i(S(a))=h_i(S(b))\right].
 $$
 
-The terms have the following meanings: $h_i(S)$ is the minimum permuted rank in
-set $S$ under permutation $i$; $x$ is a shingle; $m$ is the signature length;
-$\mathbf{1}[\cdot]$ is one when its
-condition is true and zero otherwise; and $\widehat J$ is the estimated Jaccard
-similarity. For ideal independent permutations,
-$\mathbb{E}[\widehat J]=J$ and
-$\operatorname{Var}(\widehat J)=J(1-J)/m$. More signature entries reduce
-variance, although one realized estimate need not improve monotonically.
+Two sets share their minimum exactly when the smallest shingle of their union lies in both, which happens with probability $J$. So the share $\widehat J$ of the $m$ entries that agree, where $\mathbf{1}[\cdot]$ is one when its condition holds, estimates $J$ without bias, with variance $J(1-J)/m$ for ideal permutations.
 
-The @gls-lsh technique avoids the all-pairs comparison by hashing similar signatures
-into shared buckets, so only documents that share a bucket are compared. It
-splits each signature into $b$ bands of $r$ rows, so $m=br$. If two
-documents have Jaccard similarity $s$, the idealized probability that at least
-one band matches is
+Signatures make one comparison cheap, and @gls-lsh avoids most comparisons.
+Split each signature into $b$ bands of $r$ rows, so $m=br$, hash each band to
+a bucket, and compare only documents that share a bucket. A band of a pair with
+Jaccard similarity $s$ matches with probability $s^r$, so the pair becomes a
+candidate with probability
 
 $$
 P_{\mathrm{candidate}}(s)=1-\left(1-s^r\right)^b.
 $$
 
-The symbols mean the following: $P_{\mathrm{candidate}}(s)$ is the probability
-of becoming a candidate pair; $s\in[0,1]$ is true Jaccard similarity; $b$ is the
-number of bands; and $r$ is
-the rows per band. More bands at fixed signature length increase candidate
-recall and false positives. More rows per band make the gate stricter and can
-increase false negatives. LSH produces candidates, not proof of duplication;
-an implementation may verify candidates with exact Jaccard or another pinned
-rule before forming duplicate clusters.
+The curve rises steeply near the similarity chosen as the line between
+duplicates and distinct documents, a threshold $\tau$. FineWeb's 14 bands of 8
+rows aim at $\tau=0.75$ [@penedo2024fineweb]: a pair at that similarity becomes
+a candidate 77 percent of the time, at 0.85 almost always. The curve's midpoint is near $(1/b)^{1/r}$, about 0.72 here. Splitting the same signature into more bands of fewer rows each catches more duplicates and also more false pairs, and more rows per band make the gate stricter. Because LSH only proposes candidates, a careful pipeline checks each one with
+exact Jaccard before removing anything, and one that skips the check deletes
+distinct documents that merely landed in a bucket together.
 
 ```{figure}
 //| figure: lsh-banding
@@ -209,17 +127,13 @@ rule before forming duplicate clusters.
 //| fig-cap: "LSH banding on 300 illustrative document pairs. The curve is $P_{\mathrm{candidate}}(s)=1-(1-s^r)^b$ for the chosen $b$ bands of $r$ rows. Each dot is one pair at its true Jaccard similarity $s$, drawn uniformly from a fixed seed; its signature rows agree independently with probability $s$, the idealization behind the equation, and the pair sits in the upper strip when at least one band matched. Pairs with $s\geq\tau$ count as duplicates, so filled orange dots are false positives and hollow blue dots are false negatives; the shading marks the probability of each error at each similarity. The presets are the FineWeb setting and the two settings of Lee et al., which RefinedWeb reuses [@penedo2024fineweb; @lee2022deduplicating; @penedo2023refinedweb]. The grid shows the bands of the selected pair."
 ```
 
-The cell below runs MinHash on two near-duplicate paragraphs, the second an
-edited copy of the first. It shingles each into word 3-grams, replaces each
-permutation $\pi_i$ with the hash $(c_1x+c_0)\bmod p$ that common
-implementations use in its place, and draws 200 signatures at each length $m$.
-It checks the two equations above: the estimates center on the exact $J$, and
-their spread follows $\sqrt{J(1-J)/m}$ within 25% at every $m$, so the hashed
-stand-in behaves like ideal permutations here. The histogram compares the
-estimates at $m=32$ with the binomial distribution that the equations imply.
-Set `w = 5` and $J$ drops from 0.70 to 0.56 for the same three edits, because
-each changed word now breaks five shingles instead of three: the shingle width,
-not the estimator, decides what counts as similar.
+The cell below runs MinHash on two paragraphs, the second an edited copy of the
+first, with word 3-grams as shingles and the hash $(c_1x+c_0)\bmod p$ standing
+in for each permutation, as common implementations do. It draws 200 signatures at each length $m$ and asserts that they center on the
+exact $J$ with spread within 25 percent of $\sqrt{J(1-J)/m}$. Set `w = 5` and
+$J$ drops from 0.70 to 0.56 for the same three edits, because each changed word
+now breaks five shingles instead of three: the shingle width decides what counts
+as similar.
 
 :::: {.runnable}
 ```python
@@ -280,271 +194,204 @@ print(f"{len(S_a)} and {len(S_b)} shingles, true J = {J:.3f}")
 ```
 ::::
 
-@fig-data-curation-1 separates the all-pairs baseline from one favorable indexed
-case and from the same index with one degenerate bucket. The terms in its bound are signature construction, which costs $O(nm)$,
-and the $K$ candidate pairs emitted by the index, giving roughly $O(nm+K)$ work.
-It is close to linear only when candidates per document stay bounded. In a degenerate
-bucket, $K$ can still approach $n(n-1)/2$.
+@fig-data-curation-1 shows what the index saves. Signatures cost $O(nm)$ and
+the index emits $K$ candidate pairs, so the work is about $O(nm+K)$, near linear
+until one degenerate bucket, such as a template shared by a large site, pushes
+$K$ toward $n(n-1)/2$.
 
-![Schematic comparison of fuzzy-dedup work on log axes. All-pairs comparison grows as n(n − 1)/2. The solid line is an index that emits eight candidate pairs per document, a favorable operating regime rather than an LSH worst-case guarantee. The dotted line is the same index with one degenerate bucket that holds 1% of the documents: its internal pairs, (0.01n)(0.01n − 1)/2, outnumber the other candidates once n passes about 160,000, and the work grows quadratically again.](/figures/data-curation-1.svg){#fig-data-curation-1}
+![Fuzzy-deduplication work on log axes. All-pairs comparison grows as n(n − 1)/2. The solid line is an index that emits eight candidate pairs per document, a favorable case rather than a guarantee. The dotted line adds one degenerate bucket holding 1% of the documents, whose internal pairs outnumber all other candidates once n passes about 160,000.](/figures/data-curation-1.svg){#fig-data-curation-1}
 
-Duplicate clusters must also be resolved deterministically. Sort records by a
-stable identity, build all verified similarity edges, compute connected
-components, and choose one representative by a pinned policy. Dropping a
-document merely because it collided in an LSH bucket can delete distinct text;
-choosing the first record seen makes the corpus depend on partition order.
+Removal also needs a fixed rule for which copy stays. Verified pairs form a
+graph whose connected components are the duplicate clusters, and a fixed policy
+keeps one record from each, such as the most recent capture. Keeping whichever
+record the job met first would make the corpus depend on how the data happened
+to be partitioned, and a rerun on the same inputs would no longer give the
+corpus a report describes. Components also chain, since A resembles B and B resembles C even if A and C differ, so unusually large clusters are inspected before collapsing. Semantic deduplication, which compares embeddings (vectors that place texts of
+similar meaning close together), also exists, and it imports the embedding
+model's own idea of similarity [@abbas2023semdedup].
 
-## Quality is a measured property
+## What "quality" means
 
-There is no context-free label called “high-quality text.” A filter can favor
-fluent prose while harming code, favor Wikipedia-like language while removing
-conversation, or improve one evaluation while narrowing another domain.
+After extraction and deduplication the corpus still holds spam, generated
+pages, and text nobody wants a model to imitate. Every filter for it calls its
+target quality, and every learned definition so far has measured resemblance to
+a reference someone chose. Inspectable rules such as minimum length and
+repetition limits come first, as in C4 and Llama 3 [@raffel2020t5;
+@grattafiori2024llama], and the scorers below follow.
 
-Two broad tool families are common:
+WebText, built for GPT-2 in 2019, kept pages linked from Reddit posts with at
+least three karma, a sign that readers found a link worth following
+[@radford2019language]. GPT-3 in 2020 turned that choice into a
+classifier, with curated text such as WebText, Wikipedia, and books as positive
+examples and raw Common Crawl as negative ones [@brown2020language]. CCNet
+ranked documents by their perplexity, how predictable a language model trained
+on Wikipedia finds the text, which measures closeness to Wikipedia [@wenzek2020ccnet].
 
-- **Rules** measure length, repetition, symbol ratios, boilerplate patterns,
-  language confidence, or other inspectable features.
-- **Learned scorers** estimate similarity to a reference set or predict a label
-  such as educational value.
+Llama 3 used Llama 2 as the judge: a fastText classifier learned to recognize
+text that Wikipedia would cite, and RoBERTa-based classifiers learned from
+Llama 2's ratings of web pages [@grattafiori2024llama]. FineWeb-Edu made the
+step explicit. Llama 3 70B rated 460,000 pages for educational value from 0 to
+5, a small model learned those ratings, and keeping pages scored 3 or higher
+left 1.3 trillion of FineWeb's 15 trillion tokens and raised accuracy on MMLU,
+a multiple-choice knowledge test, from 33 to 37 percent in fixed-budget
+comparisons [@penedo2024fineweb].
 
-Neither family is inherently high-recall, high-precision, or unbiased until the
-target is defined and checked against reviewed data. CCNet, for example, scores
-documents by their perplexity under a reference language model, a measure of how
-predictable that model finds the text. The score therefore measures similarity
-to CCNet's Wikipedia-derived reference distribution, not an objective property
-called fluency [@wenzek2020ccnet]. Report retention and error rates by relevant
-language, dialect, geography, source, and topic slices. Inspect excluded records
-as well as accepted ones.
+A filter that measures distance to a reference misses whatever the reference lacks: a Wikipedia-like one favors fluent prose and can drop code and conversation. The decisive test is to train on what it keeps, with the raw pool, model, token budget, and evaluations held fixed. DCLM made that test a
+shared benchmark, a 240-trillion-token pool with fixed training recipes
+[@li2024dclm]. Its best filter, a fastText classifier trained to tell
+instruction data and well-rated answers on the forum r/ExplainLikeImFive
+apart from ordinary web text, kept the top tenth of documents, and its authors
+found human judgments of quality of limited value in choosing it. A 7B model trained on 2.6 trillion of its tokens scored 64 percent on
+MMLU, near Llama 3 8B's 66 percent, which took 6.6 times the compute.
 
-The strongest validation is a fixed-budget training ablation. Hold the raw
-pool, tokenizer, model, optimizer, token budget, and evaluation suite constant;
-change one curation decision; then compare loss and downstream slices. FineWeb
-publicly ablated extraction, filtering, and deduplication choices. DataComp-LM
-later provided a 240-trillion-token raw pool and standardized model training to
-compare data recipes, finding model-based filtering important in its baseline
-setting [@penedo2024fineweb; @li2024dclm]. These are controlled results, not
-universal rankings of datasets.
-
-@fig-data-curation-2 shows the intended mechanism as a thought experiment. A
-curated stream helps only if it yields more useful signal for the target
-distribution per token consumed. Filtering that removes useful coverage can
-move the curve the other way.
-
-![Conceptual useful-token tradeoff. Under the illustrated assumption, a curated stream provides more relevant, non-redundant signal per sampled token than an unfiltered stream. The curves are not measured loss and are not a universal ordering of corpora.](/figures/data-curation-2.svg){#fig-data-curation-2}
+A cheaper test ranks a data source without a full run. Meta took an 8B model
+halfway through training and finished it on 40 billion tokens, 30 percent of
+them from the source under test, lowering the learning rate to zero
+(annealing), so the late phase shows what the source adds
+[@grattafiori2024llama]. @sec-mid-training covers such late phases.
 
 ::: {.callout-important}
 ## What's contested
 
-Scale and quality are not opposing camps. FineWeb is both large and heavily
-filtered; FineWeb-Edu is a learned-filtered subset of crawled text, not a fully
-generated corpus. RefinedWeb showed that filtered web-only data could outperform
-several public mixed corpora in its experiments, while Dolma prioritized
-documented source diversity [@penedo2023refinedweb; @soldaini2024dolma].
-The open question is which acquisition pool, retention policy, mixture, and
-schedule work for a stated model, budget, and evaluation target.
+How hard to filter is unsettled. The case for filtering hard is the benchmark
+record: DCLM's classifier and FineWeb-Edu gained most on knowledge and
+reasoning tests, and RefinedWeb showed that filtered web text alone could
+outperform curated mixed corpora [@li2024dclm; @penedo2024fineweb;
+@penedo2023refinedweb]. The case for restraint comes partly from the same
+papers. FineWeb's authors set their threshold as a trade-off against benchmarks
+such as HellaSwag, and found that the educational classifier down-sampled
+business, law, and entertainment [@penedo2024fineweb]. Other filters' measured losses fall on
+minority groups [@dodge2021documenting] and lower-resource languages
+[@kreutzer2022quality]. Each result holds for its own model, budget, and
+benchmarks.
 :::
 
-## Turn retained sources into sampled tokens
+## How often each source is read
 
-Suppose the retained corpus has $K$ sources. Each static mixture defines
+Filtering leaves sources of very different sizes, so the mix decides how much
+of the run each one gets. Llama 3's shares were set after a topic classifier had
+cut categories the web over-represents, such as arts and entertainment
+[@grattafiori2024llama]. But a share of the tokens read does not say how often
+each token was read.
 
-$$
-P_{\mathrm{train}}(x)=\sum_{k=1}^{K}w_kP_k(x),
-\qquad
-w_k\geq 0,
-\qquad
-\sum_{k=1}^{K}w_k=1.
-$$
-
-The symbols mean the following: $P_{\mathrm{train}}(x)$ is the probability of
-sampling token sequence $x$ for training; $P_k(x)$ is the sampling distribution
-within source $k$; $w_k$ is
-that source's mixture weight; and $K$ is the number of sources. With a total
-budget of $D$ sampled tokens, source $k$ contributes an expected
-$D_k=w_kD$ tokens.
-
-If source $k$ contains $U_k$ retained token instances, the following formula
-defines its expected effective epochs:
+Suppose a run reads $D$ tokens in all and gives source $k$ the weight $w_k$,
+its share of the draws. If the source holds $U_k$ unique tokens after
+filtering, the run passes over it
 
 $$
-e_k=\frac{D_k}{U_k}=\frac{w_kD}{U_k}.
+R_k=\frac{w_kD}{U_k}
 $$
 
-The terms mean the following: $e_k$ is the expected number of full passes over
-source $k$; $D_k$ is its sampled-token allocation; and $U_k$ is its unique
-retained-token count. This
-quantity exposes accidental oversampling that a table of mixture percentages
-can hide.
+times, the epoch count of @sec-scaling-laws taken one source at a time. A
+weight sets $R_k$ only together with the source's size, so a table of
+percentages can hide a source read ten times over. A dry run of the sampler
+that prints each source's realized $R_k$ catches this before the full run.
 
-Weights can come from expert judgment or compute-matched proxy experiments.
-DoReMi first trains a small reference model on initial domain weights, then
-trains a same-size proxy with group distributionally robust optimization, which
-shifts weight toward the domains where the proxy's loss most exceeds the
-reference model's (the per-domain excess loss). It averages the evolving weights
-and uses them to resample data for a larger model [@xie2023doremi]. The reported
-transfer from a 280M proxy to an 8B model is evidence from that experiment; it
-is not guaranteed to hold across tokenizers, domain definitions, model families,
-or scales.
+GPT-3 set its weights by judgment and published both sides. Filtered Common
+Crawl held 410 billion tokens and received 60 percent of a 300-billion-token
+run, so $R=0.6\times300/410\approx0.44$ and more than half of it was never read,
+while Wikipedia, with 3 percent of the draws, was read 3.4 times in the
+paper's table, which uses unrounded weights. The authors accepted a little overfitting for higher-quality data
+[@brown2020language]. Meta
+published shares without sizes, so Llama 3's epochs cannot be computed. Suppose, with a made-up size, that its mathematics and reasoning text held a trillion unique tokens. A quarter of 15.6 trillion is 3.9 trillion, about four passes, the edge of the range where @sec-scaling-laws found repeated text still helps.
 
-A static mixture holds each $w_k$ fixed. A curriculum uses time-dependent weights
-$w_k(t)$ or changes example ordering as training progresses. Late up-weighting
-of a high-quality or domain-specific slice is one form of curriculum, often
-called data annealing or a cool-down mixture when paired with the final
-learning-rate phase. Its interaction with the training schedule is
-covered in @sec-mid-training.
+Weights have since moved to measurement. DoReMi trains a small reference model on the initial weights, then a proxy of
+the same size that shifts weight toward the domains where its loss most exceeds
+the reference's, and weights found with a 280M proxy trained an 8B model faster [@xie2023doremi]. Meta trained small models on candidate mixes and
+predicted a large model's results from them [@grattafiori2024llama]. Data mixing
+laws and RegMix fit a function from mixture weights to performance over many
+small runs, and RegMix matched DoReMi with a tenth of its compute
+[@ye2025mixinglaws; @liu2025regmix]. Each assumes that a mix good for a small model is good for a large one.
 
-## Treat synthetic data as a derived source
+A mix can also change during the run, as in the annealing above, and
+@sec-orchestration-data-infra covers how a sampler draws by weight.
 
-Synthetic data can rephrase existing text, generate textbook-style examples,
-distill a stronger model by training on its outputs, or create verified
-exercises. TinyStories showed that
-a narrow synthetic story distribution could teach coherent English to models
-below ten million parameters [@eldan2023tinystories]. The phi-1 experiments
-reported strong code-generation results from a 1.3B model trained on a curated
-mixture containing synthetic textbook and exercise data
-[@gunasekar2023textbooks]. WRAP mixed real C4 text with model-generated
-rephrasings and improved efficiency in its tested setting [@maini2024rephrasing].
+## Synthetic text
 
-These results do not make generated tokens automatically cheap, factual, novel,
-or useful. Generation consumes inference compute; verification adds cost; and a
-generator can reproduce benchmark content, source errors, or a narrow style.
-Recursive replacement of original data by outputs from successive model
-generations is the high-risk collapse setting studied by Shumailov et al.;
-synthetic augmentation with preserved original data is a different regime
-[@shumailov2024collapse].
+Some kinds of text run short however they are weighted, and a model can write
+more. TinyStories showed that generated stories could teach coherent English to
+models below ten million parameters [@eldan2023tinystories]. The 1.3B code model
+phi-1 trained on filtered code plus generated textbooks
+[@gunasekar2023textbooks]. WRAP mixed real C4 text with model rephrasings of it
+and trained more efficiently [@maini2024rephrasing], and
+BeyondWeb's targeted rephrasing beat the open generated corpus Cosmopedia by up to 5.1 points across 14
+benchmarks, by its authors' account [@datology2025beyondweb].
 
-Every generated record should retain its parent source IDs, generator provider
-and checkpoint, prompt or template version, decoding settings, timestamp,
-verifier result, and applicable usage terms. Evaluate factual fidelity,
-diversity, source coverage, contamination, and downstream performance before
-assigning a synthetic mixture weight.
+Generated text is a derived source with costs of its own. Writing it and
+checking it spend inference compute, and a generator can copy benchmark items,
+repeat its errors, or narrow the corpus. A source therefore earns a weight only
+after its fidelity, diversity, and contamination are measured. Training each
+generation on the last one's output, with no original data kept, loses the tails
+of the original distribution [@shumailov2024collapse], a failure
+@sec-synthetic-data examines. A generated record therefore keeps its parents,
+the documents it rewrote, the generator's checkpoint, and the prompt, so that a
+removal or a contamination check can follow it back. A generated reasoning trace
+also keeps the versions of the checkers that graded it, so it can be graded
+again. It also carries a flag that keeps failed traces out of supervised
+fine-tuning data, where they would be imitated.
 
-## Decontamination protects an evaluation claim
+## Is the test in the corpus?
 
-Deduplication asks whether training records repeat one another. Decontamination
-asks whether training data contains protected evaluation material. The second
-question needs a frozen registry of benchmark versions before curation begins.
+Deduplication asks whether training records repeat one another.
+@gls-decontamination asks whether they repeat the evaluation. Benchmarks are
+published on the web, so a crawl contains them, and a model that has read a
+test item can score on it without the ability the test measures. The check
+needs the items before the corpus is built, so the evaluation team hands the data
+team a frozen list of benchmark versions.
 
-Whole-document Jaccard is a poor detector when a short benchmark item is copied
-into a long page. For evaluation item $e$ and training document $d$, the
-following formula defines an evaluation-side $n$-gram containment score:
+Whole-document Jaccard misses a short question copied into a long page, so the
+match is one-sided. For an evaluation item $e$ and a training document $d$, the
+containment
 
 $$
-C_n(e,d)=\frac{|G_n(e)\cap G_n(d)|}{|G_n(e)|}.
+C_n(e,d)=\frac{|G_n(e)\cap G_n(d)|}{|G_n(e)|}
 $$
 
-The symbols mean the following: $G_n(z)$ is the set of normalized token
-$n$-grams in text $z$; $n$ is the chosen sequence length; $C_n(e,d)$ is the
-fraction of the evaluation item's
-$n$-grams found in the training document. A policy may flag a pair when
-$C_n(e,d)\geq\tau$, where $\tau$ is a benchmark-specific threshold. The
-normalization, $n$, common-gram suppression, retrieval method, threshold, and
-adjudication rule all belong in the report.
+is the share of the item's $n$-grams $G_n(e)$, runs of $n$ consecutive
+normalized tokens, that also occur in $d$, a measure Broder defined alongside
+resemblance [@broder1997resemblance]. A pair is flagged when $C_n$ reaches a threshold set per benchmark. A small $n$ flags common phrases and a large one misses an edited copy, so $n$ is 8 for Meta's check below and 13 for GPT-3's [@grattafiori2024llama; @brown2020language].
 
-Lexical matching misses leakage that changes the wording. Paraphrases,
-translations, code rewrites, and synthetic restatements can preserve the answer
-while sharing few surface strings. Yang et al. demonstrated such evasions and
-found overlap in synthetic datasets [@yang2023rethinking]. Semantic or
-model-assisted review can increase coverage, but it introduces its own errors. A
-decontamination report proves what was checked and removed; it cannot prove that
-no leakage exists.
+Meta measured contamination after training: an item counted as contaminated when enough of its tokens lay inside 8-grams found anywhere in the pretraining corpus. The estimated gain is the gap between the model's score on the clean items and on the whole benchmark. By this rule 85 percent of
+HellaSwag was contaminated, with an estimated gain of 15 points for the 8B,
+while Natural Questions was 52 percent contaminated with a gain under 2 points
+[@grattafiori2024llama]. A flag shows overlap, and the score gap estimates whether it helped, though the clean items
+may be an easier or harder subset.
+
+Lexical matching misses leakage that changes the wording: paraphrased or
+translated test items pass n-gram and embedding checks, and Yang et al. found
+such items in synthetic training sets [@yang2023rethinking]. A model-based check catches more but deletes legitimate items by mistake, so a decontamination report states what was
+checked and removed and cannot show that nothing leaked.
 
 ::: {.callout-tip}
-## Constraint arrow
+## Lower-layer constraint
 
-Evaluation constrains data preparation. @sec-benchmarks must supply protected
-item versions and registry digests before the final corpus build. The data and
-evaluation teams jointly specify matching and adjudication rules. Confirmed
-matches are removed or quarantined before training; after training, suspect
-evaluation items can only be excluded and disclosed, not retroactively removed
-from the model.
+The corpus fixes, before training, what any later benchmark score can mean, so
+@sec-benchmarks has to hand its protected items to the data team before the
+corpus is final. After training, an overlap can be measured and disclosed but
+not removed. GPT-3's authors searched for overlaps to remove them, but a bug
+left some in, the cost ruled out a rerun, and the paper scored each benchmark on
+a clean subset instead
+[@brown2020language].
 :::
 
-The hand-off should contain benchmark and corpus version hashes, detector and
-normalization versions, thresholds, reviewed samples, removal counts by source
-and benchmark, removed token totals, and before-and-after corpus manifests. Use
-opaque record IDs for restricted material rather than copying private data or
-benchmark answers into a broadly visible report.
+## Tracing a record back and forward
 
-## Make every accepted record traceable
+A corpus also answers for what it contains. A dataset's license label is the
+cheapest evidence of the right to train on it, and an unreliable one: an audit
+of more than 1,800 text datasets found license fields unspecified for 70 percent or more
+of datasets on some hosting sites, and platform labels that agreed
+with manual review only 35 to 54 percent of the time [@longpre2023provenance]. @sec-data-rights-economics covers what the law
+allows. One response takes only openly licensed text, as the Common Pile did with 8 terabytes [@kandpal2025commonpile].
 
-Live URLs change, so reproducibility rests on frozen inputs. Freeze raw
-snapshots and accepted shards as immutable, content-addressed objects.
-Rebuilding from those inputs with pinned code should reproduce the recorded
-membership and shard checksums. Re-fetching a live source creates a new corpus
-version.
+Personal information is the other standing risk. Audits of public corpora have found it
+[@elazar2024wimbd], and no detector finds all of it, so a filtered corpus can
+still hold some.
+@sec-privacy-provenance covers what removing it from a trained model takes.
 
-A machine-readable manifest should contain at least:
-
-```yaml
-corpus:
-  id: <stable corpus name>
-  version: <semantic version>
-  owner: <responsible team>
-  intended_uses: [...]
-  excluded_uses: [...]
-source_record:
-  uri_or_revision: <WARC record, URL, or repository commit>
-  retrieved_at: <timestamp>
-  raw_digest: <content hash>
-  origin: <human, model-generated, or unknown>
-  rights_evidence: <license, terms, consent, and dated evidence>
-pipeline:
-  code_commit: <revision>
-  environment_digest: <container and dependency digest>
-  transforms: <models, thresholds, seeds, and configurations>
-  stage_counts: <accepted and rejected counts by reason>
-lineage:
-  parent_record_ids: [...]
-  dedup_cluster_id: <stable cluster>
-  retained_representative: <stable record ID>
-evaluation:
-  registry_digest: <protected benchmark versions>
-  detector_policy: <normalization, matching, thresholds, review>
-output:
-  tokenizer_digest: <pinned tokenizer>
-  shard_digests: [...]
-  sampling_policy: <weights and schedule>
-  consumed_by_runs: [...]
-  tombstones: <removals and affected descendants>
-```
-
-The public datasheet can summarize purpose, sources, transforms, known
-limitations, and slice statistics. Sensitive raw records, personal information,
-and protected benchmark material remain access-controlled. Dolma illustrates
-the value of publishing both corpus documentation and curation tooling
-[@soldaini2024dolma]; Datasheets for Datasets provides a broader documentation
-framework [@gebru2021datasheets].
-
-## Validate the corpus before the full run
-
-Before a corpus receives a full training budget, it should pass checks at
-several scales:
-
-1. **Stage accounting.** Reconcile document, byte, and token counts before and
-   after every transform. Investigate unexpected retention jumps.
-2. **Reviewed samples.** Sample accepted and rejected records by source,
-   language, score band, and policy reason. Estimate errors with uncertainty.
-3. **Distribution comparisons.** Measure which domains, languages, hosts,
-   licenses, and document types each stage adds or removes.
-4. **Duplicate audits.** Report exact, span, and fuzzy cluster distributions,
-   including the largest clusters and representative policy.
-5. **Contamination audits.** Run the frozen registry against every path into the
-   corpus, including synthetic and imported datasets.
-6. **Sampler tests.** Generate a dry-run stream and verify realized weights,
-   effective epochs, ordering, packing, and shard balance.
-7. **Compute-matched ablations.** Train small models with one data decision
-   changed at a time, then compare held-out loss and target slices.
-8. **Replay and removal.** Trace sampled records backward to sources and a
-   source forward to all descendants and consuming runs.
-
-Before committing the full run, record the acquisition snapshots, policy basis,
-retained membership, filter audits, mixture weights, schedule, effective epochs,
-decontamination limitations, tokenizer version, and output shard hashes. That
-record makes the learned distribution inspectable and gives later evaluation a
-defensible account of what the model could have seen. @sec-training-stack
-carries this record into a working stack, as a data manifest that the training
-job reads by digest, next to the open pipelines that produce the shards.
+Both risks return as a request to take something out, because a publisher
+withdraws permission or a person asks to be deleted. The removal has to reach
+every derived copy, from extracted text to tokenized shard and any rephrasing a
+generator made, and every run that read them. So each record carries a stable identifier from capture to shard, and each run records which shards it read. @sec-training-stack covers the manifest that carries this into a training job, and a datasheet reports it to outside readers [@gebru2021datasheets]. What a model could have seen is then the set of records in the shards its run read, at the rates its mix gave them.
 
 ## Further reading
 
