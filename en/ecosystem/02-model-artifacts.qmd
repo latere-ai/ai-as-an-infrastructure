@@ -1,134 +1,81 @@
 # The Model as an Artifact: Formats, Distribution, and the Supply Chain {#sec-model-artifacts}
 
-A deployable model is a versioned bundle, not a filename. @sec-model-landscape
-defined the release contract that determines whether a team is permitted to use
-a model and able to use it. This chapter follows the downloadable path after that decision. A loader
-may need weight shards, a shard index, architecture configuration, a tokenizer,
-a chat template, generation defaults, adapters, native libraries, and sometimes
-custom code. If any one of those inputs drifts, the deployed behavior can drift
-even when the main weight file keeps the same name.
+The help-desk company of this part sorts incoming tickets with a small
+self-hosted model. Suppose the team picks an open-weight model with 8 billion
+parameters as the base for it, so its weights take 16 GB in BF16, two bytes per
+parameter. Getting it into production looks like one command: download the
+repository, point the serving engine at it. Depending on the format and loader,
+that command can run a stranger's program, and it trusts whatever bytes arrive
+under a name. This chapter follows the
+download through the places where it can break, one at a time, and asks what
+each check proves and what it leaves open.
 
-The artifact therefore needs two kinds of control. Software supply-chain
-controls establish which bytes were selected, how they arrived, and how they
-were transformed. Model evaluation addresses what the resulting system does.
-A digest cannot find a backdoor trained into the weights, and an evaluation
-cannot detect a changed file that was never tested. The deployment record needs
-both.
+@sec-model-landscape settled whether the team may use the model. Three
+questions remain. Are the files it fetches the ones it reviewed? Can loading them
+run code? Is the behavior they encode the one it expects? Pinning and digests
+answer the first, the choice of format and loader the second, and evaluation the
+third. A digest cannot find a backdoor
+trained into the weights, and an evaluation cannot detect a changed file that was
+never tested, so the deployment record needs both.
 
-## A model arrives as a bundle
+## What the download contains
 
-The required files depend on the runtime, but their roles are predictable:
+The weights are not the whole release. Next to the shards sit a shard index that
+maps tensor names to files, an architecture configuration, a tokenizer, a chat
+template that turns a ticket into model input, and sometimes adapters or custom
+code imported from the repository. If any one of these drifts, the triage model
+sorts tickets differently even though the main weight file keeps its name.
 
-- weight files, possibly split into shards, plus the shard index that maps
-  tensor names to files;
-- architecture configuration, tensor naming conventions, and numerical type
-  information;
-- tokenizer vocabulary, normalization rules, special-token assignments, and
-  any preprocessor configuration;
-- chat template and generation defaults that turn an application message into
-  model input and control decoding;
-- adapters, quantization metadata, projection sidecars (separate weight files,
-  such as a multimodal projector that maps image features into the language
-  model's input space), or other components applied to the base weights;
-- loader or modeling code, including any custom code imported from the release
-  repository;
-- documentation and policy artifacts such as the license, model card (a
-  document of the model's intended uses and limitations), signature,
-  provenance attestation, and bill of materials.
-
-Not every release contains every role. The manifest should say which roles this
-runtime requires and identify each supplied file. Here, a bundle under review is
-represented as
-
-$$
-B = \left(v, M, F\right), \qquad
-M = \{d_i\}_{i=1}^{n}, \qquad
-d_i = (p_i, r_i, m_i, s_i, h_i), \qquad
-h_i = \operatorname{SHA256}(b_i).
-$$
-
-An integrity gate can then be written as
-
-$$
-\operatorname{accept}(B) =
-\operatorname{pinned}(v)
-\;\land\;
-\operatorname{paths}(F)=\{p_i\}_{i=1}^{n}
-\;\land\;
-\bigwedge_{i=1}^{n}
-\left[
-  \operatorname{safe}(p_i)
-  \land |b_i|=s_i
-  \land \operatorname{SHA256}(b_i)=h_i
-\right].
-$$
-
-In this formula, every descriptor binds one path and role to the bytes the
-reviewer expects:
-
-```text
-where:
-  B          : the bundle under review
-  v          : the exact release revision
-  M          : the canonical manifest for the bundle
-  F          : the set of downloaded files
-  n          : the number of descriptors in M
-  i          : one descriptor index from 1 through n
-  d_i        : the descriptor for file i
-  p_i        : its normalized relative path
-  r_i        : its artifact role, such as weights, tokenizer, or config
-  m_i        : its media type or serialization format
-  s_i        : its expected size in bytes
-  h_i        : its expected cryptographic digest
-  b_i        : the downloaded bytes at path p_i
-  SHA256     : the SHA-256 cryptographic hash function
-  pinned(v)  : true only when v is immutable and fully resolved
-  paths(F)   : the set of paths present in the downloaded bundle
-  safe(p_i)  : true only for a normalized relative path with no traversal
-  |b_i|      : the byte length of b_i
-  land       : logical AND; every condition must hold
-  bigwedge   : logical AND across all n descriptors
-```
-
-The exact path-set check is intentional. A digest for the weights does not
-authorize an unlisted `modeling_custom.py`, and a partial snapshot is not a
-complete bundle. A production manifest also records its schema version and is
-serialized canonically before its root digest is computed or its signature is
-created. This gate proves only that the selected files match the canonical
-manifest. Authentication and behavioral acceptance come later.
+So the team writes down a manifest: the exact release, then one line per file
+with its path, role, size, and SHA-256 digest. The check this chapter calls
+accept(B) takes a downloaded bundle B and a manifest. It passes the bundle only
+when the release is pinned, the files present are exactly the files listed,
+every path stays inside the target directory, and every size and digest matches.
+The exact set matters. A digest for the weights
+does not authorize an unlisted `modeling_custom.py`, and a half-finished
+download is not a bundle. The check proves that the files match the manifest and
+nothing more. Who wrote the manifest, and whether the model is any good, come
+later. The manifest is serialized canonically before a digest or signature is
+computed, since two serializations of one manifest would otherwise differ.
 
 ## Loading is a security boundary
 
-Python pickle, the standard library's binary format for serializing objects,
-stores a program that rebuilds each object. During unpickling, its instructions
-can import globals and invoke callables. Python therefore warns never to
-unpickle data from an untrusted source [@python2024pickle]. PyTorch checkpoints
-need a more precise description than “pickle files.” Since PyTorch 1.6,
-`torch.save` normally writes an uncompressed ZIP64 archive whose `data.pkl`
+Suppose the base model's repository offers its weights as a PyTorch checkpoint
+in a `.bin` file. Python pickle, the standard library's binary format for
+serializing objects, stores a program that rebuilds each object. Its
+instructions can import any module and call any function, so a file whose
+rebuild step calls `os.system` runs a shell command the moment it is loaded.
+Python therefore warns never to unpickle data from an untrusted source
+[@python2024pickle].
+Trail of Bits made the consequence concrete for machine learning in 2021. Its
+Fickling tool analyzes pickle files, and the accompanying post injected code into
+an existing PyTorch model and states that there is no guaranteed way to load an untrusted pickle safely
+[@trailofbits2021dill].
+
+Since PyTorch 1.6, `torch.save` normally writes a ZIP64 archive whose `data.pkl`
 describes the object graph while tensor storages occupy separate files
 [@pytorch2026serialization]. Unrestricted `torch.load(..., weights_only=False)`
-can still follow attacker-selected pickle reconstruction instructions.
+can still follow attacker-selected instructions. Starting with PyTorch 2.6,
+`torch.load` defaults to `weights_only=True`, a restricted unpickler that accepts
+plain tensor state dictionaries without dynamic imports. That narrows the
+surface, but the documentation still warns against untrusted input, since denial
+of service and memory-corruption paths remain possible
+[@pytorch2026serialization]. Setting `weights_only=False` or adding custom
+globals widens the boundary again.
 
-The current default is safer than the historical one. Starting with PyTorch
-2.6, `torch.load` uses `weights_only=True` when the caller does not provide a
-custom pickle module. The restricted unpickler supports plain tensor state
-dictionaries and a limited set of primitive types without dynamic imports. It
-narrows the code-execution surface, but the PyTorch documentation still warns
-against untrusted input: `weights_only=True` does not prevent denial of service,
-and the documentation notes possible memory-corruption paths in the loader or
-downstream tensor handling [@pytorch2026serialization]. Setting
-`weights_only=False` or adding custom globals widens the boundary again.
-
-Safetensors, a file format designed to store only tensors, changes the payload
-semantics. Its file begins with an eight-byte header length, followed by a JSON
-header containing tensor names, dtypes (numeric element types), shapes, and byte
-offsets, then the raw tensor bytes. It carries tensor metadata and bytes, not
-executable reconstruction instructions [@safetensors2026format]. A 2023 external
-audit found no critical arbitrary-code execution path in the reviewed
-implementation after reported validation and parser issues were fixed, while
-stressing that the time-bounded review was not proof of absence
-[@huggingface2023safetensors]. The format removes intentional callable dispatch;
-implementation defects and surrounding loaders remain separate trust boundaries.
+Safetensors, a file format designed to store only tensors, removes the program
+from the file. The project's stated aim is to remove the need to use pickle on
+PyTorch [@safetensors2026readme]. A file begins with an eight-byte header
+length, followed by a JSON header with tensor names, dtypes (numeric element
+types), shapes, and byte offsets, then the raw tensor bytes. It carries tensor
+metadata and bytes, not reconstruction instructions
+[@safetensors2026format]. A 2023 external audit found no
+high-severity issue in the format and loader. Its one arbitrary-code-execution
+finding was in the script that converts pickle files, which was fixed with a
+warning, and the report says its findings are not a comprehensive list
+[@huggingface2023safetensors]. The loader cannot be told to call
+functions, so the remaining risk is parser bugs. Implementation defects and surrounding loaders
+remain separate trust boundaries.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -143,91 +90,92 @@ implementation defects and surrounding loaders remain separate trust boundaries.
 :::
 
 Conversion crosses the same boundary. Converting an untrusted pickle to
-safetensors first requires reading the pickle, so the conversion step can
-execute the payload it is meant to remove. Run such conversions in a disposable
-sandbox with no credentials or network, read-only source files, a fresh output
-directory, and resource limits. A safetensors weight file also does not make the
-rest of a repository safe. In Transformers, `trust_remote_code=True` explicitly
-loads custom modeling code; the official guidance recommends reviewing that
-code and pinning a full commit hash [@huggingface2026customcode].
+safetensors first requires reading the pickle, so a conversion that uses an
+unrestricted loader can execute the payload it is meant to remove. If the team must convert, it does so
+in a disposable sandbox with no credentials or network, read-only source files,
+a fresh output directory, and resource limits. A safetensors weight file also
+does not make the rest of the repository safe. In Transformers,
+`trust_remote_code=True` loads custom modeling code from the repository, and the
+official guidance advises care and loading from a specific commit revision
+[@huggingface2026customcode].
 
-Other formats make different tradeoffs. GGUF, the file format of the GGML tensor
-library, is designed for fast loading by GGML-based executors and stores
-extensible metadata, tensor descriptors, and aligned tensor bytes. Per-tensor
-types support quantized encodings. Although self-contained deployment is a
-design goal, current GGUF releases may be sharded or accompanied by sidecars, so
-the manifest still matters [@ggml2023gguf]. ONNX, an interchange format for
-moving models between frameworks, represents a versioned computation graph,
-operators, types, functions, and tensor initializers rather than weights alone;
-large tensors can live in external data files [@onnx2026ir]. A graph conformance
-check covers only the specification; a parser or native operator runtime is
-still code exposed to attacker-controlled sizes, shapes, and metadata.
+Other formats make different trades. GGUF, the file format of the GGML tensor
+library, stores metadata, tensor descriptors, and aligned tensor bytes for fast
+loading. It is a container, and each tensor may use a different quantization
+type, meaning a different way of storing weights in fewer bits. Releases may still be sharded or come with sidecars, so the manifest
+matters [@ggml2023gguf]. ONNX, an interchange format for moving models between
+frameworks, stores a versioned computation graph with operators, not weights
+alone, and large tensors can live in external files [@onnx2026ir]. A graph that
+meets the specification still reaches a parser or native operator runtime, which
+is code exposed to attacker-controlled sizes and shapes.
 
-A format can therefore be classified by what its payload can express:
-unrestricted object reconstruction, restricted reconstruction, tensor-only
-data, or an executable graph. A review then covers the exact parser, operator
-libraries, companion files, and resource limits used in production.
+A format is thus best classified by what its payload can express: unrestricted
+object reconstruction, restricted reconstruction, tensor-only data, or an
+executable graph. The review covers the parser and operator libraries that
+production actually uses.
 
-Security reports show how findings depend on the exact scanner and loader. In
-2024, JFrog reported around one hundred PyTorch or Keras artifacts whose
-payloads its scanner classified as harmful; one investigated pickle checkpoint
-contained a reverse shell [@jfrog2024malicious]. The report did not establish
-how many were downloaded or executed. ReversingLabs later found two malformed,
-7z-wrapped pickle artifacts that the hub had not flagged. Default `torch.load`
-could not load those repositories, but a benign reproduction showed that an
+Scanners help, but their findings depend on the exact scanner and loader. In 2024
+JFrog reported artifacts that its scanner classified as harmful, among them a
+pickle checkpoint containing a reverse shell, without establishing how many were
+downloaded or executed [@jfrog2024malicious]. ReversingLabs later found two
+malformed, 7z-wrapped pickle artifacts that the hub had not flagged. Default
+`torch.load` could not load them, but a benign reproduction showed that an
 extracted pickle stream can execute an earlier opcode before failing on later
-corruption [@reversinglabs2025nullifai]. These reports demonstrate coverage
-gaps in particular scanners, not the prevalence of compromise.
+corruption [@reversinglabs2025nullifai]. These reports show coverage gaps in
+particular scanners, not how common compromise is.
 
-## Pin the release, then verify every blob
+## A tag moves, a digest does not
 
-A repository name is a discovery handle. A branch or tag is mutable, and a
-human-readable filename can be replaced. A full repository commit names a
-specific snapshot. Hugging Face's download client accepts a branch, tag, pull
-request, or commit as `revision`, and its documentation requires the full
-commit hash when a commit is supplied [@huggingface2026downloads]. Pin the
-repository commit because configuration, tokenizer files, templates, and code
-can change independently of the weights.
+Suppose the team's build script downloads the base model by repository name, and
+a month later a new tokenizer file appears under the same name. Nothing in the
+script changed, and the triage queue now splits some tickets differently. A
+repository name is a discovery handle. A branch or tag is mutable, and a
+filename can be replaced. A full repository commit names a specific snapshot.
+Hugging Face's download client accepts a branch, tag, pull request, or commit as
+`revision`, and its documentation requires the full commit hash when a commit is
+supplied [@huggingface2026downloads]. The team pins the repository commit,
+because configuration, tokenizer files, templates, and code can change
+independently of the weights.
 
 A commit pin and a file digest answer different questions. The commit selects
-repository state while it remains available. It does not authenticate the
-publisher: Git author fields are not identity proof, and commit signing is a
-separate mechanism. A file digest checks the response bytes obtained through a
-cache, mirror, object store, or registry. The consumer should retain both the
-repository commit and the digest of every required blob.
+repository state for as long as it remains available. It does not authenticate
+the publisher: Git author fields are not identity proof, and commit signing is a
+separate mechanism. A file digest checks the bytes that arrived through a cache,
+mirror, object store, or registry. The team keeps both, the commit and the digest
+of every required blob.
 
-Content-addressed distribution makes this relationship explicit. The OCI
-Distribution Specification is content-type agnostic: a manifest references
-blobs through descriptors containing media type, size, and digest. A tag is a
-human-readable pointer, while a manifest digest identifies exact manifest
-bytes [@oci2025distribution]. A model does not have to be distributed through
-OCI to use the same design. Pin a root manifest digest, verify the response
-bytes for every descriptor, and store signatures or attestations as linked
-records. The digest does not guarantee that the registry will retain the
-content, so an approved release also needs an independent cache or mirror for
-rollback and disaster recovery.
+Container registries solved this problem first. In the OCI Distribution
+Specification a manifest references blobs through descriptors with media type,
+size, and digest, a tag is a movable pointer, and a manifest digest identifies
+exact bytes [@oci2025distribution]. A model need not travel through OCI to use
+the design: pin a root manifest digest and verify every descriptor. A digest does
+not guarantee that the registry keeps the content, so an approved release also
+needs an independent copy for rollback.
 
-Shards introduce failure cases that a single checksum does not expose. Verify
-that every shard named by the shard index is present, that no tensor name maps
-to two shards, and that the index itself is in the manifest. A partial download
-or resumed transfer belongs in quarantine until its final size and file digest
-match. Only then should the downloader atomically move it into a shared cache.
-Never let an interrupted file occupy the path of a verified blob.
+Shards add failure cases that one checksum does not expose. Suppose a download of
+four shards stops after the third. A strict loader refuses the incomplete set, but a tool
+that skips missing tensors or does not compare offsets with file sizes will serve
+a model with holes. The team therefore checks that every shard the
+index names is present, that no tensor maps to two shards, and that the index is
+in the manifest. A partial transfer stays under a temporary name until its size
+and digest match, and only then moves atomically into the shared cache.
 
 A strict loader and a digest answer different questions, and the cell below
 measures how far apart they are. It writes three tensors in the safetensors
-layout described earlier and loads them back with a parser that checks
-everything it can check without outside knowledge: the header length, the JSON,
-each dtype, shape, and byte range, and that no byte lies outside a tensor. The
-file's SHA-256 digest becomes the trusted manifest entry. The cell then flips
-one random byte at a time in each region of the file. The parser rejects every
+layout and loads them back with a parser that checks everything it can without
+outside knowledge, while the file's SHA-256 digest serves as the trusted manifest
+entry. The cell then flips one random byte at a time in each region of the
+file. The parser rejects every
 damaged length field and almost every damaged header, but it accepts every
-damaged tensor byte, because any bit pattern is a valid float; only the digest
+damaged tensor byte, because any bit pattern is a valid float. Only the digest
 rejects all of them. That digest must come from an authenticated release process
-or a separately approved record. A manifest computed from whatever arrived would
-match any download, including a tampered one. Add a tensor or enlarge a shape in
-`tensors`: the header grows slowly and the data quickly, so the share of the
-file that format checks can protect shrinks as the model grows.
+or a separately approved record, since a manifest computed from whatever arrived
+would match any download, including a tampered one. Most hub releases carry no
+signature, so a digest the team records at first download pins what it fetched,
+not what the publisher meant to publish, unless a reviewer compared it with the
+publisher's own listing. Add a tensor or enlarge a
+shape in `tensors`: the header grows slowly and the data quickly, so the share of
+the file that format checks can protect shrinks as the model grows.
 
 :::: {.runnable}
 ```python
@@ -295,19 +243,23 @@ ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.3), ncol=2); p
 
 ## Every transformation creates a derived artifact
 
-A server often loads a transformed copy of the downloaded bundle. A deployment
-pipeline may convert tensor names, cast dtypes, change sharding, quantize
-weights, merge an adapter, add a projection sidecar, or compile a graph for one
-accelerator. Each operation creates a derived artifact. It must receive a new
-manifest and a new digest rather than inheriting the identity or signature of
-its parent.
+The team will not serve the 16 GB BF16 files. It quantizes the model, which
+stores weights in lower-precision numeric encodings, to fit its GPUs, and merges
+in an adapter, a small set of extra weights from its own fine-tune on tickets. Each such operation, like a
+change of dtype or sharding, creates a derived artifact. It needs its own
+manifest and digest and cannot inherit its parent's identity or signature,
+because the bytes are different bytes. It also carries its parent's license
+terms, which the lineage record keeps.
 
-Quantization, which stores weights in lower-precision numeric encodings, makes
-this rule easy to see. GGUF is a container with per-tensor encoding types; it is
-not itself a quantization algorithm. Two tools can start from the same source
+Quantization makes the rule easy to see. Two tools can start from the same source
 digest and produce different bytes because they choose different schemes,
 calibration data, kernels, rounding behavior, or metadata. Even when two outputs
 behave similarly, they are not the same artifact.
+
+The figure below derives six children from one synthetic parent by quantizing,
+merging an adapter, and similar steps. Its dot is the change in the child's
+output against the parent, and the gate accept(B) compares a child's files with
+a manifest, first the parent's and then its own.
 
 ```{figure}
 //| figure: artifact-lineage
@@ -315,31 +267,21 @@ behave similarly, they are not the same artifact.
 //| fig-cap: "A synthetic parent bundle and six bundles derived from it. Every digest, size, and error is computed from seeded synthetic weights, not taken from a released model. Each child has its own manifest and weight digest; only the tokenizer, whose bytes do not change, keeps its digest. The dot is the child's output error on 256 held-out inputs against its reference, on a log scale: the parent, or for the merge the parent with the adapter applied unmerged. The dashed line is the acceptance threshold $\tau$, which the chapter leaves to the deployment; its value here is illustrative. The two round-to-nearest children hold identical tensors and error but record different converter releases in their headers, so their digests differ. Choosing a child fills its lineage record, including the gate $\operatorname{accept}(B)$ checked against the parent's manifest, which rejects it, and against its own, which verifies it."
 ```
 
-The lineage record for a conversion, quantization, or adapter merge should
-include:
+The lineage record lets a later reader say how a child came to be: the parent's
+digests, the tool version, parameters, and calibration inputs, the child's new
+digest, and its evaluation against the parent. If the transformation is
+nondeterministic, the record names the source of nondeterminism and does not
+claim the output can be rebuilt bit for bit. The new evaluation is mandatory,
+because conversion can keep the file valid while changing numerical behavior,
+tokenizer compatibility, or memory use.
 
-- source repository revision and every source digest;
-- transformation tool version and source revision plus binary, package, or
-  container digest;
-- command, transformation parameters, calibration inputs, runtime versions,
-  and actor;
-- output tensor schema, new manifest, and new digest;
-- evaluation results compared with the parent and the deployment threshold;
-- inherited license obligations and the internal reviewer who approved the
-  derived release.
+## What a digest, a signature, and a bill of materials each prove
 
-If the transformation is nondeterministic, record the source of nondeterminism
-rather than claiming that the output can be rebuilt bit for bit. The lineage can
-still explain which inputs and procedure produced the child. A new evaluation
-is mandatory because conversion can preserve file validity while changing
-numerical behavior, tokenizer compatibility, memory use, or kernel support.
-
-## Integrity, provenance, inventory, and behavior are different claims
-
-Each kind of supply-chain evidence supports one narrow claim. The table pairs
-each claim with the evidence that can support it and with what that evidence
-leaves unproven. Its inventory row names the ML-BOM, a machine-learning bill of
-materials that lists the models, datasets, and dependencies a release declares.
+Suppose the team wants a reviewer to accept the quantized triage model without
+redoing its work. Each kind of supply-chain evidence supports one narrow claim,
+and the table pairs each with what it leaves unproven. Its inventory row names
+the ML-BOM, a machine-learning bill of materials that lists the models, datasets,
+and dependencies a release declares.
 
 | Claim | Evidence that can support it | What the evidence does not prove |
 |---|---|---|
@@ -349,132 +291,119 @@ materials that lists the models, datasets, and dependencies a release declares.
 | Inventory | ML-BOM, manifest, and model card | That every declared item is accurate, available, licensed, or actually used |
 | Behavior | Evaluation of the exact bundle and runtime under stated conditions | Untested inputs, unknown triggers, or future deployment drift |
 
-OpenSSF Model Signing (OMS) signs a detached manifest of file paths and digests.
-It can use keys, certificate chains, or Sigstore keyless signing. Verification
-checks the signature under the consumer's trust policy and recomputes the model
-files' hashes [@openssf2025modelsigning]. When Sigstore is used, a verifier can
-also check transparency-log inclusion and a signer can monitor unexpected use
-of its identity. Log inclusion makes a signing event discoverable; it does not
-make credential misuse or a false claim impossible.
+The practical tools come from software supply-chain work. OpenSSF Model Signing
+(OMS) signs a detached manifest of file paths and digests. It can use keys,
+certificate chains, or Sigstore keyless signing, which uses a short-lived certificate tied to a
+login with an identity provider. Verification checks the
+signature, and the consumer still needs a trust policy that says which signers
+to accept [@openssf2025modelsigning]. With Sigstore, a verifier can also check
+transparency-log inclusion. That makes a signing event discoverable, but it does
+not make credential misuse or a false claim impossible.
 
-An in-toto statement binds a typed predicate to subject artifact digests. SLSA
-1.2 build provenance is one such predicate: it can record the builder platform,
-build type, parameters, resolved dependencies, and run details
-[@slsa2026provenance]. Applying it to model training or conversion requires a
-training-specific build type that intentionally records code, data, base-model
-digests, and hyperparameters. An authenticated attestation remains a claim. The
-verifier must compare the builder identity, source, build type, and parameters
-with preconfigured expectations. If provenance references hardware evidence,
-the verifier must separately validate the attestation chain and measurement
-policy described in @sec-confidential-inference.
+An in-toto statement is a signed record that binds a typed predicate, the kind
+of claim being made, to the digests of the artifacts it is about. SLSA build
+provenance is one such predicate, recording which builder produced an artifact
+from which inputs and with which parameters [@slsa2026provenance]. Applying it to training or conversion needs a build type that records code,
+data, base-model digests, and hyperparameters. An authenticated attestation
+remains a claim, so the verifier compares the builder, source, and parameters
+with expectations it set in advance. If provenance cites hardware evidence, the
+verifier must separately validate the attestation chain and measurement policy
+described in @sec-confidential-inference.
 
 CycloneDX introduced ML-BOM support in version 1.5. It can encode a
-producer-declared inventory of models, datasets, dependencies, parameters, and
-lineage [@owasp2024mlbom]. A signature can authenticate and integrity-protect
-that bill of materials, but it cannot make an omitted or incorrect entry true.
-A model card serves another purpose: intended uses, evaluated conditions,
-limitations, and relevant groups [@mitchell2019modelcards]. Keep inventory,
-provenance, and deployment evidence linked rather than treating any one
-document as a certificate.
+producer-declared inventory of models, datasets, and their dependencies
+[@owasp2024mlbom]. A
+model card serves another purpose: intended uses, evaluated conditions,
+limitations, and relevant groups [@mitchell2019modelcards].
 
-## Learned behavior is also a supply-chain risk
+## When the weights themselves are the attack
 
-Valid bytes can still implement unwanted conditional behavior. The strongest
-evidence comes from controlled experiments, and each result holds for the setup
-it tested. *Sleeper Agents* deliberately trained proof-of-concept models with
-conditional backdoors, including a year trigger that produced secure code in a
-stated 2023 context and vulnerable code in 2024. The behaviors persisted under
-the evaluated supervised fine-tuning, reinforcement learning, and adversarial
-training interventions [@hubinger2024sleeper]. Those interventions were not one
-universal safety pipeline, and the paper did not estimate how likely such a
-threat is in a real release.
+Valid bytes can still implement unwanted conditional behavior. The worry is
+older than large language models. In 2017 the BadNets paper showed that a party
+who trains or fine-tunes a network for someone else can deliver one that scores
+well on the buyer's validation data and misbehaves on inputs carrying an
+attacker's trigger, and that the backdoor can survive retraining for another task
+[@gu2017badnets]. For the help desk, that is the contractor or hub uploader whose
+model passes the offline comparison on 400 resolved tickets and does something else on a rare phrase.
 
-Training data is another entry point: data poisoning places attacker-chosen
-content in the corpus a model trains on. The archival IEEE Symposium on Security
-and Privacy version of *Poisoning Web-Scale Training Datasets is Practical*
-showed two ways to change content later fetched through mutable URLs. For about
-sixty dollars, the researchers estimated that they could have controlled the
-content returned by 0.01 percent of the URLs in LAION-400M or COYO-700M
-[@carlini2023poisoning]. They did not use that experiment to train a poisoned
-model or demonstrate a resulting behavioral backdoor.
+Results for language models come from controlled experiments, and each holds for
+the setup it tested. *Sleeper Agents* deliberately trained proof-of-concept
+models with conditional backdoors, including a year trigger that produced secure
+code in a stated 2023 context and vulnerable code in 2024. The behaviors
+persisted under the evaluated supervised fine-tuning, reinforcement learning, and
+adversarial training interventions [@hubinger2024sleeper]. @sec-oversight-control
+returns to what that implies for oversight. The paper did not estimate how likely
+such a threat is in a real release.
 
-A 2025 preprint tested an experiment-specific denial-of-service backdoor in
-models from 600M to 13B parameters trained on 6B to 260B tokens. In that setup,
-250 poisoned documents made the `<SUDO>` trigger produce gibberish with similar
-success across the tested scales, while results still varied with training
-conditions [@souly2025poisoning]. The result suggests that, for this attack
-class, adding more clean data alone may not increase the required poison count.
-It does not establish a universal constant for other triggers, objectives,
-architectures, or training procedures.
+Training data is another entry point. For about sixty dollars, researchers
+estimated they could have controlled the content returned by 0.01 percent of the
+URLs in two web-scale image-text datasets, because the content behind a listed URL can change after the list is made
+[@carlini2023poisoning]. They did not train a model on the altered content. A
+2025 preprint found that 250 poisoned documents were enough to make a trigger
+phrase produce gibberish across models from 600M to 13B parameters, so more
+clean data alone did not raise the number needed for this attack
+[@souly2025poisoning]. Neither result covers other triggers or goals.
 
 Distribution identity can fail before any of those checks. PoisonGPT was an
 educational 2023 demonstration that edited one association in GPT-J-6B and
-published it under `EleuterAI`, one letter away from `EleutherAI`. The report
-showed similar performance on its limited ToxiGen comparison while changing the
-targeted fact; it reported no victims or downstream propagation
-[@mithril2023poisongpt]. Namespace similarity is therefore a selection risk,
-not proof that a model hub propagated a compromised artifact.
+published it under `EleuterAI`, one letter away from `EleutherAI`. It showed
+similar performance on a limited comparison while changing the targeted fact, and
+it reported no victims or downstream propagation [@mithril2023poisongpt].
+Namespace similarity is therefore a selection risk, not proof that a hub spread a
+compromised artifact.
 
-These studies justify threat-model-driven evaluation. Test known and plausible
-triggers, compare the exact release with trusted baselines, inspect data and
-transformation provenance, and monitor deployed behavior. Behavioral evaluation
-can reveal a tested failure, but it cannot certify the absence of an unknown
-trigger.
+These studies justify evaluation shaped by a threat model: test known and
+plausible triggers, compare the exact release with trusted baselines, and monitor
+deployed behavior. A factual probe would catch PoisonGPT's edited fact, but the comparison on 400
+tickets would not catch a trigger phrase that no ticket contains. Evaluation can
+reveal a tested failure. It cannot certify that no unknown trigger exists.
 
-## Quarantine, verify, promote
+## Quarantine before production
 
-Downloading directly into a production cache collapses acquisition and
-approval into one step. Use a promotion pipeline instead:
+Suppose the team downloads straight into the cache the serving fleet reads from.
+Acquisition and approval then collapse into one step, and a file that fails any
+check above is already where the workers will load it. So the download lands in
+a no-execute quarantine first. There the path allowlist rejects traversal, link
+escapes, unlisted files, and missing shards, limits on expanded size stop archive bombs, sizes and
+digests are verified, and
+signatures and provenance are checked against named identities. A valid signature
+from an unapproved signer still fails.
 
-1. Resolve the approved source, exact release revision, required artifact
-   roles, license record, canonical manifest, expected signer, and trust policy.
-2. Download into a no-execute quarantine. Mount source blobs read-only, deny
-   runtime access, and keep partial downloads under temporary names.
-3. Enforce the path allowlist. Reject an absolute path, traversal, link escape,
-   unexpected file, missing shard, duplicate tensor mapping, excessive
-   compressed or expanded size, and an unsupported media type.
-4. Verify every size and digest, then verify signatures, transparency evidence,
-   and provenance against explicit identities and builder expectations. A valid
-   signature from an unapproved signer still fails.
-5. Select the narrowest loader. Refuse remote code by default. If an unsafe
-   source format or custom conversion is unavoidable, use a disposable sandbox
-   with no secrets or network, read-only input, a fresh output directory, and
-   CPU, memory, disk, and time resource limits.
-6. Inspect tensor names, shapes, dtypes, shard coverage, tokenizer assignments,
-   and template compatibility before allocation. Then run an offline smoke test
-   using the pinned runtime.
-7. Run behavioral evaluation on the exact bundle and runtime. For a derived
-   artifact, compare quality, safety, numerical drift, latency, and memory with
-   the approved parent.
-8. Write the internal manifest, lineage, ML-BOM, evaluation record, reviewer,
-   and expiry triggers. Sign the internal release and promote it atomically to
-   an immutable internal registry.
+Next the team picks the narrowest loader that can read the format and refuses
+remote code by default. An unavoidable unsafe conversion runs in the disposable
+sandbox described earlier. Tensor names, shapes, and tokenizer assignments are
+inspected before any memory is allocated, and behavioral evaluation runs on the
+exact bundle and runtime, with a derived artifact compared against its approved
+parent. Only a bundle that survives all of this is signed as an internal release
+and moved atomically into an immutable internal registry.
+@sec-deployment-lifecycle owns what happens to that release afterward, including
+promotion and rollback.
 
-Promotion is not permanent. Subscribe to security advisories, preserve the
-source and derived manifests, monitor signer and builder revocation, and define
-which cache entries and deployments must be withdrawn when evidence changes.
-An upstream deletion should not erase the approved rollback copy, while a
-revoked artifact must not remain usable merely because a cache still has it.
+Approval is not permanent. An upstream deletion must not erase the approved
+rollback copy, and a revoked artifact must not stay usable because a cache still
+has it, so the team decides in advance which entries are withdrawn when a signer
+or advisory changes, and watches revocation and advisory feeds to learn of it.
+@sec-training-stack describes the producing side of this seam, where a gated
+checkpoint is converted, signed, and published.
 
 ::: {.callout-tip}
-## Constraint arrow
+## Lower-layer constraint
 
-The serving plane should receive an internal manifest digest, not a public
-repository name. @sec-serving-problem can then start workers without fetching
-mutable network content or executing repository code during startup. The
-rollout and rollback records in @sec-deployment-lifecycle must bind model,
-tokenizer, template, runtime, and adapters to that same promoted digest. If any
-component changes, the deployment is a new candidate and returns through the
-promotion gate.
+The serving plane (@sec-serving-problem) should receive an internal manifest
+digest, not a public repository name, so that workers start without fetching
+mutable network content or executing repository code. The rollout
+and rollback records of @sec-deployment-lifecycle bind model, tokenizer,
+template, runtime, and adapters to that same promoted digest. If any component
+changes, the deployment is a new candidate and returns through the gate.
 :::
 
 ::: {.callout-important}
 ## What's contested
 
 No generally accepted procedure certifies that arbitrary model weights contain
-no hidden trigger. Static detectors and representation-based detectors (which
-inspect a model's internal activations) can find some backdoor classes under
-stated assumptions; behavioral tests can expose triggers they exercise. Neither
+no hidden trigger. Static detectors and representation-based detectors (which inspect a model's
+internal activations) can find some backdoor classes under stated assumptions.
+Behavioral tests can expose triggers they exercise. Neither
 result covers an unknown trigger chosen to avoid the test distribution. A
 defensible report therefore records which detectors and evaluations ran, their
 threat model, and what remained untested.
@@ -488,18 +417,9 @@ availability, retained records restore identity and auditability, and recovery
 needs both.
 :::
 
-## From artifact to service
-
-Treating the model as an artifact turns “download this model” into a reviewable
-operation. Pin the whole release, verify an exact manifest, isolate unsafe
-parsing and conversion, give every derived artifact new lineage, keep signatures
-and provenance within their claims, and evaluate the behavior that byte checks
-cannot see. A promoted artifact is a deployment input, not a safety certificate.
-@sec-training-stack describes the producing side of this seam: how a gated
-training checkpoint is converted, checked, signed, and published as such a
-release.
-
 ## Further reading
+
+Cited sources appear on the book's References page.
 
 ::: {#further-reading}
 :::
