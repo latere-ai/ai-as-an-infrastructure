@@ -10,6 +10,48 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Thirteen more chapters are rewritten** in English and Chinese, each
+  around one running case. For the help desk: *Human Evaluation as a
+  Measurement Protocol*, *The Model Landscape*, *Training and Fine-tuning
+  in Practice*, and *Privacy, Provenance, and Unlearning*. For the agent
+  that fixes a flaky test: *Training Agents to Act* and *Computer Use*. For
+  Llama 3: *The Machine That Breaks at Scale*. For the consultancy:
+  *Synthetic Data and Self-Improvement*. Two continue an earlier chapter's
+  case: *Powering It* keeps the rack order of *The Compute Frontier*, and
+  *Verifiers and Process Supervision* the quoting assistant of *Eliciting
+  Reasoning*. With a case of their own: *Training Models to Reason*, *Where
+  Learning Hits Limits*, and *Scalable Oversight and Control*.
+- **The thirteen were tightened and cut for repeats before release.** Where
+  one of them explained what another chapter explains, it gives the idea in
+  one clause and points there. Four chapters released earlier now point to
+  the new ones: *Choosing a Model*, *Mechanistic Interpretability*, *Law,
+  Regulation, and Policy*, and *Compilers and Kernels*. *Supervised
+  Fine-Tuning and PEFT* gains a sentence on DoRA.
+- **Two repeats went to the chapters that own them.** *Where Learning Hits
+  Limits* no longer has the pass@k formulas and the runnable cell that
+  showed how training that only sharpens a model helps at one sample and
+  hurts at many. *Training Models to Reason* draws that result in a
+  figure. *Verifiers and Process Supervision* no longer has the paragraph
+  on the Dafny results, which *Verifiable Rewards and Reasoning Transfer*
+  gives.
+
+### Fixed
+
+- ***Verifiers and Process Supervision* misstated two papers.** It said
+  the developers' own experts graded DeepSeekMath-V2's contest results.
+  The preprint says mathematical experts graded them. It also said
+  DeepSeek-R1's authors observed reward hacking in large-scale
+  reinforcement learning. The paper names reward hacking as a risk at
+  that scale.
+- ***Privacy, Provenance, and Unlearning* misstated two more.** It said
+  SynthID-Text's evaluation on about twenty million Gemini responses
+  measured detection and quality. That live test assessed user feedback
+  and whether text quality was preserved. It also said TOFU's baselines
+  did not jointly achieve effective forgetting and retention. The paper
+  reports that none of its baselines showed effective unlearning.
+
 ## v0.11.7 - 2026-12-06
 
 ### Changed
