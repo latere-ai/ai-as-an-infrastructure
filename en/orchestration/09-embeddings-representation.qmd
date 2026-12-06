@@ -1,66 +1,59 @@
 # Embeddings and Representation Learning {#sec-embeddings}
 
-An embedding model is a versioned scoring interface. It turns text, its role
-(query or document), and an optional task instruction into a fixed-length
-vector, the embedding. A retrieval system can then compare one query vector
-with millions of stored document vectors without running a language model over
-every pair. The interface promises only that text pairs judged relevant by the
-training process should receive higher scores than irrelevant pairs. Nearness
-does not by itself mean that two texts are synonyms, factually correct,
-authorized for the same user, or useful for every task.
+Chapter @sec-rag-retrieval ended with an on-call assistant answering "What does error E-4417 mean, and how did we fix it last time?" from about 2 million chunks of runbooks, postmortems, and tickets. Its dense channel was a box: a query goes in, a list of numbers called an embedding comes out, and the chunks whose lists lie near the query's list are returned. This chapter opens the box. Suppose the team now wants to replace the encoder inside: the one in use turns each chunk into 768 numbers, and the candidate began as a text generator and offers a vector that can be cut to its first 256 numbers.
 
-Chapter @sec-rag-retrieval treated dense retrieval, the vector comparison just
-described, as one candidate-generation channel. This chapter describes how that
-channel is built. The engineering problem is to define one scoring contract,
-meaning the recorded choices that fix how text becomes a vector and how two
-vectors are scored, then learn a model that satisfies it from imperfect pairs,
-preserve it through indexing, and detect when a model or index change has
-broken it.
+What the box promises is narrow. Text pairs that training judged relevant should score higher than pairs it judged irrelevant. Nearness does not by itself mean that two texts are synonyms, that either is correct, or that the same reader may see both.
 
-## Start with the scoring contract
+## Why compare vectors instead of reading both texts?
 
-An embedding has meaning only together with the transformation that produced
-it. Two arrays of 768 floating-point numbers are not necessarily comparable.
-They may come from different tokenizers, pooling rules (how per-token states
-become one vector), task prompts, model checkpoints, or normalization
-conventions. Record those choices as data:
+The most accurate scorer reads the query and one chunk together. A @gls-cross-encoder is a transformer that takes the pair as a single input, so every query token can attend to every chunk token, and it returns one relevance score. Used as the search itself, it would run 2 million times per query, because no chunk's score can be known before the query arrives. Sentence-BERT put numbers on the gap: finding the most similar pair among 10,000 sentences with a BERT cross-encoder takes about 50 million passes, roughly 65 hours, and about 5 seconds when each sentence is encoded once [@reimers2019sbert]. At that rate 2 million passes would take about 2.6 hours for one query.
 
-```text
-EmbeddingSpec {
-  model_id, model_revision, tokenizer_revision
-  query_role, document_role, instruction_version
-  pooling, source_layer, max_tokens, truncation_policy
-  dimension, normalization, similarity, dtype, quantization
-}
+The repair moves the work ahead of the query. A @gls-dual-encoder has a query encoder $E_q$ and a document encoder $E_d$, which may share weights, and maps each text to a vector, $u=E_q(x)$ and $v=E_d(y)$. The score is the inner product $s(x,y)=u^\mathsf{T}v$. Every chunk is encoded once, offline, and stored. A query costs one encoder pass and a nearest-neighbor search over the stored vectors. For $N$ stored vectors of $d$ coordinates at $b$ bytes each, the raw payload is
 
-EmbeddingRecord {
-  tenant, document_id, chunk_id, source_version, content_hash
-  embedding_spec_hash, vector, acl_version, index_generation
-}
+$$
+S_{\mathrm{raw}} = N d b \quad\text{bytes}.
+$$
+
+Here $N$ counts chunks. With $N = 2{,}000{,}000$, $d=768$, and four bytes per coordinate, the assistant's index holds 6.1 GB of vectors before metadata, replicas, and the search structure.
+
+The price is that the query and the chunk never meet inside the model. Whatever a chunk says about any future query must survive compression into one vector. The cross-encoder keeps its place as a reranker of a bounded candidate set: 100 candidates cost 100 passes, 20,000 times fewer than the whole corpus.
+
+ColBERT keeps more than one vector. It encodes query and document tokens independently, stores a vector for every document token, and scores a pair by late interaction, which matches each query token with its best document token and adds up the matches [@khattab2020colbert]. This is MaxSim:
+
+$$
+S_{\mathrm{LI}}(q,d)
+=\sum_{i=1}^{T_q}
+\max_{1\le j\le T_d}
+\widehat{q}_i^\mathsf{T}\widehat{d}_j.
+$$
+
+Here $T_q$ and $T_d$ are the query and document token counts, and $\widehat{q}_i,\widehat{d}_j$ are normalized token vectors. The document vectors are precomputed, but there are many per chunk. At the sizes drawn in @fig-embedding-interaction-cost, a 128-token chunk with 128 coordinates per token vector, the assistant's index would be 131 GB, 21 times the single-vector index. ColBERTv2 shrank the space footprint of late interaction six to ten times through residual compression and denoised supervision, a saving against late interaction itself, since the paper did not compare with a single-vector index [@santhanam2022colbertv2].
+
+The fourth family keeps words. @gls-bm25 scores the literal terms a chunk contains, which is why it finds E-4417. SPLADE trains a model to produce the term weights, so the result is still served from an inverted index with exact term matching [@formal2021splade].
+
+| Architecture | Pair score | What can be indexed | Main cost |
+|---|---|---|---|
+| Dual encoder | one-vector inner product or cosine | one vector per document | loses token-level cross-attention |
+| Late interaction | token-vector aggregation | document token vectors | larger index and more online scoring |
+| Cross-encoder | joint transformer over the pair | no query-independent document score | one model pass per candidate pair |
+
+```{figure}
+//| figure: interaction-cost
+//| label: fig-embedding-interaction-cost
+//| fig-cap: "Where query and document tokens meet, and what that placement fixes. A dual encoder pools each side into one vector and scores $u^\mathsf{T}v$; late interaction keeps one vector per token and adds up, over the query tokens, each one's best match among the document tokens, the MaxSim of $S_{\mathrm{LI}}$ (the similarities in the grid are illustrative); a cross-encoder reads the pair as one sequence. Dashed boxes mark what is computed before any query arrives. The rows count the resulting costs for a corpus of $N$ documents: the raw index payload $S_{\mathrm{raw}} = Ndb$, with one 768-coordinate vector per document or one 128-coordinate vector for each of $T_d = 128$ document tokens; document encoder passes before any query; encoder passes per query; and the multiply-adds of scoring every document by exact search or only $k$ reranked candidates, with $T_q = 32$ query tokens. Bar lengths compare the three scorers within each row. The sizes are illustrative."
 ```
 
-The spec is part of the index schema. A query must use a compatible query-side
-spec, and every stored vector must use the corresponding document-side spec.
-For an asymmetric retrieval model, those two roles may add different prefixes
-or use different encoder weights. Omitting a required query instruction changes
-the scoring function the model applies.
+## How does a model turn a text into one vector?
 
-Let $E_q$ denote the query encoder and $E_d$ the document encoder, the functions
-that map query text and document text to vectors. The pair is called a dual
-encoder, and its two halves may share weights or be separate networks. For
-query text $x$ and document text $y$, define
+A transformer produces one hidden state per input token, a vector that represents that token in its context. Retrieval needs one vector per query or chunk, so a pooling rule has to compress the token states. Mean pooling averages the states of the real tokens and skips padding. A special-token pooler takes the state of one token, max pooling takes a coordinate-wise maximum, and a learned pooler weights the tokens by attention. The layer, the special tokens, and the padding mask all change the result.
 
-$$
-u = E_q(x),
-\qquad
-v = E_d(y),
-\qquad
-s(x,y) = u^\mathsf{T}v.
-$$
+Sentence-BERT made mean pooling its default and found it worked well in its ablations, runs that swap one component at a time [@reimers2019sbert]. Decoder-based embedders face a further problem: a generator needs the causal mask, under which each position attends only to earlier ones, and the mask leaves early tokens blind to the rest of the text. LLM2Vec removes it in three unsupervised steps: enable bidirectional attention, adapt with masked next-token prediction, then train contrastively in the SimCSE style [@behnamghader2024llm2vec]. NV-Embed replaces mean and last-token pooling with a learned latent-attention layer [@lee2024nvembed].
 
-Here $u,v\in\mathbb{R}^{d}$ are $d$-dimensional vectors,
-$u^\mathsf{T}v$ is their inner product, and $s(x,y)$ is the score used for
-ranking. If the contract applies $\ell_2$ normalization,
+Why not pool the states of an ordinary language model and stop there? Pretraining puts no constraint on how pooled query-document scores are ordered, and the states are badly spread. Ethayarajh found that randomly sampled token representations in BERT, ELMo, and GPT-2 often have a positive mean cosine rather than spreading around the origin, an effect called anisotropy, and in GPT-2's last layer any two words had on average an almost perfect cosine similarity [@ethayarajh2019contextual]. With that little range, cosine has almost no room to separate related from unrelated text. That is a result about token states, and pooled vectors need their own check.
+
+Later analyses found that anisotropy is not the root cause of poor semantic isometry, the property that distances track differences in meaning [@fuster2022anisotropy]. The test that counts is ranking quality on the intended queries and corpus.
+
+After pooling, the model's recipe says whether to normalize. Dividing a vector by its length, written with a hat, gives a unit vector, and for unit vectors
 
 $$
 \widehat{u}=\frac{u}{\lVert u\rVert_2},
@@ -71,86 +64,13 @@ $$
 = 1-\frac{1}{2}\lVert\widehat{u}-\widehat{v}\rVert_2^2.
 $$
 
-The hats denote unit-length vectors and $\lVert\cdot\rVert_2$ is Euclidean
-norm. On unit vectors, cosine similarity, inner product, and squared Euclidean
-distance induce the same ranking, with distance ordered in the opposite
-direction. Without normalization, vector length affects the inner product.
-Normalization must therefore match training and indexing; it is not a generic
-post-processing improvement. Dense Passage Retrieval, for example, trained and
-searched with an unnormalized inner product [@karpukhin2020dense].
+where $\lVert\cdot\rVert_2$ is Euclidean norm. Cosine similarity, inner product, and squared Euclidean distance then rank candidates identically, with distance ordered the other way, so an index built for any of them serves the others. Without normalization, vector length changes the inner product, so the index setting has to match training. Dense Passage Retrieval trained and searched with an unnormalized inner product [@karpukhin2020dense], and an index configured for cosine over such vectors would quietly reorder results.
 
-## Pooling decides what one vector contains
+## What does training teach the vector?
 
-A transformer produces one hidden state per input token, a vector that
-represents that token in its context. Retrieval usually
-needs one vector per query or chunk, so a pooling rule must compress those token
-states. For masked mean pooling,
+Suppose the team fine-tunes the candidate on its own pairs: the text of a ticket and the postmortem its closing note links to. These pairs stand in for the relation the assistant needs, an engineer's question and the postmortem that answers it, and the evaluation has to catch the gap between them. The loss, the quantity the optimizer shrinks, has to make each linked pair score above the pairs it is compared with.
 
-$$
-z(x)=
-\frac{\sum_{t=1}^{T} a_t h_t}
-     {\sum_{t=1}^{T} a_t}.
-$$
-
-Here $x$ contains $T$ token positions, $h_t\in\mathbb{R}^{d}$ is the hidden
-state at position $t$, and $a_t\in\{0,1\}$ excludes padding or any other token
-the contract says not to pool. A special-token pooler instead chooses one
-$h_t$; max pooling takes a coordinate-wise maximum; learned attention assigns
-data-dependent weights. The chosen layer, inclusion of special tokens, padding
-mask, and normalization after pooling all affect the result.
-
-Sentence-BERT combined extra training with a pooling interface of this kind. Its
-siamese encoder, one network applied to each sentence of a pair, produced
-sentence vectors that could be compared directly, avoiding pairwise BERT
-inference for semantic search. Mean pooling was its default and worked well in
-its reported ablations (runs that swap one component at a time), but that
-experiment does not make mean pooling universal [@reimers2019sbert].
-Decoder-based embedders may use the last token, bidirectional attention, or a
-learned pooler. Those are separate designs, not stages in a single historical
-progression. The causal mask a generator needs, under which each position attends
-only to earlier ones, leaves early tokens blind to the rest of the text, so several
-decoder-based embedders remove it. LLM2Vec converts a decoder in three unsupervised
-steps: enable bidirectional attention, adapt with masked next-token prediction, then
-train contrastively in the SimCSE style [@behnamghader2024llm2vec]. NV-Embed also
-trains with bidirectional attention and replaces mean and last-token pooling with a
-learned latent-attention layer [@lee2024nvembed].
-
-Unadapted language-model states are not a retrieval metric by default. The
-pretraining objective supervises token prediction and places no constraint on
-how pooled query-document scores are ordered. Early contextual models also
-exhibited anisotropy: randomly sampled token representations often had a
-positive mean cosine rather than spreading evenly around the origin
-[@ethayarajh2019contextual]. In GPT-2's last layer the average cosine between two
-random token representations was close to 0.99, which leaves cosine similarity
-almost no range to separate related from unrelated text. That result concerned contextual token occurrences
-in particular BERT, ELMo, and GPT-2 checkpoints. It is a geometric warning, not
-proof that anisotropy causes every pooling failure or that an isotropic space
-must retrieve well. Later analyses found that correcting anisotropy alone does
-not necessarily restore semantic isometry, the property that distances between
-representations track differences in meaning [@fuster2022anisotropy]. The
-operational test is still ranking quality on the intended query and corpus
-distribution.
-
-Two effects share the word "cone" and are easy to conflate. Representation
-degeneration concerns the static token-embedding matrix: in a likelihood-trained
-model with tied input and output embeddings, the softmax gradient for rare tokens
-pushes their embeddings toward a shared direction [@gao2019degeneration].
-Contextual anisotropy concerns per-token hidden states and appears in the
-bidirectional BERT as well as in GPT-2, so autoregression alone does not explain it.
-Post-hoc corrections spread the space from outside, by whitening the
-representations [@su2021whitening] or mapping them to a Gaussian with a normalizing
-flow [@li2020bertflow]. SimCSE's analysis found that these corrections improve
-uniformity at the cost of alignment, both defined in the next section, while its
-contrastive objective improved uniformity and kept alignment [@gao2021simcse].
-
-## Contrastive learning shapes the ranking
-
-Contrastive training writes the scoring contract into the training objective.
-Its loss, the quantity the optimizer minimizes, shrinks as each labeled
-relevant pair scores further above the other pairs it is compared against.
-Suppose a batch has $B$ labeled pairs $(x_i,y_i)$, where $y_i$ is relevant to
-query $x_i$. Let $u_i=E_q(x_i)$ and $v_j=E_d(y_j)$. A common in-batch loss for
-query $i$ is
+Training this way is called contrastive: pull each positive pair together and push the other pairs of the batch away. In a batch of $B$ pairs $(x_i,y_i)$, let $u_i=E_q(x_i)$ and $v_j=E_d(y_j)$. Each query must pick its own document out of the batch's $B$ documents, a $B$-way classification that a softmax loss expresses:
 
 $$
 \mathcal{L}_i
@@ -159,67 +79,21 @@ $$
 {\sum_{j=1}^{B}\exp\!\left(s(u_i,v_j)/\tau\right)}.
 $$
 
-Here $s$ is the similarity function the contract fixes, $v_i$ is the labeled
-positive, the other $v_j$ are candidate negatives for query $i$, and $\tau>0$ is
-the temperature, which scales scores before the softmax. The batch loss is
-$B^{-1}\sum_{i=1}^{B}\mathcal{L}_i$. The softmax compares the positive only with
-the particular negative set presented during training, a small sample of the
-documents the model will meet in production.
+Here $s$ is the similarity the model's recipe fixes, $v_i$ is the labeled positive, the other $v_j$ are candidate negatives for query $i$, and $\tau>0$ is the temperature, which scales scores before the softmax. The batch loss is the mean over $i$. The softmax sees only the negatives in the batch, a small sample of what production brings.
 
-This loss is known as InfoNCE and was introduced in contrastive predictive
-coding [@oord2018cpc]. Under its specific sampling construction, one candidate
-comes from the conditional distribution $p(d\mid q)$ and the others are
-independent draws from the marginal $p(d)$. The expected objective then gives a
-mutual-information lower bound whose ceiling grows as $\log B$. With an
-unrestricted scorer, the optimal logit (the score inside the exponential)
-differs by a query-only constant from $\log\!\left[p(d\mid q)/p(d)\right]$. If
-negatives instead come from a mining proposal $\nu(d)$, the distribution of a
-procedure that searches for hard negatives (documents not labeled relevant that
-the current model scores highly), that ratio changes to $p(d\mid q)/\nu(d)$;
-query-dependent hard mining may invalidate the standard mutual-information
-interpretation entirely. More candidates raise the bound's ceiling, but they do
-not guarantee a tighter bound or a better retriever [@poole2019variational].
+This loss is called InfoNCE and came from contrastive predictive coding [@oord2018cpc]. There one candidate is drawn given the query and the others are independent draws, and the loss then lower-bounds the mutual information between query and document, how much one tells about the other, at no more than $\log B$, so a larger batch raises the ceiling. But such bounds can carry high bias or high variance, so a higher ceiling does not make a better retriever [@poole2019variational]. Mined hard negatives come from a proposal, not from the data distribution, so this reading no longer holds once they are used.
 
-The geometric view is often more useful in practice. On normalized vectors,
-contrastive training rewards *alignment*, labeled positive pairs lying close
-together, and *uniformity*, the overall representation distribution spreading
-evenly over the sphere. Wang and Isola proved an asymptotic relationship under a
-symmetric sampling model and showed these quantities were useful diagnostics on
-their evaluated vision and language tasks [@wang2020alignment]. Query-document
-retrieval can be asymmetric, so this is a diagnostic analogy rather than a
-theorem about every dual encoder. SimCSE demonstrated the mechanism for sentence
-similarity: dropout, which randomly zeroes some activations during a forward
-pass, created two views of one sentence in its unsupervised setting, while
-entailment and contradiction pairs supplied positives and hard negatives in its
-supervised setting [@gao2021simcse]. The same paper explains why the objective
-opens the cone. With negatives drawn from the data distribution, the uniformity
-term upper-bounds the sum of the entries of the embedding Gram matrix, which bounds
-its largest eigenvalue when the entries are positive, so minimizing the loss
-flattens the singular-value spectrum of the embeddings instead of letting a few
-directions dominate [@gao2021simcse].
+The same loss trains on other signals: wav2vec 2.0 picks a masked audio step's true quantized target out of distractors [@baevski2020wav2vec2], and @gls-clip pairs an image encoder with a text encoder on image-caption pairs [@radford2021clip].
 
-Temperature controls how the loss distributes gradient across candidates. A
-high-scoring negative receives more softmax mass and therefore a larger
-gradient pushing its score down; the weight grows with $\exp(s/\tau)$, so the loss
-is hardness-aware. As $\tau$ approaches zero nearly all of the gradient goes to the
-single hardest negative and the loss approaches a margin loss, while a large
-$\tau$ spreads the gradient evenly and ignores hardness [@wang2021behaviour].
-Lowering $\tau$ concentrates relative weight on the highest-scoring negatives,
-but it also amplifies mislabeled negatives and can destroy useful local
-neighborhoods; Wang and Liu call this the uniformity-tolerance dilemma. There is no task-independent best temperature. Tune it together
-with normalization, batch composition, duplicate masking, and the negative
-miner; a numerical value copied from another model has no stable meaning when
-the score scale changes.
+On normalized vectors the loss rewards two things. Alignment means labeled positive pairs lie close together. Uniformity means the vectors spread evenly over the sphere. Wang and Isola proved an asymptotic relationship under a symmetric sampling model and used the two quantities as diagnostics on vision and language tasks [@wang2020alignment]. Retrieval is asymmetric, so for a dual encoder this is an analogy.
 
-The cell below trains a linear encoder with the in-batch loss above, on synthetic
-texts whose raw features share one large offset and therefore start in a narrow
-cone. It checks its analytic gradient, including the normalization step, against a
-finite difference, then trains at six temperatures and tracks Wang and Isola's two
-quantities on held-out pairs. The untrained cone scores well on alignment only
-because every pair is close; training spreads the space and gives some alignment
-back, and recall peaks at an intermediate temperature. Change the noise level in
-`view` or the embedding size `k` and the best temperature moves, which is the sense
-in which a temperature copied from another model has no stable meaning.
+The same view explains how training undoes the narrow cone, the state where all vectors point nearly the same way and one direction dominates their spectrum of singular values. SimCSE used dropout, which randomly zeroes activations, to make two views of one sentence a positive pair. With negatives drawn from the data, minimizing the loss flattens the singular-value spectrum of the embeddings instead of letting a few directions dominate [@gao2021simcse]. Post-hoc fixes such as whitening [@su2021whitening] or a normalizing flow [@li2020bertflow] spread the space from outside at a cost in alignment, which SimCSE's objective did not pay.
+
+Temperature decides how the loss spreads its gradient, the direction in which the optimizer moves the query vector, across candidates. Let $p_j$ be the softmax weight of candidate $j$, its share of the denominator, and $p_+$ and $v_+$ the weight and the vector of the positive. A negative that scores high gets more weight, so it is pushed down harder, and the weight grows with $\exp(s/\tau)$. As $\tau$ approaches zero nearly all the gradient goes to the single hardest negative and the loss approaches a margin loss. A large $\tau$ spreads the gradient evenly and ignores hardness [@wang2021behaviour].
+
+Lowering $\tau$ also amplifies mislabeled negatives and can destroy useful local neighborhoods, which Wang and Liu call the uniformity-tolerance dilemma. No temperature is best for every task, and one copied from another model means little once the score scale changes. @fig-embedding-infonce-gradient draws one query's weights.
+
+The cell below trains a linear encoder with the in-batch loss on synthetic texts whose raw features share one large offset, so they start in a narrow cone. It trains at six temperatures and tracks the two quantities on fresh noisy views of the same topics. Recall rises at every temperature and is best near 0.1 on this seed. Change the noise in `view` or the size `k` and the best temperature moves.
 
 :::: {.runnable}
 ```python
@@ -283,91 +157,17 @@ fig.tight_layout(); plt.show()
 ```
 ::::
 
-## Interaction placement fixes the cost envelope
+## Where do positives and negatives come from?
 
-The moment at which query and document tokens can interact determines what can
-be precomputed.
+The loss only enforces the labels it is given, so what "related" means comes from the positive-pair policy, the rule for which pairs are labeled relevant. A ticket and its linked postmortem, a question and its answer, two duplicate records, a translation pair, and two sentences of similar meaning express different relations. Mixed without a task label, they ask one space to satisfy incompatible orderings.
 
-| Architecture | Pair score | What can be indexed | Main cost |
-|---|---|---|---|
-| Dual encoder | one-vector inner product or cosine | one vector per document | loses token-level cross-attention |
-| Late interaction | token-vector aggregation | document token vectors | larger index and more online scoring |
-| Cross-encoder | joint transformer over the pair | no query-independent document score | one model pass per candidate pair |
+In-batch negatives reuse the other $B-1$ documents of the batch as negatives. Score every query against every document in the batch and the diagonal of that table holds the labeled pairs. Dense Passage Retrieval used them with BM25-mined candidates and beat BM25 by 9 to 19 points of absolute top-20 passage accuracy on open-domain question answering [@karpukhin2020dense].
 
-A dual encoder is the usual first-stage dense retriever because the corpus side
-is independent of the query. A cross-encoder is more expressive because it
-reads the pair jointly, but that expressiveness does not guarantee the best
-result on every workload. Its common production role is reranking a bounded
-candidate set, where the number of pairwise passes is affordable. Sentence-BERT
-put numbers on the gap: finding the most similar pair among 10,000 sentences with
-a BERT cross-encoder takes about 50 million inference passes, roughly 65 hours,
-and about 5 seconds when each sentence is encoded once by a siamese dual encoder
-[@reimers2019sbert].
+The shortcut has a flaw. Suppose an earlier incident of the same failure has its own postmortem with the same fix, linked from its own ticket. It also answers the engineer's question, but when that ticket's pair lands in the same batch, the loss treats it as a negative and pushes the query away from a correct answer. Batch rows that share a relevant document or duplicate one another do the same. Known positives and duplicate groups must be masked before the loss treats off-diagonal cells as negatives. A larger batch adds compute, communication, and false-negative exposure along with more candidates.
 
-ColBERT occupies the middle. It encodes query and document tokens independently
-and applies late interaction through MaxSim:
+Random negatives also stop teaching once they are easy: a negative far from the query gets almost no softmax weight, so its gradient nearly vanishes. The remedy is to mine hard negatives, documents that are not labeled relevant but that the current model scores highly. In the case these are postmortems of the same symptom, such as connections stuck after a failover, on another service with a different fix. ANCE refreshed its index asynchronously so that the miner tracked the model during training, and its dot-product retriever nearly matched BM25 followed by BERT reranking at about 100 times the speed [@xiong2021ance].
 
-$$
-S_{\mathrm{LI}}(q,d)
-=\sum_{i=1}^{T_q}
-\max_{1\le j\le T_d}
-\widehat{q}_i^\mathsf{T}\widehat{d}_j.
-$$
-
-Here $T_q$ and $T_d$ are the query and document token counts, and
-$\widehat{q}_i,\widehat{d}_j\in\mathbb{R}^{d}$ are normalized token vectors.
-For each query token, MaxSim keeps the best document-token match and then sums
-those matches. Document vectors remain precomputable, but the index stores many
-vectors per document. ColBERTv2 reduced the footprint of an uncompressed
-late-interaction index by six to ten times in its experiments through residual
-compression and denoised supervision; that comparison was not against a
-single-vector index [@santhanam2022colbertv2].
-
-```{figure}
-//| figure: interaction-cost
-//| label: fig-embedding-interaction-cost
-//| fig-cap: "Where query and document tokens meet, and what that placement fixes. A dual encoder pools each side into one vector and scores $u^\mathsf{T}v$; late interaction keeps one vector per token and adds up, over the query tokens, each one's best match among the document tokens, the MaxSim of $S_{\mathrm{LI}}$ (the similarities in the grid are illustrative); a cross-encoder reads the pair as one sequence. Dashed boxes mark what is computed before any query arrives. The rows count the resulting costs for a corpus of $N$ documents: the raw index payload $S_{\mathrm{raw}} = Ndb$, with one 768-coordinate vector per document or one 128-coordinate vector for each of $T_d = 128$ document tokens; document encoder passes before any query; encoder passes per query; and the multiply-adds of scoring every document by exact search or only $k$ reranked candidates, with $T_q = 32$ query tokens. Bar lengths compare the three scorers within each row. The sizes are illustrative."
-```
-
-## Training data defines relevance
-
-What “related” means comes from the positive-pair policy, the rule for which
-text pairs are labeled relevant; the loss only enforces the labels that policy
-supplies. A search click, a question with an answer-bearing passage, two duplicate
-records, a translation pair, and two sentences with similar meaning express
-different relations. Combining them without task labels asks one vector space
-to satisfy incompatible orderings. Every training row therefore needs the
-query and document roles, task, languages, source and license, source version,
-label origin and confidence, deduplication group, split assignment, and any
-teacher or miner revision.
-
-In-batch negatives reuse the other $B-1$ documents of the batch in the loss
-above. In the $B\times B$ matrix of scores $s(u_i,v_j)$, the diagonal holds the
-labeled pairs and each off-diagonal cell is treated as a negative. Dense Passage
-Retrieval used this efficiently and added BM25-mined candidates in its
-open-domain QA experiments, where it outperformed BM25 by 9 to 19 points of
-absolute top-20 passage accuracy [@karpukhin2020dense]. Some reused documents are
-relevant to the query: two batch rows may share a relevant document,
-duplicate one another, or contain different valid answers to the same query.
-Known positives and duplicate groups must be masked before the loss treats
-off-diagonal cells as negatives. Larger batches add compute, communication, and
-false-negative exposure as well as more candidates.
-
-Once random negatives become easy, they stop teaching: a negative far from the
-query receives almost no softmax weight, so its gradient nearly vanishes. A frozen
-checkpoint can instead retrieve high-scoring unjudged documents from the corpus.
-ANCE refreshed such an index asynchronously so the miner tracked the model over
-training, and its dot-product retriever nearly matched BM25 retrieval followed by
-BERT reranking while running about 100 times faster [@xiong2021ance]. RocketQA also
-shared negatives across the devices of a data-parallel batch, so each query saw
-many more candidates than one device holds [@qu2021rocketqa]. Those candidates
-are *unjudged*, not known to be irrelevant. RocketQA reported that sparse labels
-made many top retrieved passages false negatives and used a cross-encoder to
-filter candidates [@qu2021rocketqa]. A teacher model of this kind, a stronger
-scorer whose outputs become labels, is still fallible. Preserve known
-positives, near duplicates, answer-bearing passages, and multi-positive labels;
-send uncertain high-impact examples to human judgment rather than converting a
-teacher score directly into truth.
+Mined candidates are unjudged, not known to be irrelevant. RocketQA, which also shared negatives across the devices of a data-parallel batch, reported that sparse labels made many top retrieved passages false negatives, and it used a cross-encoder to filter them [@qu2021rocketqa]. That teacher, a stronger scorer whose outputs become labels, is also fallible. So uncertain high-impact examples go to a person instead of being turned into truth by a teacher score.
 
 ```{figure}
 //| figure: infonce-gradient
@@ -375,53 +175,17 @@ teacher score directly into truth.
 //| fig-cap: "The in-batch loss $\mathcal{L}_i$ of one query on two-dimensional unit vectors, with 16 negatives at illustrative angles, 15 of them seeded and one fixed near the query. Scores are cosines, the bars are the softmax weights $p_j$ of $s_j/\tau$, and $\mathcal{L}_i = -\log p_+$. At the query, the arrows split the descent direction exactly, $-\tau\,\partial\mathcal{L}_i/\partial u = (1-p_+)(v_+ - u) + \sum_{j \ne +} p_j (u - v_j)$: a pull along the chord to the positive, and a push away from each negative weighted by its softmax share. Renormalizing $u$ keeps only the part of each term along the circle, which the panel on the movement of $u$ lists term by term. Hardness moves every negative toward the query by the same fraction of its angle, and a lower $\tau$ concentrates the weight, and with it the push, on the nearest negatives. With the toggle on, the nearest negative is a relevant document that the labels call negative: the larger its weight, the harder the loss pushes the query away from a correct answer."
 ```
 
-Weak supervision, which takes labels from noisy automatic signals instead of
-human judgment, expands positive coverage at the cost of label noise. Contriever
-needed no labels at all: it took two random crops of one document as a positive
-pair, kept negatives in a momentum queue so their number did not depend on the
-batch, and outperformed BM25 on 11 of 15 BEIR datasets by recall@100
-[@izacard2022contriever]. E5 filtered naturally occurring web pairs, such as
-posts with their comments, questions with their answers, and titles with their
-passages, before contrastive pretraining [@wang2022e5], and GTE and the BGE models
-of C-Pack follow the same shape of large mined pretraining followed by a supervised
-stage [@li2023gte; @xiao2023cpack]. Scaling the backbone was a separate lever:
-Sentence-T5 and GTR took T5 encoders to billions of parameters and found that the
-larger dual encoders generalized better out of domain [@ni2022sentencet5;
-@ni2022gtr]. Later work generated diverse tasks and pairs with a language
-model, then fine-tuned a decoder into the embedder on the synthetic data
-[@wang2023e5mistral], and decoder-initialized embedders such as Gemini Embedding
-and the open Qwen3 Embedding models continue that line [@lee2025gemini;
-@zhang2025qwen3embedding]. Synthetic generation can cover rare intents and languages,
-but it also copies the generator's factual errors, style, and task assumptions.
-Keep prompts, generator revisions, filters, and source rights with the dataset.
-Split by source and time before mining so near duplicates cannot leak across
-train and evaluation.
+Human labels are scarce, so later work took positives from noisy automatic signals, called weak supervision. Contriever used no labels. It took two random crops of one document as a positive pair, kept negatives in a momentum queue, and outperformed BM25 on 11 of 15 BEIR datasets by recall@100 [@izacard2022contriever]. E5 filtered naturally occurring web pairs, such as posts with their comments and titles with their passages, before contrastive pretraining [@wang2022e5], and GTE and the BGE models of C-Pack follow the same shape [@li2023gte; @xiao2023cpack]. Sentence-T5 and GTR took T5 encoders to billions of parameters, and the larger dual encoders generalized better out of domain [@ni2022sentencet5; @ni2022gtr].
 
-Distillation, training one model to reproduce a stronger model's scores, is
-another label source. A cross-encoder can score a bounded set of
-query-document pairs, and the dual encoder can learn its pairwise margins rather
-than its raw score scale, because the two architectures score on different scales;
-Margin-MSE is that objective [@hofstatter2020marginmse]. TAS-B combined it with
-topic-aware sampling, drawing each batch from one cluster of queries so the
-in-batch negatives are topically hard, and trained a strong dense retriever on a
-single consumer GPU [@hofstatter2021tasb]. Distillation inherits the teacher's bias and is limited
-to the candidate set the teacher sees. It cannot teach a distinction that mining
-never presents.
+The newest source is a language model that writes the data. One line of work had a model generate diverse tasks and pairs and fine-tuned a decoder into the embedder on them [@wang2023e5mistral], and Gemini Embedding and the open Qwen3 Embedding models continue it [@lee2025gemini; @zhang2025qwen3embedding]. Synthetic data covers rare intents and languages but copies the generator's errors. A group of near duplicates, such as a postmortem copied between teams, goes to one side of the split (@sec-training-practice), and the source, license, and generator revision stay with the dataset.
 
-## One model can expose several contracts
+Distillation, training one model to reproduce a stronger model's scores, is another source of labels. A cross-encoder can score a bounded set of pairs, and the dual encoder learns, for one query, the gap between a positive's score and a negative's rather than the raw scores, because the two score on different scales. That objective is Margin-MSE [@hofstatter2020marginmse]. TAS-B added batches drawn from one cluster of queries, so in-batch negatives are topically hard [@hofstatter2021tasb]. The student inherits the teacher's bias and sees only the candidates the teacher scored, so distillation cannot teach a distinction that mining never presents.
 
-General-purpose embedders often support task instructions. INSTRUCTOR trained a
-single model across a large mixture by embedding each input with a description
-of its task and domain [@su2022instructor]. FollowIR found that many tested
-retrievers used detailed instructions largely as extra keywords, while targeted
-fine-tuning improved constraint following [@weller2024followir]. Treat the exact
-instruction template as a versioned part of the spec and test paraphrases,
-negation, exclusions, and conflicting constraints.
+## Can one model serve several jobs?
 
-Dimension can also be a trained interface. Matryoshka representation learning
-attaches losses to selected vector prefixes, so that the first $m$ coordinates
-of an embedding also work as a smaller embedding for each selected $m$. For a
-retrieval adaptation, write
+General-purpose embedders often accept a task instruction. INSTRUCTOR embedded each input together with a description of its task and domain, in one model for a large mixture of tasks [@su2022instructor]. FollowIR found that many tested retrievers used detailed instructions largely as extra keywords, while targeted fine-tuning improved constraint following [@weller2024followir]. If the team prefixes queries with "find the postmortem for this error", that exact text is part of what a query vector means. Paraphrases, negation, and conflicting constraints need their own tests before the team relies on it.
+
+Dimension can also be trained. Matryoshka representation learning attaches the contrastive loss to selected prefixes of the vector, so that the first $m$ coordinates of an embedding also work as a smaller embedding for each chosen $m$:
 
 $$
 z^{(m)}=
@@ -432,129 +196,41 @@ z^{(m)}=
 \mathcal{L}_{\mathrm{NCE}}^{(m)}.
 $$
 
-Here $z\in\mathbb{R}^{d}$ is the full embedding, $z_{1:m}$ is its first $m$
-coordinates, $\mathcal{M}\subseteq\{1,\ldots,d\}$ is the set of trained prefix
-dimensions, $c_m\ge0$ is the weight for prefix $m$, and
-$\mathcal{L}_{\mathrm{NCE}}^{(m)}$ applies the contrastive loss using
-independently normalized $m$-dimensional query and document prefixes. Only
-trained dimensions are promised. Slicing a normalized full vector does not leave
-a normalized prefix, and arbitrary intermediate dimensions are not guaranteed to
-work.
+Here $z\in\mathbb{R}^{d}$ is the full embedding, $z_{1:m}$ is its first $m$ coordinates, $\mathcal{M}$ is the set of trained prefix sizes, $c_m\ge0$ weights prefix $m$, and $\mathcal{L}_{\mathrm{NCE}}^{(m)}$ is the contrastive loss on independently normalized $m$-dimensional prefixes of query and document. Only the trained sizes are promised. Slicing a normalized full vector leaves a vector that is no longer unit length, and an intermediate size nobody trained may not work.
 
-The original Matryoshka work learned coarse-to-fine representations across
-vision and language evaluations and reported strong size and retrieval trade-offs
-on its tested datasets [@kusupati2022matryoshka]. Its main systems benefit is one
-model forward pass that can feed indexes of several supported dimensions. The
-multiple training losses add training cost, and a shorter prefix is not always
-strictly worse or always equal to a separately trained model. Measure
-every offered dimension on the deployment workload.
+Suppose the candidate's full vector has 1,024 coordinates and its trained prefixes are 256, 512, and 1,024. At float32 a prefix of 256 coordinates would give the assistant's index 2.0 GB where the current one takes 6.1 GB. Storing each coordinate in one byte instead, a coarse rounding called scalar quantization that is measured like any other setting, brings it to 0.5 GB. The original Matryoshka work reported strong size and retrieval trade-offs on its tested datasets [@kusupati2022matryoshka], and one forward pass can feed indexes of several dimensions. The several losses add training cost, and a prefix may be worse or no worse than a model trained at that size, so each offered dimension is measured on the team's own queries.
 
-## Indexes make compatibility operational
+## What does a model swap do to 2 million vectors?
 
-For $N$ stored vectors, dimension $d$, and $b$ bytes per coordinate, the raw
-vector payload is
+Suppose a second model also outputs 768 numbers. A query vector from one and chunk vectors from the other have the same shape, the inner product runs, and the scores look ordinary, yet coordinate 17 means unrelated things in the two spaces and the ranking is close to noise. Nothing raises an error. A missing query instruction fails the same quiet way, as do a different pooling rule, truncation limit, or normalization.
 
-$$
-S_{\mathrm{raw}} = N d b \quad\text{bytes}.
-$$
+A vector therefore has meaning only together with everything that produced it: the model and tokenizer revisions, instruction template, pooling, truncation, dimension, normalization, similarity, and numeric precision. The team hashes them as one record, and the `embedding_model_version` that @sec-rag-retrieval stores on every chunk is its short form. The query path compares its hash with the index's and refuses a mismatch. A dimension check cannot catch the failure above, so the team also runs a fixed set of judged queries through exact search after every change, where a mixed-up index shows as recall falling toward chance.
 
-Here $S_{\mathrm{raw}}$ excludes document metadata, graph or inverted-index
-overhead, replicas, centroids, and temporary migration copies. Lower dimension,
-reduced precision, product quantization, and late-interaction compression change
-storage, memory bandwidth, latency, and neighbor recall in different ways. A
-smaller payload is useful only if the resulting end-to-end retrieval quality is
-still acceptable.
+Replacing the model is then a migration of the whole index to a second generation, built beside the first (@sec-retrieval-practice). While both live, the raw vectors take 6.1 GB plus 0.5 GB, and a deletion or a permission change has to reach both generations and every embedding cache, whose keys carry the model hash, the input's content hash, the role, and the tenant.
 
-Changing any `EmbeddingSpec` field creates a new index generation. Do not
-compare query vectors from one model with document vectors from another, even
-when the dimensions match. Build the replacement beside the current index,
-re-embed the complete authorized corpus, and dual-read representative traffic.
-Compare exact vector rankings first, then the rankings of the approximate
-nearest-neighbor (ANN) index, so representation drift is not confused with ANN
-loss. Cut traffic over explicitly and retain a rollback window. Tombstones,
-source updates, and ACL changes must reach every live generation and every
-embedding cache.
+Before cutting over, the team compares exact-search rankings (every stored vector scored), so a change in what the model understands is not confused with the loss an approximate nearest neighbor (ANN) index adds (@sec-rag-retrieval).
 
-Embeddings are derived content, not anonymized content. They inherit the source's
-tenant, authorization, retention, residency, and deletion policy. A vector index
-must not become a path around the authorization invariant in
-@sec-rag-retrieval. Cache keys include the spec hash, input content hash, role,
-instruction version, and tenant or other isolation boundary. Provider logs and
-batching paths need the same data-handling review as any other model call.
-
-## Evaluation must match the use
-
-An aggregate embedding leaderboard is useful for screening candidates;
-deployment selection needs evaluation on the target workload. MTEB demonstrated
-that models which perform well on semantic textual similarity do not necessarily
-dominate clustering, classification, reranking, and retrieval
-[@muennighoff2022mteb]. MMTEB expanded the language and task coverage and showed
-why a single English average is even less informative [@enevoldsen2025mmteb].
-These benchmarks compare many workloads efficiently; they cannot reproduce a
-private corpus, its permissions, its update pattern, or its exact definition of
-relevance.
-
-For a retrieval embedder, freeze the corpus version, chunking, query set,
-relevance judgments, query and document roles, spec hash, and index parameters.
-Then evaluate these boundaries separately:
-
-- **Representation:** exact-search recall@k and nDCG@k, hard-negative error,
-  calibration by score band, and performance against BM25 and the current model.
-- **Approximation:** ANN recall against exact neighbors, empty-result rate,
-  latency, memory, and index-build time at each compression or dimension setting.
-- **Slices:** query intent, document source, length and truncation, language,
-  script, cross-lingual direction, code switching, freshness, and permission
-  cohort. Report the worst material slice as well as the mean.
-- **Operations:** query encoding latency, document throughput, accelerator and
-  CPU cost, raw and total index bytes, cache hit rate, generation age, migration
-  duration, and rollback success.
-- **End to end:** evidence recall after packing, answer quality, citation support,
-  abstention, latency, and cost with the generator and reranker held fixed.
-
-Use paired per-query comparisons and bootstrap confidence intervals. Include
-queries with multiple valid passages and unanswerable queries. Perturb task
-instructions, shorten and lengthen documents, add near duplicates, change a
-fact, delete a source, revoke access, and shift the query language. A model with
-the higher clean average is still the wrong production embedder if it fails
-deletion, one language, or a high-value query cohort.
-
-::: {.callout-important}
-## What's contested
-Whether one general embedding model can serve every task remains unsettled.
-Shared training can transfer useful structure and simplify operations.
-Instruction conditioning can expose several task-specific geometries through one
-checkpoint. Yet symmetric similarity, asymmetric relevance, clustering, and
-classification impose different neighborhoods. MTEB found no single method
-dominated every task in its study, while later large and multilingual models
-changed the frontier without removing that task dependence
-[@muennighoff2022mteb; @enevoldsen2025mmteb]. On the evidence so far, model
-choice is conditional on the task mixture, languages, corpus, and cost envelope
-being measured. The size of the model settles less than it appears to: at the time
-of the MMTEB study the
-best publicly available model was a 560-million-parameter multilingual encoder,
-ahead of decoder-based embedders an order of magnitude larger
-[@enevoldsen2025mmteb], and BEIR found that dense retrievers of its time
-generalized worse than BM25 outside their training domain [@thakur2021beir], so a
-leaderboard won in distribution may not transfer.
-:::
+An embedding is derived content and inherits the source's tenant, authorization, retention, residency, and deletion policy, and a vector index must not become a path around the authorization rule of @sec-rag-retrieval. The payload formula leaves out metadata, replicas, and migration copies, and a smaller payload helps only if retrieval quality survives.
 
 ::: {.callout-tip}
 ## Lower-layer constraint
-The scoring contract sets storage and serving costs. Dimension multiplies the
-raw index payload; pooling and model size set encoding throughput; normalization
-and similarity constrain the search primitive; late interaction multiplies the
-number of stored vectors. These costs reach backward into training through
-Matryoshka losses, distillation, quantization-aware evaluation, and the choice of
-interaction architecture. They reach forward into the retrieval budgets and
-index migrations of @sec-rag-retrieval.
+The embedding choices set storage and serving costs. Dimension multiplies the index, so a cut from 768 to 256 coordinates is a cut of two thirds. Model size sets how fast the corpus can be re-encoded, and late interaction multiplies the index bytes by about 21 at the sizes above. Those costs reach back into training, which is why prefix losses exist. They reach forward into the index migrations of @sec-retrieval-practice.
 :::
 
-An embedder produces a versioned score under the scoring contract of one task.
-Retrieval uses that score to select evidence and remains responsible for
-authorization, freshness, fusion, and abstention. The next chapter,
-@sec-context-engineering, starts after retrieval has selected evidence and asks
-how instructions, history, tool results, and retrieved material should share a
-bounded working context.
+## How does the team know the new model is better?
+
+A leaderboard screens candidates, and deployment needs the target workload. MTEB showed that models that do well on semantic textual similarity do not necessarily lead on clustering, classification, reranking, and retrieval [@muennighoff2022mteb], and MMTEB widened the languages and tasks, which makes one English average say even less [@enevoldsen2025mmteb].
+
+The team freezes the corpus version, chunking, judged queries, query and document roles, model hash, and index parameters, and measures two things apart. The first is representation: exact-search recall@k and nDCG@k against BM25 and the current model, plus the hard cases, such as whether the near-duplicate postmortem of the wrong service ranks above the right one. The second is approximation: ANN recall against the exact neighbors at each compression or dimension setting, with latency, memory, and build time.
+
+The mean hides slices. Queries that name an error code such as E-4417 are where a dense model can lose to BM25, so that group is scored alone, and the test that matters is the fused result of both channels. If the runbooks come in more than one language, each language and each cross-language direction gets its own number, because an average hides a slice that collapsed. The test set also deletes a source and revokes access and expects the vector to disappear from results. A model with the higher clean average is still the wrong embedder if it fails a language, a deletion, or the cohort that asks the most.
+
+Comparisons are per query, with bootstrap confidence intervals (@sec-statistical-reliability), and the query set includes queries with several valid passages and queries with no answer. Whether the right passage survives packing and generation is an end-to-end question that @sec-rag-retrieval localizes stage by stage.
+
+::: {.callout-important}
+## What's contested
+Whether one general embedding model can serve every task remains unsettled. Shared training can transfer structure and simplify operations, and instructions can expose several task-specific geometries through one checkpoint. Yet symmetric similarity, asymmetric relevance, clustering, and classification impose different neighborhoods. Later large and multilingual models moved the frontier without removing the task dependence MTEB found [@muennighoff2022mteb; @enevoldsen2025mmteb]. Size settles less than it appears to: at the time of the MMTEB study the best publicly available model was a 560-million-parameter multilingual encoder, although models with billions of parameters led on some language subsets and task categories [@enevoldsen2025mmteb]. BEIR found BM25 a robust baseline and dense retrievers of its time often underperforming other approaches outside their training domain [@thakur2021beir], so a leaderboard won in distribution may not transfer.
+:::
 
 ## Further reading
 
