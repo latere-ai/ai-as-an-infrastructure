@@ -18,6 +18,10 @@ committed: the commit log already holds that.
     HR-software company sells in the European Union and in Colorado: which
     kind of source each rule is, the AI Act's parallel classifications, how
     roles move along the value chain, and how a provision becomes evidence.
+  - *The Compute Frontier* follows one decode step and one prefill step of
+    a 64-billion-parameter model across four, eight, and sixteen H100s and
+    then a GB300 rack, and names the term that sets the step time at each
+    change: memory bandwidth, arithmetic, or the startup delay of a network.
 
 ### Fixed
 
