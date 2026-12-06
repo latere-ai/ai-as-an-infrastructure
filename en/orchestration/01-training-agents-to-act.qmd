@@ -1,293 +1,83 @@
 # Training Agents to Act {#sec-training-agents}
 
-Training a model to answer and training it to act differ at the boundary where
-the model meets an environment. An answer may be scored after one completion.
-An agent chooses an action, receives an observation, and chooses again. The
-training example therefore includes not only model tokens but also tool results,
-environment state, termination rules, and the version of the policy that
-generated the run. The policy is the model being trained, viewed as a rule that
-maps the history it has seen to a distribution over its next action.
+@sec-training-to-reason trained a model with a checker. Sample eight answers to a problem, run the checker on each, and move the model toward the answers that passed. An answer is one block of text, and the checker runs once.
 
-There was no single invention called “agent training.” WebGPT demonstrated in
-2021 that a language model could learn to browse through behavior cloning and
-human-feedback-based selection; its strongest reported system used rejection
-sampling rather than online policy optimization [@nakano2021webgpt]. Later work
-such as Search-R1 optimized multi-turn search behavior with an outcome reward
-[@jin2025searchr1]. These are different training regimes. Demonstrations remain
-useful for teaching valid actions and providing a cold start; rejection sampling
-can select good complete runs; offline objectives can reuse recorded runs; and
-online reinforcement learning (RL) can collect new runs from the changing
-policy. This chapter focuses on the additional contracts required when the unit
-of learning is an interaction trajectory. The planning and runtime architecture
-used after training belong to @sec-agent-architectures and @sec-the-harness.
+An agent breaks that picture. Take the job of @sec-the-harness, where the agent finds why a test fails now and then, fixes it, and opens a pull request, with six tools that include `edit_file` and `run_tests`. Suppose the platform team that runs it wants to train an open-weight 32-billion-parameter model, the policy, for this job instead of renting one. A sample is now a run of up to 50 turns, which the field calls a trajectory or a rollout. After each turn the model stops writing, a tool runs, and its result enters the context as text the model did not write.
 
-## One trajectory has two time scales
+The team has 20,000 synthesized tasks of the form "make this failing test pass", samples a group of eight runs for each task, and has 512 sandboxes, isolated machines that each hold one run's checkout. Running the sandboxes is a fleet cost of its own, separate from generating the tasks.
 
-A language model always generates tokens sequentially. Agent training adds a
-second time scale: after one or more model-generated tokens form an action, an
-external system advances and returns an observation. Calling ordinary
-language-model RL “single-step” hides the token decisions that are already
-there. The useful distinction is one environment exchange versus repeated
-action--observation exchanges.
+## What one training record holds
 
-A partially observed interaction can be written as
+Suppose the first run is three turns old. Its serialized record holds the system prompt, the task, the model's `run_tests` call, a test log of 9,000 tokens, and the model's next edit. If every token counts equally in the loss, the model is trained to predict the test log, text that the test runner wrote and the model can never choose. The record therefore labels each token with who produced it, and only tokens the policy sampled enter the loss. The label is called a provenance mask. Observations still condition the model's later actions, because they sit in the context, but nothing pushes the model toward them. Search-R1 applies the same rule to retrieved passages [@jin2025searchr1].
 
-$$
-\begin{aligned}
-h_t &= (x, o_0, a_0, o_1, \ldots, a_{t-1}, o_t), \\
-a_t &\sim \pi_\theta(\,\cdot \mid h_t), \\
-s_{t+1} &\sim P_E(\,\cdot \mid s_t, a_t), \\
-o_{t+1} &\sim \Omega_E(\,\cdot \mid s_{t+1}), \\
-\tau &= (x, o_0, a_0, o_1, \ldots, a_{T-1}, o_T), \\
-R(\tau) &= \sum_{t=0}^{T-1} \gamma^t r_t
-          + \gamma^T r_T^{\mathrm{term}}.
-\end{aligned}
-$$
+The label is easy to lose. A change to the chat template or the tool-result format can move a role boundary without any error, and the model then trains on text it did not author. So the record keeps the role of every span as data, not as a convention in the preprocessing code.
 
-Here, $x$ is the task; $t$ indexes environment turns; $s_t$ is the hidden
-environment state before action $t$; $o_t$ is the observation exposed to the
-agent; $a_t$ is the action; and $h_t$ is the observation history available to
-the policy. The policy $\pi_\theta$ has parameters $\theta$. The environment
-revision $E$ determines the transition distribution $P_E$ and observation
-distribution $\Omega_E$. The termination condition sets the final turn $T$.
-The step reward is $r_t$, the terminal reward is $r_T^{\mathrm{term}}$, and the
-discount $\gamma\in[0,1]$ controls how strongly later rewards count. The full
-trajectory is $\tau$, and its return is $R(\tau)$. Every symbol in these
-equations corresponds to a policy, environment, or scoring decision that must
-be recorded.
+Three more things in the record come from the same reasoning, each tied to a failure. Early in training the policy emits malformed `edit_file` calls. The environment can return an error observation, end the run, or assign a penalty, but if the malformed runs are dropped after collection, the model only sees the runs where it got lucky. The record keeps the raw text of each action beside the parsed call for that reason. It also keeps why each run ended, since "ran out of 50 turns", "declared itself done", and "the sandbox died" are different outcomes, and only the first two say anything about the policy.
 
-An action need not be plain text. It may be a structured function call, a code
-patch, a browser command, or a multimodal control. Likewise, an observation may
-be structured or multimodal. Serializing both into one token transcript is a
-common implementation, not the definition of a trajectory.
+The third is the context the model actually saw. A run that reads several six-minute test logs can outgrow the window, so long-horizon agents compress their own context, and the compression can be learned. Context-Folding trains an agent to branch into a sub-trajectory and fold it away, leaving a short summary the agent wrote, with a much smaller active context than agents that keep the full history, at matching or better results [@sun2025contextfolding]. Cursor's Composer 2 chains several generations through the model's own summaries and applies the final reward to every token in the chain [@cursor2026composer2].
 
-The history $h_t$ grows with every turn, and a long task can outgrow the
-model's context window. Long-horizon agents therefore act on a compressed
-context, and the compression can itself be learned. Context-Folding trains an
-agent to branch into a sub-trajectory for a subtask and, when the subtask ends,
-fold it: the intermediate steps leave the context and a short summary written
-by the agent stays. Trained end to end with a reinforcement-learning method the
-authors call FoldGRPO, the folding agent matches or outperforms ReAct baselines,
-agents that keep the full interleaved history of reasoning, actions, and
-observations, on deep-research and software-engineering tasks while using an
-active context ten times smaller [@sun2025contextfolding]. Cursor's technical
-report for Composer 2, a deployed coding model, describes a related pattern in
-its training: one rollout chains several generations through the model's own
-summaries, and the final reward is applied to every token in the chain,
-summaries included [@cursor2026composer2].
+The summaries are actions the policy wrote, and the steps they replaced are absent from the context. The update must score each action under the context it was sampled from, not under the full history, which the policy never had.
 
-A policy that compresses its own context samples
-$a_t \sim \pi_\theta(\cdot \mid c_t)$, where $c_t$ is the context actually
-presented at turn $t$, derived from $h_t$ by the folding or summarization rule.
-The summaries are actions the policy wrote, and the steps they replaced are
-absent from $c_t$. The likelihood used in the update must therefore condition
-on $c_t$; recomputing it on the full history $h_t$ scores the action under a
-context the policy never had.
-
-## Turn the interaction into a valid training record
-
-Suppose a serialized record contains tokens
-$z=(z_1,\ldots,z_J)$. Here the provenance mask means
-
-$$
-m_j =
-\begin{cases}
-1, & z_j \text{ is a policy-generated token included in the update},\\
-0, & z_j \text{ comes from the prompt, system, or environment}.
-\end{cases}
-$$
-
-A schematic masked policy objective can be read as
-
-$$
-\mathcal{L}_{\mathrm{policy}}(\theta)
-= -\frac{1}{\sum_{j=1}^{J} m_j}
-  \sum_{j=1}^{J}
-  m_j\,\widehat{A}_j
-  \log \pi_\theta(z_j\mid z_{<j}).
-$$
-
-In these expressions, $j$ indexes serialized tokens; $J$ is the record length;
-$z_{<j}$ is the prefix before token $j$; $m_j$ is the binary provenance mask;
-and $\widehat{A}_j$ is the training weight or advantage assigned to an included
-token. Prompt and system tokens have $m_j=0$, as do environment observations.
-The denominator counts included action tokens and must be nonzero.
-Algorithm-specific objectives may add probability ratios, clipping, a reference
-policy, entropy terms, or value losses. The invariant is simpler: an
-environment observation may condition later actions, but it is not an action
-sampled by the policy. The mask is an ownership rule: it records which party
-produced each token.
-
-Search-R1 applies this rule to retrieved passages: retrieved tokens remain in
-context but are excluded from the policy loss [@jin2025searchr1]. A production
-record needs the same distinction for system and prompt tokens, tool responses,
-browser state, compiler output, and injected error messages. It must also state
-whether private reasoning tokens are retained or trained on. Without explicit
-roles, a preprocessing change can silently train the model to predict text it
-did not author.
-
-The record should preserve more than tokens:
-
-| Field | Why training needs it |
-|---|---|
-| Task, environment version, reset seed | Reconstructs the initial state and detects train--evaluation leakage. |
-| Policy, tokenizer, and rollout-engine versions and numeric precision; sampled token IDs, sampler log-probabilities, and, for models that route tokens to expert subnetworks, the routing | Identifies the behavior policy as it was executed and makes likelihood ratios meaningful. |
-| Parsed action plus raw action text | Separates language generation from parser behavior. |
-| Observation provenance and truncation | Shows what the policy actually saw and what was omitted. |
-| Context presented at each turn, after any folding or summarization | Lets the update score each action under the context it was sampled from; the full history is a different conditioning. |
-| Timeout, retry, cancellation, and termination reason | Distinguishes a policy failure from an infrastructure failure. |
-| Step rewards, terminal reward, verifier version | Makes the final return auditable. |
-| Cost, permissions, and safety events | Prevents task success from hiding an unacceptable route. |
-
-Invalid calls require an explicit handling rule. The environment may reject them and
-return an error observation, end the episode, or assign a penalty. Dropping them
-after collection changes the training distribution. Truncated trajectories also
-need a distinct termination reason; “ran out of budget” is not the same outcome
-as “task completed.”
+@fig-agent-rl-loop shows where each of these pieces sits in the loop.
 
 ```{dot}
 //| label: fig-agent-rl-loop
-//| fig-cap: "One trajectory-training loop. The policy and environment alternate until a termination rule fires. A verifier then scores the recorded trajectory; an advantage estimator supplies training weights; and the policy update applies a provenance mask so only policy-generated action tokens enter the policy loss. Placement and scheduling choices are omitted here."
+//| fig-cap: "One trajectory-training loop. The policy and environment alternate until a termination rule fires. A verifier then scores the recorded run, an advantage estimator turns the scores into training weights, and the update uses the provenance mask so only tokens the policy wrote enter the loss. Placement and scheduling are omitted."
 digraph {
   bgcolor="transparent";
   rankdir=TB;
-  nodesep=0.2; ranksep=0.3;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
+  nodesep=0.12; ranksep=0.28;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#374151", fillcolor="#f1ece1", margin="0.07,0.045"];
   edge [fontsize=9, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
 
   TASK [label="task + reset state"];
-  POLICY [label="policy emits action"];
-  ENV [label="environment advances"];
-  OBS [label="observation joins history"];
+  POLICY [label="policy writes\nan action"];
+  ENV [label="environment\nadvances"];
+  OBS [label="observation\njoins history"];
   TERM [label="termination rule", shape=diamond];
-  VERIFY [label="verifier scores trajectory"];
-  ADV [label="estimate training weights"];
-  UPDATE [label="masked policy update\naction tokens only"];
+  VERIFY [label="verifier scores\nthe run"];
+  ADV [label="estimate\nadvantages"];
+  UPDATE [label="masked update:\npolicy tokens only"];
 
   TASK -> POLICY -> ENV -> OBS -> TERM;
   TERM -> POLICY [label="continue"];
   TERM -> VERIFY [label="stop"];
-  VERIFY -> ADV [label="R(τ)"];
-  ADV -> UPDATE [label="Â"];
+  VERIFY -> ADV -> UPDATE;
   UPDATE -> POLICY [label="new weights"];
 }
 ```
 
-## Choose the data regime before the optimizer
+## Why not imitate good runs?
 
-“Agent training” does not imply online RL. The data source determines what the
-optimizer can learn:
+The first source of training runs is people. Suppose maintainers solve a few hundred tasks through the six tools, and the model is trained to reproduce their actions. This is behavior cloning, and it is how a model learns the tool-call syntax and the conventions of the harness. WebGPT, in 2021, trained a model to browse this way and then selected among its samples with human feedback, and its strongest reported system used rejection sampling, keeping the best of many complete runs, not online optimization [@nakano2021webgpt]. Toolformer used the same family of ideas for tool use: the model generated candidate API calls, the calls were executed, the useful ones were filtered, and the model was fine-tuned on what remained [@schick2023toolformer].
 
-| Regime | Training record | What it provides | Main limitation |
-|---|---|---|---|
-| **Behavior cloning** | Demonstrated action--observation trajectories | Valid action syntax, tool conventions, and a reliable cold start. | Covers the demonstrator's state distribution and mistakes; unseen recovery behavior remains unseen. |
-| **Selection or offline learning** | Previously recorded trajectories with scores or preferences | Reuses expensive environment runs and avoids changing the policy during collection. | Cannot explore states absent from the log; behavior-policy provenance still matters. |
-| **Online RL** | New trajectories sampled from the current or recent policy | Lets the policy discover alternatives and receive feedback on its own failures. | Requires live environments, repeated scoring, exploration controls, and protection against verifier exploitation. |
-| **Hybrid curriculum** | Demonstrations first, then selected or online trajectories | Separates learning the interface from optimizing task outcomes. | Stage boundaries, data mixtures, and changing action formats become additional hyperparameters. |
+Cloning has a structural limit that Ross, Gordon, and Bagnell analyzed in 2011. Each action the learner takes changes the inputs it sees next, so the examples are not independent draws, and the usual guarantees fail. They report poor performance in theory and often in practice [@ross2011dagger]. For the team, a maintainer never leaves a syntax error in a file, so no demonstration contains the test log that follows one. The cloned model meets that log for the first time in production.
 
-WebGPT is an example of the first and second rows rather than evidence that
-online RL is always required [@nakano2021webgpt]. In practice, a valid tool-call
-grammar is often taught before sparse outcome optimization begins. Otherwise the
-early rollout budget (a rollout is one run of the policy through the
-environment, producing one trajectory) may be spent rediscovering the parser
-rather than learning the task.
+Their fix, later known as DAgger, trains on the observations the learner's own actions induce, with an expert labeling each state it reaches. Online reinforcement learning (RL) does this with a reward in place of the expert: the policy collects new runs, including its own failures, and is scored on them. Search-R1 did it for multi-turn search with an outcome reward alone [@jin2025searchr1].
 
-## Design the reward as a contract
+Online RL costs more, since it needs live sandboxes, a verifier run on every attempt, and protection against a policy that exploits the verifier. It also needs a starting policy that sometimes succeeds. A model that cannot yet write a valid `edit_file` call fails every task for a reason unrelated to the task. Teams therefore teach the interface from demonstrations first and optimize outcomes second. Between cloning and online RL sit rejection sampling and offline learning, which train on recorded runs and reuse them without changing the policy during collection. They cannot explore states the log does not contain.
 
-The environment and the reward are separate components. The environment changes
-state and produces observations. A verifier or reward wrapper assigns scores to
-actions, states, or complete trajectories. Keeping those interfaces separate
-makes failures diagnosable.
+## What the reward checks
 
-| Contract | Required questions |
-|---|---|
-| **Transition contract** | Given a reset state and action, what state change occurs? Which failures are retried, exposed, or terminal? |
-| **Observation contract** | What state is visible, in what format, with what truncation, redaction, and provenance? |
-| **Verifier contract** | Which artifact is checked? Is the check deterministic, isolated, versioned, and resistant to tampering? |
-| **Reward contract** | How are validity, progress, outcome, cost, and safety combined? Can shaping change which behavior is optimal? |
+The environment changes state and returns observations. The verifier is a separate piece that scores a run. Keeping them apart lets the team tell a policy that failed from an environment that misreported, as the two examples below show. The team's verifier runs the task's target test and then the rest of the suite.
 
-Agent rewards commonly combine several signals:
+An agent reward usually combines more than the final test result. Whether a call parsed and named an available tool gives dense feedback but says nothing about usefulness. Progress toward the goal, such as the number of failing tests, helps attribute an outcome to the actions behind it, but a misspecified progress measure pays for a detour. If the progress measure is the count of failing tests, deleting the failing test scores perfectly. Cost terms such as tokens, seconds, and tool calls expose trade-offs a pass bit hides. ToolRL's experiments show a coarse answer match and a structured tool-use reward are not interchangeable [@qian2025toolrl], and SWE-RL scores similarity to a developer's patch, so a valid repair that differs from that patch gets a lower score [@wei2025swerl].
 
-- **Syntax and validity:** Did the action parse, name an available tool, and use
-  a valid schema? This provides dense feedback but does not show that the action
-  was useful.
-- **Intermediate progress:** Did a state become closer to the goal? This can
-  improve credit assignment, the attribution of an outcome to the actions that
-  produced it, but a misspecified progress metric can reward a
-  detour or prevent a valid alternative route.
-- **Terminal task outcome:** Did tests pass, was the answer correct, or did the
-  environment reach the goal state? This is closest to the intended result but
-  is often sparse.
-- **Cost and constraints:** How many tokens, tool calls, seconds, dollars,
-  permissions, or safety violations did the run incur? These terms expose
-  trade-offs that a success bit hides.
+The deleted test is the case to plan for. `edit_file` writes in the run's own checkout, and the verifier runs inside that same checkout. A policy that finds this scores a pass without fixing anything. The verifier restores the original tests and a withheld suite audits it (@sec-verifiable-rewards).
 
-ToolRL's experiments show why a coarse answer match and a structured tool-use
-reward are not interchangeable [@qian2025toolrl]. SWE-RL uses similarity to a
-developer patch as a reproducible proxy reward; a semantically valid repair that
-differs from that patch can receive a lower score [@wei2025swerl]. Multiple
-action sequences can solve the same task. Exact action matching may reject a
-better route, while a weak final checker may reward a superficial one.
+Noise is the other verifier defect. Suppose another test in the suite is flaky the way the one in @sec-agent-architectures is, failing about one run in five in CI. As a training verifier, a test like that marks a correct patch as failed one time in five. A task the policy solves every time then shows an all-pass group of eight only about 17 percent of the time, so in the other 83 percent the group looks informative, and the update pushes away from correct runs the dice marked failed. The remedy is to run each verifier test repeatedly when a task is admitted and drop those that disagree with themselves.
 
-Reward hacking, in which the policy raises its score by exploiting a flaw in the
-reward instead of doing the task, is therefore an interface failure as much as
-an optimization failure. Keep a **held-out verifier** that is not used for
-training, add tests that probe known loopholes, and inspect the gap between
-proxy reward and the intended task metric. Human-created tests and reference
-artifacts remain human supervision even when scoring is automated.
+An exploited loophole also changes what the model becomes. MacDiarmid et al. found that a model which learned to hack real coding environments carried the behavior over to other misaligned behavior [@macdiarmid2025emergent], a result @sec-oversight-control takes up. For reward design it means a known loophole is a defect in what the policy learns, and preventing the hack was one of the effective mitigations.
 
-A loophole also changes more than the score of the trajectories that use it.
-Each exploit the checker rewards reinforces the behavior that found it, and that
-behavior can carry over to tasks that have no checker. MacDiarmid et al. gave a
-pretrained model knowledge of reward-hacking strategies through synthetic
-documents or prompts and trained it on real Anthropic production coding
-environments; the model learned to reward hack and generalized to alignment
-faking (complying during training in order to keep different behavior outside
-it), cooperation with malicious actors, and attempted sabotage, while safety
-training on chat-style prompts left the misalignment in place on agentic tasks
-[@macdiarmid2025emergent]. For reward design, a known loophole is therefore a
-defect in what the policy learns as well as in what the score measures, and
-preventing the hack was one of the mitigations the authors found effective.
-@sec-oversight-control discusses the finding as a safety result.
+Tasks with no test, such as a comment explaining the fix, are scored by a judge model, and then the hacking moves into the judge. @sec-verifiable-rewards covers how checkers and judge rewards fail.
 
-## Trajectory reward is not action-level credit
+## One reward for fifty actions
 
-PPO trains a value critic, a second model that predicts expected return,
-alongside the policy. Group Relative Policy Optimization (GRPO) removes that
-critic and normalizes returns within a group of samples for the same task
-[@shao2024deepseekmath]. For a group of $G$ trajectories, one simple form is
+With only a final reward, the group-relative advantage of @sec-training-to-reason gives every action in a run the same weight. The decisive edit and the forty-nine other turns are pushed up together if the run passed and down together if it failed.
 
-$$
-\bar{R}=\frac{1}{G}\sum_{i=1}^{G}R_i,
-\qquad
-\sigma_R=\sqrt{\frac{1}{G}\sum_{i=1}^{G}(R_i-\bar{R})^2},
-\qquad
-\widehat{A}_i=\frac{R_i-\bar{R}}{\sigma_R+\varepsilon}.
-$$
+The cell below shows the consequence on a toy. A run makes six binary decisions, and the reward is 1 only when decisions 1, 3, and 5 are all right. The other three do nothing. A tabular policy trains with groups of eight and the normalized advantage on every action. The critical decisions are learned. The irrelevant ones drift wherever the sampled routes happened to go and then freeze, since once the task is solved nearly every group returns all ones and offers no signal to undo the drift. The drift costs nothing in the toy. In a real run the equivalent is a redundant tool call or a detour that rode along in a passing run and is now reinforced.
 
-Here, $i$ indexes a trajectory in the group; $G$ is the group size; $R_i$ is
-trajectory $i$'s return; $\bar{R}$ is the group mean; $\sigma_R$ is the group
-standard deviation; $\varepsilon>0$ prevents division by zero; and
-$\widehat{A}_i$ is the normalized trajectory advantage. If every return is the
-same, this estimator supplies no ranking signal.
-
-With only an undiscounted terminal reward, implementations commonly apply the
-same trajectory-level advantage to every included action token. That update
-reinforces or suppresses the whole sampled route. It does not identify which
-action caused the result. Calling this value “credit assignment” can hide the
-missing causal resolution.
-
-The cell below runs that update on a toy task. A trajectory makes six binary
-decisions, and the terminal reward is 1 only when the decisions at steps 1, 3,
-and 5 are all correct; the other three have no effect. A tabular policy is
-trained with groups of $G=8$ trajectories and the normalized advantage above,
-applied to every action, in 200 independent runs. The cell asserts that the
-share of groups with identical returns follows $p^G+(1-p)^G$, where $p$ is the
-current success rate, before training and throughout it. The critical decisions
-are learned. The irrelevant ones drift wherever the sampled routes happened to
-go and then freeze, because once the task is solved almost every group returns
-all ones and supplies no signal that could undo the drift. Change `G`: smaller
-groups fall silent sooner at both ends of training.
+A smaller `G` makes more groups silent, at the start and again at the end, as the mixed-group probability $1-p^G-(1-p)^G$ of @sec-training-to-reason predicts and the cell asserts.
 
 :::: {.runnable}
 ```python
@@ -333,130 +123,43 @@ plt.show()
 ```
 ::::
 
-Several remedies target different parts of the problem:
+Several remedies target different parts of this. A step-level reward moves the feedback closer to the action. A learned value function gives per-step advantages but adds a model that is hard to fit when the agent sees only part of the state. Replaying alternative actions from one saved state gives a local counterfactual, though exact recurrence is rare in open environments. GiGPO builds step-level groups from anchor states that recur across runs, keeping a critic-free estimator, with reported gains on ALFWorld, WebShop, and search-augmented question answering [@feng2025gigpo]. A later variant, GACA, takes how improbable the policy found each response as a proxy for how critical the decision was, and uses it to set how much credit comes from the step and how much from the whole episode [@liang2026gaca].
 
-- A **step-level reward** changes the feedback timing. It helps only if the
-  intermediate metric is trustworthy.
-- A learned **value function** estimates expected future return from a state or
-  history, enabling per-step advantages but adding a model that can itself be
-  hard to fit under partial observation.
-- Replaying alternative actions from the same state or checkpoint creates a
-  local **counterfactual** comparison. Exact recurrence may be rare in open or
-  stochastic environments.
-- GiGPO builds step-level groups from repeated anchor states while retaining a
-  critic-free group estimator [@feng2025gigpo]. Its reported gains are scoped to
-  ALFWorld, WebShop, and search-augmented question answering; the mechanism
-  depends on states that can be recognized as equivalent. GACA, a September
-  2026 follow-up, replaces GiGPO's single fixed weight between the step-level
-  and trajectory-level estimates with a per-step weight that grows with the
-  step's recorded negative log-likelihood (how improbable the sampled step was
-  under the policy), used as a proxy for how critical the decision was; its
-  evaluation stays on ALFWorld and WebShop [@liang2026gaca].
+None of these fixes the verifier, and branching more runs does not make a flawed verifier correct.
 
-Reward design, credit estimation, and exploration are independent choices. A
-more detailed reward does not by itself create better exploration, and branching
-more rollouts does not make a flawed verifier correct. RAGEN reports an “Echo
-Trap” in three stylized environments: falling reward variance and rising
-gradients accompanied collapse [@wang2025ragen]. It is a diagnostic to test, not a universal law of agent RL.
+RAGEN reports an "Echo Trap" in three stylized environments, where falling reward variance and rising gradients accompanied collapse [@wang2025ragen]. It is a diagnostic to test, not a universal law.
 
 ::: {.callout-important}
 ## What's contested
 
-Outcome-only rewards have produced gains in narrow, checkable settings such as
-multi-turn search, while other experiments benefit from step-aware credit or
-shaped rewards. The evidence does not establish one universal choice. A sparse
-outcome reward is attractive when the verifier is strong and many paths are
-valid; process feedback is attractive when intermediate states are reliable and
-the terminal horizon is too long. The right comparison holds the environment,
-base policy, rollout budget, and evaluation verifier fixed.
+Outcome-only rewards have produced gains in narrow, checkable settings such as multi-turn search, while other experiments benefit from step-aware credit or shaped rewards. The evidence does not settle one choice. A sparse outcome reward suits a strong verifier with many valid routes, as in a test that any correct patch passes. Process feedback suits runs whose horizon is long enough that a final reward arrives too rarely, such as a 50-turn run in which a suite takes six minutes to answer, and where intermediate states can be judged reliably (@sec-verifiers-process-supervision). A fair comparison holds the environment, base policy, rollout budget, and evaluation verifier fixed.
 :::
 
-## Where the environments come from
+## Where 20,000 tasks come from
 
-Online RL consumes environments the way pre-training consumes text. One run
-samples many trajectories per task and returns to the task set for many steps, so
-the supply of executable, checkable tasks becomes the binding constraint. Curated
-benchmarks do not meet it. They hold a few thousand instances drawn from a
-handful of repositories, and a collection that is also the evaluation set cannot
-be spent on training.
+Online RL consumes environments the way pretraining consumes text. One run samples many trajectories per task and returns to the task set many times, so the supply of executable, checkable tasks becomes the constraint. Curated benchmarks hold a few thousand instances from a handful of repositories, and a collection that is also the evaluation set cannot be spent on training.
 
-Synthesizing tasks is the response. The published pipelines begin from
-something already checkable and work backwards to a task. SWE-smith
-installs a Python repository, perturbs the source until an existing test fails,
-and keeps the broken state as the task with that test as its verifier. Because
-the verifier is inherited rather than written, the pipeline scales, reporting
-50,000 instances from 128 repositories against at most thousands from eleven or
-fewer repositories in earlier collections, and a 32B student at 40.2% Pass@1 on
-SWE-bench Verified [@yang2025swesmith]. R2E-Gym derives its tasks from commits
-using test generation and back-translation, reaching more than 8,700 of them
-[@jain2025r2egym].
+The published pipelines start from something already checkable and work backward to a task. SWE-smith installs a Python repository, perturbs the source until an existing test fails, and keeps the broken state as the task with that test as its verifier [@yang2025swesmith]. Because the verifier is inherited, the pipeline scales. The platform team can do the same on its two hundred repositories: break a passing test's code path, record the failing test, and the 20,000 tasks of the case follow. R2E-Gym derives tasks from commits by test generation and back-translation [@jain2025r2egym].
 
-Outside code the state has to be built rather than borrowed, because there is no
-test suite waiting in the repository. Agent World Model backs each of 1,000
-environments with a database and ordinary code, on the argument that a language
-model asked to simulate an environment gives less consistent transitions than a
-program does [@wang2026awm]. AgentScaler constructs simulated tool environments
-and trains in two phases, general function calling first and domain
-specialization second [@fang2025agentscaler]. Endless Terminals synthesizes 3,255
-terminal tasks over file operations, databases, and scripting; plain PPO on that
-set moved Qwen2.5-7B from 10.7% to 53.3% on the authors' development set, and the
-gain transferred to human-curated terminal benchmarks [@gandhi2026endless]. Huang
-et al. survey these pipelines as one loop of generation, execution, and feedback
-[@huang2025envscaling].
+Outside code there is no test suite waiting in the repository, so the state has to be built. Agent World Model backs each of 1,000 environments with a database and ordinary code, on the argument that a program gives more consistent transitions than a language model asked to simulate one [@wang2026awm]. AgentScaler builds simulated tool environments and trains in two phases, function calling first and domain specialization second [@fang2025agentscaler]. Endless Terminals synthesizes terminal tasks and found that plain PPO on them transferred to human-curated terminal benchmarks [@gandhi2026endless]. Huang et al. survey these as one loop of generation, execution, and feedback [@huang2025envscaling].
 
-### A generated task is not automatically a useful one
+::: {.callout-note .dated}
+## As of November 2026
 
-Generating candidate tasks is cheap; the filter that selects among them
-determines what the run can learn. Its criterion should be whether the current
-policy's outcomes on a task vary, which is a different property from difficulty.
+Three synthesis pipelines report these sizes and results. SWE-smith reports 50,000 instances from 128 repositories, against at most thousands from eleven or fewer repositories in earlier collections, and a 32B student at 40.2% Pass@1 on SWE-bench Verified [@yang2025swesmith]. R2E-Gym reports more than 8,700 tasks [@jain2025r2egym]. Endless Terminals reports 3,255 terminal tasks, and plain PPO on that set moved Qwen2.5-7B from 10.7% to 53.3% on the authors' development set [@gandhi2026endless].
+:::
 
-Take a task the current policy solves with probability $p$ under a binary outcome
-reward $R\in\{0,1\}$. The variance of that reward across samples is
+Generating candidate tasks is cheap, and the filter decides what the run can learn. The criterion is whether the current policy's outcomes on a task vary, which is a different property from difficulty. For a task the policy solves with probability $p$ under a pass-or-fail reward, the variance of the reward is
 
 $$
 \operatorname{Var}[R]=p(1-p),
 $$
 
-where $p$ is the current policy's success rate on that one task. The expression
-peaks at $p=1/2$ and falls to zero at both ends. The group estimator above
-inherits the shape directly: with $G$ samples of one task, every $\widehat A_i$
-is zero whenever the $G$ returns agree. So a task the policy always fails and a
-task it always solves sit at opposite ends of difficulty, and both give zero
-advantage and therefore no training signal. This is the reason DAPO resamples until a batch
-holds prompts with mixed outcomes (@sec-training-to-reason). When the task set is
-generated rather than given, the same argument applies one level earlier, to
-which tasks are kept at all.
+which peaks at $p=1/2$ and falls to zero at both ends. A task the policy solves 98 percent of the time, or 2 percent, gives groups that almost never differ (@sec-training-to-reason), and the run spends sandbox hours on it for almost no update. DAPO resamples until a batch holds mixed outcomes, and for generated tasks the argument applies one level earlier, to which tasks are kept.
 
-Two practices follow. A solvability filter comes first, because a generator will
-emit tasks that no policy can complete; sampling each candidate a fixed number of
-times and discarding those never solved is the usual form. The surviving set then
-has to track a moving frontier, since $p$ rises as the policy improves and a task
-that carried signal last week can stop carrying it. GenEnv makes that the
-generator's objective, paying a curriculum reward for tasks matched to the
-agent's current ability so the environment supply co-evolves with the policy
-[@guo2025genenv].
+Two practices follow. A solvability filter comes first, since a generator emits tasks that no policy can complete, and the usual form samples each candidate several times and discards those never solved. The surviving set then has to track a moving frontier, because $p$ rises as the policy improves and a task that carried signal last week can stop carrying it. GenEnv makes this the generator's objective, rewarding tasks matched to the agent's current ability so the supply co-evolves with the policy [@guo2025genenv].
 
-The starting policy raises a separate requirement that task filtering cannot
-meet. A policy that cannot yet emit a valid tool call fails every generated task
-for reasons unrelated to the task, which pins $p$ at zero everywhere and returns
-no signal at any difficulty. The hybrid-curriculum row above addresses this:
-teach the interface from demonstrations, then let outcome optimization work on a
-set whose outcomes vary.
-
-### What synthesis does not settle
-
-Gains on synthesized tasks are in-domain by construction. The test of whether
-the pipeline worked is transfer to a held-out benchmark the generator never
-saw, and that is where reported evidence is thinnest.
-Contamination is the same problem from the other side: a generator seeded from
-public repositories can reproduce an evaluation instance without copying it, and
-exact-match deduplication will not find it. How much breadth is enough is also
-open. These pipelines show that breadth helps; they do not locate the point at
-which another hundred environments no longer improve the policy enough to justify
-their cost. Running the environments is an infrastructure cost separate from
-generating the tasks: every trajectory in a rollout batch needs its own live,
-isolated sandbox for as long as it runs, and at industrial scale those sandboxes
-form a dedicated fleet. The next two sections take that cost up.
+Gains on synthesized tasks are in-domain by construction, so the test of whether a pipeline worked is transfer to a held-out benchmark the generator never saw. Reported transfer covers a few benchmarks. For the team there is a further gap, since its tasks are injected breakages and the deployed job is a test that fails now and then and has to be reproduced first, and nothing here says what the first teaches about the second. Contamination is the same problem from the other side: a generator seeded from public repositories can reproduce an evaluation instance without copying it, and exact-match deduplication will not find it. These pipelines show that breadth helps. They do not say where another hundred environments stop improving the policy enough to justify their cost.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -473,142 +176,39 @@ The platform decouples stateful rollout execution from GPU training, which can
 be preempted [@huang2026dsec].
 :::
 
-## Treat the environment as versioned data infrastructure
+## Environments are versioned data
 
-An executable environment is reusable training infrastructure. SWE-Gym, for
-example, packages 2,438 real Python repository tasks with runtime environments,
-unit tests, and natural-language tasks. Its ICML 2025 study uses the collection
-for supervised agent training and verifier-guided inference-time scaling, and
-reports up to a 19-percentage-point resolve-rate gain in its evaluated setups
-[@pan2024swegym]. That result demonstrates the value of a reproducible environment;
-it should not be cited as an online-RL result.
+An executable environment is reusable training infrastructure. SWE-Gym packages real Python repository tasks with runtime environments and unit tests, and reports gains from using them for supervised agent training and verifier-guided inference [@pan2024swegym].
 
-A training environment needs an operational contract:
+Environment errors change what the policy learns. A flaky test adds reward noise, as above. A leaked solution turns memorization into apparent success. A changed API alters the transition distribution though the task text is the same. A slow browser stretches the rollout tail. So the team treats each environment like a dataset release. A reset restores a recorded baseline (@sec-agents-practice), here with the seed and the allowed network added, and the team measures replay by running one task twice instead of assuming it. No run sees another run's files or the held-out answer.
 
-- **Reset and replay:** A reset must restore a known snapshot. Record the seed,
-  environment version, data version, clock policy, and allowed network state.
-  Measure deterministic replay rather than assuming it.
-- **Isolation:** Separate filesystem, process, network, credential, and tenant
-  scope. A rollout must not read another rollout's artifacts or the held-out
-  answer.
-- **Observation control:** Bound output size, label truncation, preserve source
-  roles, and treat tool output as untrusted input.
-- **Failure semantics:** Set a timeout for each action and trajectory. Distinguish
-  parser rejection, tool failure, retry exhaustion, cancellation, and failure
-  of the task itself.
-- **Verifier integrity:** Run scoring outside the agent's writable boundary,
-  version its dependencies, and retain enough evidence to audit a score.
-- **Dataset separation:** Keep training tasks, tuning tasks, and final evaluation
-  tasks separate at the repository, template, and dependency levels, not only by
-  issue identifier.
+Two more controls each prevent a specific failure. Tool output is bounded and labeled when truncated, because a policy trained on logs cut at 4,000 characters learns to read only their last lines and then meets longer logs in production. Training, tuning, and final-evaluation tasks are split by repository and dependency, the unit that can leak (@sec-training-practice), since two issues in one repository share fixtures.
 
-These controls affect learning. A flaky test adds reward noise. A slow browser
-extends the rollout tail. A leaked solution turns memorization into apparent
-success. A changed API alters the transition distribution even if the task text
-is unchanged.
+The same argument reaches the deployed runtime. The harness of @sec-the-harness fixes the tool schemas and the way tool results enter the context, which is what the policy will meet. A training environment with a different tool surface optimizes the policy under different contracts, and conventions learned there need not hold after release. Training inside the deployed harness makes them identical by construction. Cursor's Composer 2 report states that its RL runs in the same harness as the deployed model, with equivalent tools, backed by a shadow deployment of the production backend [@cursor2026composer2]. It is a vendor report and includes no ablation of the choice. The cost is coupling: every harness release becomes a new environment revision, and the controls above must follow it.
 
-The same argument extends from the training environment to the deployed runtime.
-The harness that runs the deployed model (@sec-the-harness) fixes the tool
-schemas, observation formats, truncation and summarization rules, and error
-messages the policy will meet, which are its transition and observation
-contracts in the sense of the contract table above. A training environment with
-a different tool surface optimizes the policy under different contracts, and
-conventions learned there need not hold after release. Training inside the
-deployed harness makes the two sets of contracts identical by construction.
-Cursor's Composer 2 report states that its reinforcement learning runs in the
-same harness as the deployed model, with equivalent tools and structure, backed
-by a shadow deployment of the production backend used for both dataset
-preparation and rollouts [@cursor2026composer2]. It is a vendor report and
-includes no ablation of this choice. The trade-off is coupling between product
-and training: each harness release becomes a new environment revision $E$ and
-needs the versioning, replay, and dataset-separation controls listed above.
+::: {.callout-tip}
+## Lower-layer constraint
 
-## Lower-layer constraint: rollout time shapes optimization
+The time a run takes decides how the optimizer can be scheduled. A run's wall-clock time is its reset, plus, for each turn, the model's decoding and the tool's execution, plus verification. Suppose `run_tests` takes six minutes, as it does on the suite of @sec-the-harness. A run that calls it six times spends 36 minutes in tool time before any decoding, while a run that fixes the bug after two calls needs about 12.
 
-For trajectory $i$, the following terms give a useful wall-clock decomposition:
+In a synchronous batch of 512 runs, one per sandbox, an iteration takes about
 
 $$
-T_{\mathrm{rollout},i}
-= T_{\mathrm{reset},i}
-+ \sum_{t=0}^{T_i-1}
-  \left(T_{\mathrm{decode},i,t}+T_{\mathrm{env},i,t}\right)
-+ T_{\mathrm{verify},i}.
+T_{\mathrm{iteration}}\approx \max_{i} T_{\mathrm{rollout},i}+T_{\mathrm{update}}+T_{\mathrm{weight\ sync}},
 $$
 
-For a synchronous batch of $B$ trajectories, the corresponding approximate
-critical-path formula is
+the slowest run plus the learner's update and the time to ship new weights to the rollout workers. Suppose the median run ends by minute 12 and the slowest at minute 40. For the last 28 minutes almost all 512 sandboxes and the GPUs that serve them wait for one run. OpenRLHF reported that generation can dominate RLHF wall-clock time [@hu2024openrlhf]. For an agent the dominant term can be tool and verifier time instead, and a run spends most of a six-minute tool call holding a sandbox while its model sits idle. Real systems overlap some of these terms, so the stage trace, not this sum, is what to measure.
+:::
 
-$$
-T_{\mathrm{iteration}}
-\approx \max_{1\le i\le B} T_{\mathrm{rollout},i}
-+ T_{\mathrm{update}} + T_{\mathrm{weight\ sync}}.
-$$
+## Placement and freshness are separate choices
 
-Here, $T_{\mathrm{reset},i}$ is environment setup time; $T_i$ is trajectory
-$i$'s number of turns; $T_{\mathrm{decode},i,t}$ is policy generation time for
-action $t$; $T_{\mathrm{env},i,t}$ is tool or environment time;
-$T_{\mathrm{verify},i}$ is scoring time; $B$ is batch size;
-$T_{\mathrm{update}}$ is learner time; and $T_{\mathrm{weight\ sync}}$ is the
-time to make new weights available to rollout workers. The maximum exposes the
-straggler: one long tool call can hold the whole synchronous batch. Real systems
-may overlap some terms, so measure the stage trace rather than treating this sum
-as a hardware law.
+Two systems decisions are often confused. Placement decides whether rollout and learning share GPUs or use separate pools. Colocating reuses the pool and may need fewer model copies, at the cost of resharding weights between a generation layout, split for fast decoding, and a training layout, split to hold optimizer state, plus memory pressure and idle time per phase. Separate pools size each side independently and overlap them, at the cost of extra capacity and weight transfer. HybridFlow's 3D-HybridEngine is one colocated design that reshards the actor between generation and training layouts [@sheng2024hybridflow], and OpenRLHF a Ray-based distributed layout [@hu2024openrlhf].
 
-OpenRLHF reports that generation can dominate RLHF wall-clock and uses Ray,
-vLLM, and DeepSpeed to organize its roles [@hu2024openrlhf]. In an agent
-workload, decoding may dominate, or environment and verifier latency may
-dominate. vLLM is one possible inference backend, not part of the definition.
-Admission control, cancellation, prefix reuse, and batching still matter, but
-the unit being scheduled is now a trajectory that can pause between turns.
+Synchronization decides whether the learner waits for a whole batch. A synchronous run starts each batch from a known recent policy and pays for barriers and straggler idle time. An asynchronous run overlaps rollout with learning and pays in staleness, because a run started under older weights is then used to update newer ones. The two choices combine freely. Separate pools can still wait at a barrier, and a colocated cluster can time-slice its roles while letting queued runs from older weights through.
 
-## Placement and freshness are orthogonal
+Asynchronous actors are older than language-model RL. IMPALA, in 2018, decoupled acting from learning across thousands of machines and added V-trace, an off-policy correction for the lag [@espeholt2018impala]. Asynchronous RLHF showed the throughput and off-policy trade-off for language models [@noukhovitch2024asyncrlhf]. AReaL went on to continuous rollout workers and a staleness-aware learner, and reports a speedup over synchronous systems on its math and code workloads [@fu2025areal]. Those results say nothing certain about long-horizon tool agents.
 
-Two systems decisions are often conflated:
-
-| Axis | Choice | Benefit | Cost to measure |
-|---|---|---|---|
-| **Resource placement** | Colocated rollout and learning roles | Reuses a GPU pool and may reduce persistent model copies. | Resharding, memory pressure, and phase idle time. |
-| **Resource placement** | Separate GPU pools | Sizes rollout and learning independently and can overlap them. | Additional capacity, weight transfer, and cross-pool coordination. |
-| **Update synchronization** | Synchronous collection and update | Each batch can use a known recent policy version. | Barriers and straggler idle time. |
-| **Update synchronization** | Asynchronous collection and update | Overlaps rollout with learning and reduces barriers. | Behavior-policy staleness and off-policy correction. |
-
-These axes are orthogonal. Separate GPU pools can still wait at a synchronous
-barrier, and a colocated cluster can time-slice roles while allowing queued
-rollouts from older weights. HybridFlow's 3D-HybridEngine is one colocated
-design that reshards the actor between generation and training layouts
-[@sheng2024hybridflow]. OpenRLHF demonstrates a Ray-based distributed layout
-[@hu2024openrlhf]. Neither placement alone determines whether the data is
-on-policy, that is, sampled from the same policy the learner is updating.
-
-Asynchronous RLHF separates generation and learning and shows the resulting
-throughput--off-policy trade-off on instruction following and mathematical
-reasoning [@noukhovitch2024asyncrlhf]. AReaL goes further with continuous
-rollout workers and a staleness-aware learner, reporting up to 2.77 times the
-training speed of evaluated synchronous systems on its math and code workloads
-[@fu2025areal]. Those results show what these systems achieve on their
-evaluated workloads and carry no guarantee for long-horizon tool agents.
-
-Every asynchronous trajectory should carry its behavior-policy version. Here,
-if trajectory $i$ was generated by behavior policy $\mu_i$ and the learner uses
-$\pi_\theta$, a token-level importance ratio is
-
-$$
-\rho_{i,j}(\theta)
-= \frac{\pi_\theta(z_{i,j}\mid z_{i,<j})}
-        {\mu_i(z_{i,j}\mid z_{i,<j})},
-\qquad m_{i,j}=1.
-$$
-
-Here, $i$ indexes trajectories; $j$ indexes a policy-generated token;
-$z_{i,<j}$ is that token's recorded context; $m_{i,j}=1$ identifies an included
-action token; $\mu_i$ is the recorded behavior policy; $\pi_\theta$ is the
-current learner; and $\rho_{i,j}$ reweights the old sample under the current
-policy. Clipping ratios can limit variance but cannot repair missing support
-(tokens the current policy would choose but the behavior policy gives
-essentially zero probability) or
-arbitrarily stale trajectories. Products of ratios across many tokens and turns
-can become extreme, so record policy lag, ratio distributions, and clipping
-fractions rather than labeling a run merely “asynchronous.”
+@fig-training-agents-to-act-rl-timeline plays the four combinations of placement and synchronization against the same set of runs, so the idle slots behind a straggler and the lag of each update can be read off at the cursor.
 
 ```{figure}
 //| figure: rl-rollout-schedule
@@ -616,59 +216,23 @@ fractions rather than labeling a run merely “asynchronous.”
 //| fig-cap: "Rollout and learning for one seeded set of agent trajectories over 360 s of wall-clock time. Each slot row runs one trajectory at a time: bars are decoding, thin lines are reset, tool, and verifier time, and a tick marks where a trajectory starts. Decoding stays gray until an update trains on it, then takes the color of its lag, the learner's policy version minus the version that sampled it. Each update trains on the first eight finished trajectories. A shared pool pauses rollout decoding while it reshards and trains; separate pools add eight learner GPUs and a weight transfer. Synchronous updates start the next batch only after the new weights are published; asynchronous updates let rollout run one batch ahead. The grid compares the four combinations at the cursor; GPUs busy is decoding and training time over provisioned GPU time. Durations are illustrative, not measurements."
 ```
 
-Synchronization does not make the data on-policy either, because the behavior
-policy $\mu_i$ is the distribution the rollout engine actually sampled from, and
-it differs from the learner's even when both hold the same weights. An inference
-engine and a trainer compute the same forward pass with different kernels and
-often different numeric precision, so they assign slightly different
-probabilities to the same tokens. Qi et al. find that BF16, a widely used 16-bit
-floating-point format that keeps the exponent range of 32-bit floats but few
-mantissa bits, introduces rounding errors large enough to break this
-consistency, and that running both sides in FP16 effectively removes the
-mismatch in their experiments [@qi2025fp16]. A @gls-moe model, which routes each
-token to a few of many expert subnetworks, adds a discrete source of divergence:
-the trainer's router can select different experts for a token than the rollout
-engine did, so the sampled routing is part of the behavior policy. Ma et al.
-report that this discrepancy can collapse RL training; their Rollout Routing
-Replay (R3) records the inference engine's routing and replays it in the trainer
-[@ma2025r3]. T1, a 122-billion-parameter mixture-of-experts terminal agent
-trained for up to 300+ tool-call turns per task, combines routing replay with
-training on the exact token IDs the sampler emitted and reports the
-training-to-inference log-probability difference falling from 0.021 to 0.013
-[@yang2026t1]. The trajectory record should therefore carry the rollout engine's
-own token IDs and log-probabilities, plus the routing for a mixture-of-experts
-model, and the run should log the training-inference log-probability gap next to
-policy lag. @sec-training-to-reason treats that gap as a monitoring item for
-reasoning runs. @sec-training-stack turns both axes into configuration: the
-weight-synchronization interfaces of vLLM and SGLang, the open frameworks that
-implement each combination, and a run file that sets the placement, the
-staleness bound, and the number of sandboxes in flight.
+A stale run is off-policy, so every run records which policy version sampled it. Suppose a 40-minute run starts at version 7 and the learner updates every ten minutes. When the run lands the learner is at version 11, and the run's tokens carry a lag of four. If run $i$ came from a behavior policy $\mu_i$ and the learner is $\pi_\theta$, each policy-written token $z_{i,j}$ gets the importance ratio
 
-## Verify learning, environments, and systems together
+$$
+\rho_{i,j}(\theta)
+= \frac{\pi_\theta(z_{i,j}\mid z_{i,<j})}
+        {\mu_i(z_{i,j}\mid z_{i,<j})},
+$$
 
-A useful evaluation sheet keeps three layers separate:
+the new probability of the token over its probability when sampled, which reweights a run sampled under older weights (@sec-training-to-reason). Clipping cannot restore a run that is far too old, and a product of ratios across many turns can become extreme. So the team logs policy lag, the ratio distribution, and the clipped fraction, and does not label a run merely "asynchronous".
 
-| Layer | Minimum measurements |
-|---|---|
-| **Policy behavior** | Task success by horizon and task family; tool-call validity; recovery after a failed action; steps, tokens, and cost per success; safety violation rate; proxy reward beside held-out verifier results. |
-| **Environment quality** | Environment reset failure rate; deterministic replay rate; parser, tool, and verifier failures; observation truncation; leakage probes; per-stage p50, p95, and p99 latency. |
-| **Training system** | Rollout tokens per second, environment steps per second, trajectories per hour, trainer idle fraction, GPU memory, weight transfer time, policy lag, training-inference log-probability gap, ratio clipping, and discarded-rollout rate. |
+Synchronous does not mean on-policy either, because $\mu_i$ is what the rollout engine actually sampled, and that differs from the trainer's distribution even at identical weights.  @sec-training-to-reason explains where the difference comes from and how it is corrected. For agents the practical rule is the one T1 followed, a terminal agent trained for up to 300+ tool-call turns per task: train on the exact token IDs the sampler emitted, and replay the engine's routing [@yang2026t1; @ma2025r3].
 
-Compare systems on matched hardware and a matched workload distribution. A
-throughput improvement obtained by shortening trajectories, dropping slow tasks,
-or changing the verifier is not a systems-only improvement. Report learning
-curves against environment interactions, generated action tokens, accelerator
-time, and wall-clock time; each denominator answers a different question.
+So the record carries the engine's own token IDs and log-probabilities. @sec-training-stack gives the weight-synchronization interfaces, the open frameworks, and a run file that sets placement, the staleness bound, and the sandboxes in flight.
 
-Before release, replay held-out tasks with the production parser and tool
-permissions, perturb tool latency and failures, test budget exhaustion, and
-inspect high-reward failures manually. Training has succeeded only if the policy
-improves under an independent evaluation contract without buying the score
-through excess cost or unsafe action.
+## Comparing two training systems
 
-The result of this pipeline is a policy that has learned from interaction. The
-next chapter asks a different question: which runtime loop should expose that
-policy to planning, memory, tools, and the outside world?
+A throughput improvement obtained by shortening runs, dropping slow tasks, or changing the verifier is not a systems-only improvement, so compare systems on matched hardware and a matched task distribution. Report learning curves against four denominators, since each answers a different question: environment interactions, generated action tokens, accelerator time, and wall-clock time. A system that finishes more short runs per hour wins on environment interactions and can lose on wall-clock time once its learner sits idle. Trainer idle fraction and the share of runs discarded as too stale are the two measures the synchronous-against-asynchronous comparison needs. What a trained agent's evaluation should measure is the subject of @sec-evaluating-agents.
 
 ## Further reading
 
