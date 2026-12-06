@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.6 - 2026-12-06
+
 ### Changed
 
 - **Repeats between chapters are cut in thirty-five rewritten chapters.**
