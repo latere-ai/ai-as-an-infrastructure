@@ -1,148 +1,98 @@
 # The Machine That Breaks at Scale {#sec-machine-breaks}
 
-The previous chapters assembled accelerators, connected them, packaged the
-silicon, and supplied the site. Operation introduces a different question:
-does the system keep producing accepted work when parts of it fail? The answer
-cannot be read from component reliability alone. A stalled training step, a
-wrong tensor, a late serving request, and an agent that changes the wrong file
-are different outcomes, and a reliability count has to keep them apart.
+Every step of a synchronous training job ends in a collective such as an all-reduce (@sec-accelerators-networking), which waits for every rank, every worker process, so one rank that never arrives stops all the others. On one server that is a rare nuisance. On a cluster it is the
+normal state of affairs, and the Llama 3 405B run shows how normal. In a
+54-day stretch on 16,384 H100s the job was interrupted 466 times, 419 of them
+unexpected, one about every 3.1 hours [@grattafiori2024llama]. Multiply that interval by the 16,384 GPUs, counting every cause against a GPU, and each GPU stops the job about once in 5.8 years, which nobody would call unreliable. The part is fine
+and the job is not.
 
-Reliability therefore starts with a **failure contract**. It names the
-workload boundary, the event that counts as failure, the observation
-window, and the test for recovery. For training, the objective may be useful
-progress without corrupting model state. For serving, it may be a correct
-result within a latency objective. For an agent, it may be a verified state
-transition rather than a plausible final message. Scale makes all three harder:
-more components create more opportunities for interruption, wider
-synchronization turns one fault into a larger stall, and longer trajectories
-give undetected errors more time to propagate. At enough scale, some component
-is failing somewhere almost all the time; the Llama 3 training run examined
-below recorded an unexpected interruption about every 3.1 hours on average.
-Reliability engineering determines whether that local event becomes lost
-progress, a missed objective, or a wrong result. The operating objective
-shifts from preventing failures to amortizing them within an explicit failure
-budget.
+So the question for a large job is what each interruption costs and how that
+cost is kept small.
 
-## Count failure before predicting it
+## What counts as an interruption
 
-A useful event taxonomy separates causes from symptoms:
+An interruption that raises an error is the easy kind. The Llama 3 report
+separates the 47 planned stops, such as firmware upgrades and configuration
+changes, from the 419 unexpected ones. Unexpected stops come in four kinds that
+need different handling. A **fail-stop** ends a process or collective with an
+explicit signal. A **fail-slow** leaves the process alive but reduces or stops
+progress. **Silent data corruption** returns a wrong value with no signal. A
+**correlated failure** takes out a shared fault domain, such as a host, a
+switch, or a software release, and many ranks with it.
 
-- a **planned interruption** is an operator, software, data, or maintenance
-  event known in advance;
-- a **fail-stop** event ends a process or collective with an explicit signal;
-- a **fail-slow** event leaves the process alive but reduces or stops progress;
-- **silent data corruption** returns an incorrect value without an error; and
-- a **correlated failure** affects a shared fault domain such as a host, rack,
-  switch, storage service, power feed, or software release.
+Counting them separately matters because one number hides what goes wrong. A
+job can have few crashes and poor useful time, since hangs are detected slowly.
+It can have excellent availability and still write a wrong checkpoint. For each
+kind, record how many events there were, how long until each was detected and
+diagnosed, how long recovery took, and how much work was lost.
 
-For every class, record event count, exposure (the operating time during which
-events could occur), affected ranks (the worker processes involved), detection
-latency, diagnosis time, recovery time, blast radius, and lost work. A machine
-can have few crashes yet poor useful time because hangs are detected slowly. It
-can have excellent availability yet produce a wrong checkpoint. One aggregate
-“failure rate” hides both cases.
+The report's table of root causes gives the mix. GPUs account for 58.7 percent of
+the unexpected interruptions, software bugs for about 13 percent, and network
+switches and cables for about 8.
 
-Meta's Llama 3 paper is one of the few public interruption records for a large
-training run. During a 54-day snapshot of 405B-model pretraining, which used
-up to 16,384 H100 GPUs, the authors reported 466 total interruptions: 47 were
-planned and 419 were unexpected. They classified 58.7 percent of the
-unexpected events as GPU issues and reported more than 90 percent effective
-training time [@grattafiori2024llama].
-The arithmetic average between unexpected interruptions is about 3.1 hours,
-but the paper does not establish a fixed per-GPU law or say that every moment
-of the window used exactly 16,384 devices.
+Meta reported more than 90 percent effective
+training time, the share of elapsed time spent on useful training, and said that
+only three interruptions needed manual intervention. Automation handled the rest
+[@grattafiori2024llama]. The report claims no per-GPU failure law and does not
+say every moment of the window used exactly 16,384 devices.
 
-The familiar shorthand is @gls-mtbf, the expected interval between failures for the whole job.
-For repairable equipment, *between failures* can be appropriate. For a
-training job, *mean time between job-stopping interruptions* is often the more
-literal name. Under a deliberately simple model, the relationship is
+The usual summary of such a record is @gls-mtbf, the mean time between
+failures, which for a job is better read as the mean time between
+job-stopping interruptions. A simple model builds it from the devices. Suppose
+each failure domain $j$ that can stop the job does so at a constant rate
+$\lambda_j$, independently of the others. The job stops when any of them does,
+so the rates add, and the mean gap between stops is their reciprocal.
 
 $$
-\Lambda_{\mathrm{job}}
-=
-\sum_{j=1}^{m}\lambda_j,
+\Lambda_{\mathrm{job}}=\sum_{j}\lambda_j,
 \qquad
-R_{\mathrm{job}}(t)
-=
-e^{-\Lambda_{\mathrm{job}}t},
-\qquad
-M_{\mathrm{job}}
-=
-\frac{1}{\Lambda_{\mathrm{job}}}.
+M_{\mathrm{job}}=\frac{1}{\Lambda_{\mathrm{job}}}.
 $$
 
-where:
+For $N$ identical devices that each stop the job once per $M_{\mathrm{GPU}}$,
+this gives $M_{\mathrm{job}}=M_{\mathrm{GPU}}/N$.
 
-- $m$ is the number of modeled failure domains whose failure stops the job;
-- $j$ indexes one such failure domain;
-- $\lambda_j$ is that domain's job-stopping hazard rate, in events per unit
-  time;
-- $\Lambda_{\mathrm{job}}$ is the aggregate job-stopping hazard rate;
-- $\sum$ adds the rates of the modeled failure domains, and $e$ is the base of
-  the natural logarithm;
-- $t$ is elapsed operating time;
-- $R_{\mathrm{job}}(t)$ is the probability of no modeled interruption during
-  $[0,t]$; and
-- $M_{\mathrm{job}}$ is the modeled mean interval between interruptions.
+Run the same arithmetic forward and 100,000 devices
+would stop about every 30 minutes. That projection holds only if every
+interrupting hazard grows in proportion to device count. Real fleets have
+burn-in and aging, which break the constant rate, and shared software, shared
+networks, and bursts of maintenance, which break independence. So the projection
+shows a direction and is not a forecast.
 
-This result assumes stationary, independent Poisson events. Real fleets have
-burn-in, aging, common software, shared networks, maintenance bursts, and
-different fault-containment policies. Those effects violate the assumptions.
-Multiplying the Llama event rate by a device-count ratio gives a conditional
-projection of about 30 minutes between interruptions at 100,000 devices, which
-holds only if every interrupting hazard scales linearly with device count. The
-projection is not a universal scaling law or a forecast.
+## How often to save state
 
-## A failure budget connects events to useful time
-
-Once interruptions are measured, checkpointing becomes an economic choice.
-Checkpointing too often spends a growing share of wall time saving state;
-checkpointing too rarely lets each interruption discard more computation.
-Young introduced the classic first-order approximation in 1974; Daly later
-refined it for a more complete restart model
-[@young1974checkpoint; @daly2006checkpoint]. A transparent first-order waste
-budget is
+Interruptions cost time twice. Work since the last saved state is lost, and
+saving state takes time even when nothing fails. Suppose the job saves every
+$\tau$ minutes of useful work, a save pauses it for $C$, and each interruption
+costs $D+R$ to detect, diagnose, and restore. An interruption lands uniformly
+inside an interval, so it discards half an interval on average. Per unit of wall
+time, the fraction lost is
 
 $$
-W(\tau)
-\approx
-\frac{C}{\tau}
-+
-\frac{\tau}{2M}
-+
-\frac{D+R}{M},
-\qquad
-E_{\mathrm{approx}}
-=
-1-W(\tau),
+W(\tau)\approx\frac{C}{\tau}+\frac{\tau}{2M}+\frac{D+R}{M},
 \qquad
 \tau^*=\sqrt{2CM}.
 $$
 
-where:
+The first term falls as saves get rarer and the second rises, so the sum has a
+minimum where the two are equal, which is the Young interval $\tau^*$. Young
+derived it in 1974, and Daly refined it in 2006 for a more complete restart
+model [@young1974checkpoint; @daly2006checkpoint]. The third term is a floor that
+no interval removes.
 
-- $W(\tau)$ is the approximate fraction of wall time lost;
-- $\tau$ is useful computation between completed checkpoints;
-- $C$ is the blocking checkpoint cost;
-- $M$ is mean time between detected job-stopping interruptions;
-- $D$ is detection and diagnosis time after an interruption;
-- $R$ is recovery time after diagnosis;
-- $E_{\mathrm{approx}}$ is the remaining useful-time fraction; and
-- $\tau^*$ is the Young interval that minimizes the two terms depending on
-  checkpoint frequency.
+Take the figure's illustrative values, a one-minute save and two minutes to
+detect and restore. The report does not give Meta's. With $M=3.1$ hours the
+best interval is about 19 minutes and about 11 percent of the time is lost,
+which leaves the job productive 89 percent of the time.
 
-The $\tau/(2M)$ term assumes an interruption loses half an interval on average.
-The whole expression is a small-waste approximation with stationary Poisson
-interruptions, blocking periodic checkpoints, and no failures during recovery.
-It does not model asynchronous snapshots, correlated faults, checkpoint
-failures, or silent corruption discovered long after it occurred. Its use is
-to make these assumptions explicit. A production system should still measure
-ETTR directly over a declared window. ETTR, the effective training time ratio,
-is the measured share of wall time that advances training; $E_{\mathrm{approx}}$
-is the model's estimate of the same quantity.
+That is the same order
+as the more than 90 percent Meta reported, not a check on it, since the inputs
+are invented. **ETTR**, the effective training time ratio, is the measured
+version of that share, and a production system should measure it over a
+declared window. $1-W$ is only the model's estimate.
 
-The figure's defaults of one minute to checkpoint and two minutes to detect
-and recover are illustrative; they were not reported for Llama 3.
+@fig-machine-budget draws the three terms against the interval and lets the
+reader add GPUs, which moves $M$ and with it the optimum.
 
 ```{figure}
 //| figure: checkpoint-budget
@@ -150,52 +100,103 @@ and recover are illustrative; they were not reported for Llama 3.
 //| fig-cap: "The chapter's first-order budget $W(\tau)$ for a synchronous job of $N$ GPUs, term by term: checkpoint writes $C/\tau$ fall as the interval grows, lost work $\tau/(2M)$ rises, and detection and recovery $(D+R)/M$ is a floor that no interval removes. Under the chapter's independent-hazard model the job interval is $M=M_{\mathrm{GPU}}/N$, so adding GPUs moves $M$ left and the optimum $\tau^*=\sqrt{2CM}$ half as far: on the log axis $\tau^*$ sits midway between $2C$ and $M$. The default per-GPU interval of 5.78 years is not a reported rate; it is the Llama 3 average of 3.1 hours between unexpected interruptions multiplied by 16,384, which holds only under the linear-scaling condition stated in the text. $C$ defaults to one minute and $D+R$ to two; both are illustrative. The dashed curve is Daly's complete restart model; the dot and the strip are one seeded run of the same process over 400 mean intervals, of which the strip shows the start. Where the curves part, the waste is no longer small and the first-order terms stop holding."
 ```
 
-@sec-training-stack states such a budget as an operating rule for a training
-run, with an owner and a measurement for each term, and shows the checkpoint
-configuration that sets the save pause and the work lost to a failure.
+The formula assumes independent interruptions, blocking saves, small waste, and
+no failure during recovery. How far can it be trusted when the waste is not
+small? The cell below simulates the process the formula approximates, with a
+30-second save, three minutes to detect and restore, and an $M$ of six hours and
+of 30 minutes, the latter near the 100,000-device projection. The cell's `T` is
+$\tau$ and `DR` is $D+R$. It checks the simulation against the exact waste of the
+same process, which has a closed form, and draws $W$ beside both.
+
+At six hours the first-order curve and the exact one agree. At 30 minutes $W$
+overstates the waste by about 3.5 points, yet the true best interval is still
+within 6 percent of $\sqrt{2CM}$. The estimate of the waste degrades before the
+choice of interval does.
+
+:::: {.runnable}
+```python
+import numpy as np
+import matplotlib.pyplot as plt
+
+C, DR = 30.0, 180.0  # blocking checkpoint cost; detection plus restore per interruption (s)
+rng = np.random.default_rng(0)
+
+def simulate(T, M, segments=20000):
+    """Run until `segments` intervals of T useful seconds commit; return the wasted share of wall time."""
+    L = T + C  # an interval commits only if no failure strikes its work or its checkpoint
+    fails = rng.geometric(np.exp(-L / M), size=segments) - 1  # failed attempts before each commit
+    u = rng.random(fails.sum())
+    lost = -M * np.log1p(-u * -np.expm1(-L / M))  # when each failure struck: Exp(M) truncated at L
+    return 1 - segments * T / (segments * L + lost.sum() + fails.sum() * DR)
+
+exact = lambda T, M: 1 - T / ((M + DR) * np.expm1((T + C) / M))  # the same process in closed form
+young = lambda T, M: C / T + T / (2 * M) + DR / M  # the first-order model
+
+fig, axes = plt.subplots(2, 1, figsize=(6.2, 6.6))
+for ax, M in zip(axes, (6 * 3600, 30 * 60)):
+    T = np.geomspace(60, 6 * np.sqrt(2 * C * M), 60)
+    sim = np.array([simulate(t, M) for t in T])
+    assert np.allclose(sim, exact(T, M), atol=0.01)  # the simulation reproduces the closed form
+    grid = np.geomspace(T[0], T[-1], 2000)
+    t_y, t_x = np.sqrt(2 * C * M), grid[np.argmin(exact(grid, M))]  # Young's interval, the true optimum
+    gap = young(t_y, M) - exact(t_y, M)
+    assert abs(t_x / t_y - 1) < 0.15  # the interval survives where the waste estimate does not
+    ax.plot(T / 60, 100 * sim, ".", color="#5b8def", ms=4, label="simulated")
+    ax.plot(T / 60, 100 * exact(T, M), color="#5b8def", lw=1, label="exact")
+    ax.plot(T / 60, 100 * young(T, M), "--", color="#ff7a66", label="first order")
+    ax.axvline(t_y / 60, color="#ff7a66", lw=1, ls=":"); ax.axvline(t_x / 60, color="#5b8def", lw=1, ls=":")
+    ax.set_xscale("log"); ax.set_ylim(0, 100 * min(1, 2.5 * exact(t_x, M)))
+    ax.set_xlabel("checkpoint interval T (min)"); ax.set_ylabel("wall time wasted (%)")
+    ax.set_title(f"M = {M / 3600:g} h: optimum at {t_x / t_y:.2f}·√(2CM), W(T) off by {100 * gap:+.1f} points", fontsize=9)
+axes[0].legend(fontsize=8)
+fig.tight_layout(); plt.show()
+```
+::::
+
+A checkpoint is a commit, and @sec-orchestration-data-infra says what it must
+hold and why it counts only once complete. For this section $C$ is the pause the
+commit leaves exposed. Asynchronous saves shrink it, but they still use host
+memory, links, and storage. @sec-training-stack turns the budget into an
+operating rule for a run, with an owner and a measurement for each term.
 
 ::: {.callout-tip}
-## Constraint arrow
+## Lower-layer constraint
 
-The lower-layer failure process dictates the training control plane. As the
-job-stopping interval approaches checkpoint, detection, and recovery time, the
-system must reduce those costs, shrink the failure domain, or relax the
-synchronization boundary. Peak FLOPs cannot compensate for wall time spent
-stalled or replaying the parallel work described in @sec-training-at-scale.
+The failure process of the machine below sets what the training control plane
+has to be. With the figure's values, the 16,384-GPU job loses about 11 percent
+of its time at its best interval. At the 30 minutes projected for 100,000
+devices, the best interval falls to about 8 minutes and the loss rises to about
+28 percent by the exact formula the cell above uses, nearly a third of the
+machine. Faster hardware cannot repay that, because the lost time is spent
+saving, waiting, and replaying the parallel work of @sec-training-at-scale.
+Once $M$ is only a few tens of times $C+D+R$, a system must make saves and
+recovery cheaper, shrink the failure domain that stops, or relax the lockstep
+that makes one fault stop everything.
 :::
 
-## Recovery is a verified control loop
+## What a restart has to do
 
-A checkpoint file is only one part of recovery. The operational loop must
-detect loss of progress, isolate the smallest credible fault domain, restore
-state on known-good resources, and verify that progress and numerical behavior
-have resumed. Each transition has a timeout, an owner, and
-an acceptance criterion. Fast restart without isolation can recreate the same
-failure; restart without verification can continue from a corrupt state.
+A checkpoint file is one piece of recovery. Suppose a rank hangs inside an
+all-reduce at 3 a.m. No process has crashed, nothing logs an error, and the job
+simply sits. Something has to notice that progress has stopped, which takes a
+heartbeat from every rank or a timeout on the collective, and a baseline step
+time to notice a rank that is merely slow. Then it has to find the smallest
+part that is at fault, restore state on machines that are healthy, and confirm
+that the job is really moving again. Restarting fast without isolating the
+fault can land on the same bad host. Restarting without verifying can resume
+from a corrupt state, so each step gets a timeout, an owner, and a test for
+success.
 
-ByteRobust is one production example. The authors report up to 97 percent ETTR
-for one three-month training job on 9,600 Hopper GPUs. Their system combines
-live checks, stop-time diagnosis, over-eviction of suspected failure domains,
-warm standby machines, and in-memory checkpoints with a peer backup outside the
-evicted group. They also report every-step checkpointing with less than 0.9
-percent overhead [@byterobust2025]. These numbers are a reported production
-result on that platform. The paper reports speedups for recovery mechanisms,
-but it does not justify a generic claim that every full restart takes only
-seconds.
-
-Recovery depends on four separate questions, and the control plane needs a
-mechanism for each. Liveness signals answer “are ranks moving?” Performance
-signals answer “are they moving at the expected rate?” Correctness checks
-answer “are they producing an acceptable state?” Quarantine policy answers
-“which resources must leave the next attempt?”
+In an ordinary synchronous job the launcher does not swap one device into a running collective. It follows the restart sequence of @sec-orchestration-data-infra, which stops the whole worker group, fences the old run generation, brings in replacement capacity, loads a committed and validated checkpoint, and runs a step or two before declaring the job healthy. @fig-machine-recovery
+shows the loop and its one back edge.
 
 ```{dot}
 //| label: fig-machine-recovery
 //| fig-cap: "Recovery is closed only after verification. A failed verification returns the suspect domain to isolation instead of declaring the restart successful."
 digraph {
   bgcolor="transparent"; rankdir=TB;
-  nodesep=0.13; ranksep=0.17;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, margin="0.10,0.06", color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1"];
+  nodesep=0.12; ranksep=0.17;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, margin="0.07,0.045", color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1"];
   edge [color="#6b7280", fontcolor="#6b7280", fontsize=9, arrowsize=0.55];
   detect [label="detect\nprogress + health"];
   isolate [label="isolate\nfailure domain"];
@@ -207,44 +208,70 @@ digraph {
 }
 ```
 
+What isolation and restore mean depends on the kind of fault. A hang gets its
+diagnostics first. Meta's runs dump a trace of recent collectives when a
+watchdog timer fires, because the evidence is gone once the job is killed
+[@grattafiori2024llama].
+
+A fault that returns after a clean replacement is not retried without bound, since more attempts only burn allocation, and the job fails for a person to fix. @sec-orchestration-data-infra lists the response to each class of failure, including a checkpoint that fails its checksum and a fault shared by a rack or a storage service.
+
+ByteDance's ByteRobust is one production system built around this loop. Its
+authors report up to 97 percent ETTR for one three-month job on 9,600 Hopper
+GPUs. It combines live health checks, diagnosis at stop time, eviction of the
+whole suspected failure domain rather than a hunt for one machine, warm standby
+machines, and in-memory checkpoints whose peer copy lives outside the evicted
+group. That last design makes saving every step cost less than 0.9 percent
+[@byterobust2025]. These are results on that platform, and the paper does not
+support a general claim that a full restart takes seconds.
+
 ## Silent corruption needs a correctness path
 
-In @gls-sdc, a computation returns an incorrect result without any explicit
-hardware or software error. Because the computation may raise no alarm,
-ordinary availability telemetry can remain green while model state diverges.
-Its rate and effect must be kept separate: a study of what
-corruptions look like does not establish how often they occur in a fleet, and
-a study of already-faulty nodes does not estimate the prevalence among healthy
-nodes.
+In @gls-sdc, a computation returns a wrong result and nothing reports an error.
+Availability dashboards stay green while model state drifts, so detection has to
+come from somewhere else.
 
-Ma and colleagues paired fifteen unhealthy nodes flagged by production fleet
-management with fifteen healthy nodes. Under deterministic execution they
-found cases where weights drifted while pretraining loss remained nearly
-unchanged; in separate fine-tuning experiments, some affected nodes produced
-visible loss spikes, including one run with zero final accuracy. The study used
-single-node tensor parallelism and explicitly notes its limited sample and
-scale [@ma2025sdc]. The study documents possible consequences of corruption; it
-gives no estimate of how often an arbitrary frontier run is corrupted.
+Two fleet studies from 2021 put numbers on it for CPUs. Google found a few
+"mercurial" cores per several thousand machines, defects that passed
+manufacturing tests and could be exposed by a small change to a library
+[@hochschild2021cores]. A second operator ran test scenarios across hundreds of
+thousands of machines over more than 18 months and found hundreds of faulty
+CPUs [@dixit2021sdc]. For GPUs in training no such rate is known. The Llama 3
+table lists six corruption interruptions in 54 days, which counts only the
+cases that stopped the job.
 
-A second study asked a different question. Tung and colleagues ran a
-gate-level stuck-at fault-injection simulation on a reduced two-SM model of
-one production-class GPU architecture using 63 CUDA micro-benchmarks; a
-stuck-at fault holds one signal line permanently at 0 or 1. Within
-that simulated campaign, NaN and infinity values were 1.01 percent of observed
-corruptions, and single-bit events were under 40 percent of non-special
-bit-flip corruptions [@anatomy2026sdc]. Those figures are a fault-model outcome
-distribution, not a fleet incidence rate. They show why a detector that only
-watches for NaN or injects uniform single-bit faults has weak coverage; they do
-not show that error-correcting memory is ineffective.
+What corruption does to a model is a separate question from how often it
+happens. Ma and colleagues paired fifteen unhealthy production nodes with
+fifteen healthy ones. Under deterministic execution they found weights drifting
+while pretraining loss stayed nearly unchanged. In fine-tuning, some affected
+nodes produced loss spikes, and one run ended with zero accuracy. The study used
+single-node tensor parallelism and notes its small sample [@ma2025sdc]. It
+documents consequences and says nothing about how often an arbitrary run is
+corrupted.
 
-A practical correctness path uses several layers: admission stress tests
-against a golden output; online numerical invariants and progress canaries;
-comparison or replay when a rank becomes suspect; quarantine of the implicated
-failure domain; rollback to a checkpoint older than the first divergent step;
-and a clean replay test before return to service. Coverage, overhead, detection
-latency, and false-positive rate must all be measured. Watching the training
-loss alone gives no coverage figure: in the Ma study, weights drifted while
-pretraining loss stayed nearly unchanged.
+A third study asked which corruptions are likely. Tung and colleagues injected
+stuck-at faults, which hold one signal permanently at 0 or 1, into a gate-level
+model of a reduced two-SM version of one GPU design, using 63 CUDA
+micro-benchmarks. In that simulation NaN and infinity were 1.01 percent of
+corruptions, and single-bit flips were under 40 percent of the non-special
+bit-flip corruptions [@anatomy2026sdc].
+
+This is the distribution of outcomes
+under one fault model and not an incidence rate. It does show that a detector
+which watches only for NaN, or tests only single-bit flips, covers little. It
+does not show that error-correcting memory is ineffective.
+
+A correctness path therefore stacks several defenses. Stress tests with a known
+answer admit a machine to the pool. Numerical invariants and canary steps run
+while it trains. A rank that becomes suspect gets compared or replayed against
+another, and the implicated domain is quarantined until it passes a clean replay
+test.
+
+The rollback is where timing bites, and @fig-machine-sdc lets the reader move
+each quantity. Suppose a GPU begins corrupting values at step 400 and a check
+catches it at step 450, with checkpoints every 100 steps. The job must restore
+the checkpoint at step 400 or earlier, so it must keep checkpoints back farther
+than its detection delay. A check with coverage below 1 can also pass on
+corrupted state, and then the restore brings the corruption back.
 
 ```{figure}
 //| figure: sdc-rollback
@@ -252,26 +279,27 @@ pretraining loss stayed nearly unchanged.
 //| fig-cap: "An illustrative run of 1,000 training steps whose state is silently corrupted from step $s$ on; the top row is known only to the reader. A correctness check fires on corrupted state with the chosen coverage, drawn from a fixed seed. The loss-curve option has no coverage, as in the Ma study, where weights drifted while the loss stayed nearly unchanged. The operator sees only the checks: its policy takes every step up to the last passing check as clean and restores the newest kept checkpoint at or before that pass. Short retention or late detection can leave no clean checkpoint, and a check with coverage below 1 can pass on corrupted state, in which case that restore brings the corruption back."
 ```
 
-## Locality sets the synchronization boundary
+## Why one slow rank costs everyone
 
-Failures are amplified by synchronization. In bulk-synchronous training, a
-straggler or failed participant can delay every rank at the next collective.
-The cost depends on message size, collective algorithm, placement, congestion,
-and topology, not distance alone. @sec-accelerators-networking introduced these
-network domains; @sec-compute-frontier connected them to parallelism placement.
+A rank that is slow and alive is harder than one that is dead, since nothing
+trips an alarm. Meta's report observes that a single straggler can slow
+thousands of other GPUs, and that it often shows up as slow communication
+[@grattafiori2024llama]. In a synchronous step, every rank waits at the next
+collective for the slowest, so the step takes as long as the maximum over ranks.
+Dean and Barroso made the same point for interactive services in 2013: a delay
+that does not matter in a small system can dominate at scale [@dean2013tail].
 
-The cell below measures that amplification. Each rank's step takes the ideal
-time plus an exponential jitter with a mean of 2 percent, and in one step out of
-a thousand a rank hiccups and runs 1.5 times slower. A synchronous step lasts
-as long as its slowest rank. The cell computes the expected step time from the
-per-rank distribution $F$ as $E[\max]=1+\int(1-F^N)$, checks it against a
-brute-force simulation up to 4,096 ranks, and checks the jitter-only case
-against the closed form $1+\mu H_N$, where $\mu$ is the mean jitter and $H_N$
-the $N$-th harmonic number. Jitter alone grows only logarithmically with $N$.
-The hiccup is rare for one rank but nearly certain for the step once $N$ passes
-$\ln 2/q$, about 700 ranks here, so at 16,384 GPUs almost every step runs at the
-hiccup's speed. Change `q` or `s`: the knee stays at $\ln 2/q$ whatever the
-slowdown.
+The cell below measures the effect for a training step. Each rank's step is the
+ideal time plus an exponential jitter averaging 2 percent, and in one step out of
+a thousand a rank also hiccups and runs 1.5 times slower. The expected step time
+comes from the distribution $F$ of one rank's time, $E[\max]=1+\int(1-F^N)$, and
+a brute-force simulation checks it up to 4,096 ranks.
+
+Jitter alone grows only like $1+\mu H_N$, where $\mu$ is the mean jitter and
+$H_N$ the $N$-th harmonic number, which is logarithmic. The hiccup is rare for
+one rank, but with chance $q$ per rank, half the steps contain one
+once $N$ reaches $\ln 2/q$, about 700 ranks here. At 16,384 GPUs almost every step
+runs at the hiccup's speed. Change `q` or `s` and the knee stays at $\ln 2/q$.
 
 :::: {.runnable}
 ```python
@@ -312,225 +340,80 @@ plt.show()
 ```
 ::::
 
-NCCLX reports one concrete hierarchy. In Meta's topology connecting more than
-100,000 GPUs, latency across racks within one AI Zone, across AI Zones, and
-across data-center buildings was about 7, 15, and 30 times same-rack traffic,
-respectively [@meta2025ncclx]. These are topology-specific ratios for that RoCE
-fabric, and another topology needs its own measurement. They motivate placing
-latency-sensitive communication that is exposed on the critical path in the
-smallest practical domain, while measuring whether larger collectives can
-overlap their traffic with other work.
+Where a slow or failed rank sits matters as much as how often it happens.
+Meta's NCCLX paper reports latency across racks within one AI Zone, across
+zones, and across buildings at about 7, 15, and 30 times same-rack traffic on
+its 100,000-GPU RoCE topology [@meta2025ncclx]. These ratios belong to that
+fabric and another topology needs its own measurement. They are the kind of measurement behind the placement rule of @sec-training-at-scale.
 
-Relaxing global lockstep changes both the failure domain and the optimization
-algorithm. In DiLoCo-style training, several model replicas, called learners,
-train on separate groups of accelerators and synchronize infrequently instead
-of at every step. Decoupled DiLoCo reports two separate experiments. In the
-first, a synthetic event tape represented 1.2 million chips with a one-year
-per-chip interruption interval. Eight learners retained 88 percent goodput, the
-fraction of training throughput that counted as useful progress, compared with
-58 percent for elastic data parallelism, with similar reported evaluation
-results. Separately, the authors trained a 12B model using eight learners
-placed across U.S. regions and reported step speed close to a collocated DiLoCo
-run [@diloco2026]. The first result measures simulated failure exposure; the
-second is a geographically distributed research experiment, which demonstrates
-feasibility at that scale and is not frontier-scale production.
+Larger domains pull the other way on failures. In a rack-scale NVLink domain all 72 GPUs connect through the same switch trays and backplane, so a fault there is shared by all of them (@sec-compute-frontier).
 
-Distributed power supply, discussed in @sec-powering-ai, may give a reason to
-distribute training across sites, and asynchronous optimization then carries
-costs of its own. A proposal needs an algorithmic quality comparison at
-matched tokens and compute, a network and failure trace, a stale-update
-policy, a recovery test, and a cost for duplicated model state. Goodput counts
-as useful progress only when the trained model also reaches its target
-quality.
+Relaxing lockstep changes the failure domain and the optimization algorithm
+together. In DiLoCo-style training, several replicas called learners train on
+separate groups of accelerators and synchronize only occasionally. Decoupled
+DiLoCo reports two separate experiments. In a synthetic tape of failures for
+1.2 million chips with a one-year per-chip interruption interval, eight
+learners kept 88 percent goodput, the share of throughput that counted as
+useful progress, against 58 percent for elastic data parallelism, with similar
+evaluation results.
 
-## Serving: a split adds a handoff
+Separately, the authors trained a 12B model across U.S.
+regions [@diloco2026].
 
-Serving has a different transaction boundary. A request passes only when its
-output is accepted and its latency meets the service objective. The two common
-latency measures are **time to first token** (TTFT), dominated by queueing and
-prompt processing, and **time per output token** (TPOT), experienced during
-generation. *SLO goodput* is the sustainable request rate whose TTFT and TPOT
-remain within declared thresholds; raw tokens per second can rise while SLO
-goodput falls.
-
-A request runs in two phases: prefill processes the whole prompt, and decode
-then generates output tokens one at a time. The two phases often have
-different resource profiles, and which resource limits each phase depends on
-the workload. Prefill exposes parallel work across prompt tokens and commonly
-reaches higher arithmetic utilization. Autoregressive decode at modest batch
-size repeatedly streams weights; with conventional attention and a long
-context it also reads a growing @gls-kv-cache, the attention state stored for
-every earlier token. Batch size, prompt length, output length, model
-architecture, precision, parallelism, and network latency can move either
-phase to a different bottleneck [@erdil2025inference]. “Decode is
-bandwidth-bound” therefore holds only for particular workloads. This interaction
-is often summarized as the latency hierarchy and the decode bandwidth wall,
-but a deployment must measure both under its own request mix.
-
-DistServe showed one response: place prefill and decode on separate GPU pools,
-provision each independently, and account for the KV-cache transfer between
-them. Its OSDI 2024 evaluation reported up to 7.4 times more requests or 12.6
-times tighter latency objectives than its tested baselines [@distserve2024].
-Mooncake provides production evidence for a related design. The Kimi serving
-platform uses separated pools, a distributed KV cache, and a transfer engine;
-its FAST 2025 paper reports results from real traces and deployment across
-thousands of nodes [@mooncake2025].
-
-The split also creates another failure boundary. The scheduler must know
-whether a failed KV-cache transfer can be retried, recomputed, or routed to a
-co-located replica. It must protect decode from head-of-line blocking and keep
-duplicate model capacity available in both pools. A co-located design with
-continuous batching or chunked prefill avoids the handoff and may perform
-better for another request mix. The decision needs arrival traces, TTFT and
-TPOT targets, KV size, transfer bandwidth, queueing, failure behavior, and
-cost.
-
-```{figure}
-//| figure: pd-placement
-//| label: fig-machine-disagg
-//| fig-cap: "One seeded trace of 12 requests served by two GPUs, placed two ways. Co-located, each GPU mixes decode iterations with the prefills of new prompts, so a prefill stretches the iteration that every decoding request on that GPU shares (orange). Split, one GPU prefills and samples the first token, the KV cache crosses a link to the other GPU, and decode proceeds without interruption, while every prompt now queues for a single prefill GPU. TPOT counts the transfer, which delays the second token. The cost model is illustrative: an iteration takes 12 ms, plus 0.25 ms per decoding request and 0.05 ms per prompt token prefilled, and the KV cache holds 128 KiB per token, the size for an 8B-class model with grouped-query attention. Longer prompts, a higher arrival rate, a slower link, and chunked prefill move the two placements in different directions, so which one serves more requests within both objectives depends on the request mix."
-```
-
-The serving mechanics connect to @sec-serving-problem and
-@sec-memory-scheduling. Long-context cache pressure is developed further in
-@sec-structured-long-context.
-
-## Agents need transactions too
-
-An agent trajectory spans many model calls. An agent that runs for hours
-performs a sequence of proposed state changes, tool responses, validations,
-and retries. The probability that all required steps succeed follows the chain
-rule:
-
-$$
-\Pr(S_{1:n})
-=
-\prod_{i=1}^{n}
-\Pr(S_i \mid S_{1:i-1}).
-$$
-
-where:
-
-- $n$ is the number of required steps in the declared task decomposition;
-- $i$ indexes the current step;
-- $S_i$ is the event that step $i$ satisfies its acceptance condition;
-- $S_{1:i-1}$ is the history of acceptance events before step $i$;
-- $S_{1:n}$ is the event that all steps from 1 through $n$ are accepted;
-- $\Pr$ denotes probability; and
-- $\prod$ multiplies the conditional probabilities across the indexed steps.
-
-If every step is independent, has the same success probability $p$, and no
-earlier error can be corrected, the expression reduces to $p^n$. That product
-is a **null model**, a baseline that holds only under those three assumptions.
-Tool failures, self-correction, retries, shared hidden state, and a growing
-error-filled context break them and make the conditional probabilities
-history-dependent.
-
-Sinha and colleagues isolated execution in a controlled multi-turn task. They
-found that errors inserted into prior turns reduced later-step accuracy, an
-effect they call self-conditioning. Scaling the tested non-thinking models,
-which answer without first producing an extended reasoning trace, did not
-eliminate the effect, while the thinking variants tested in the study did not
-show it [@longhorizon2025]. The result comes from one controlled task and does
-not establish a common decay rate for all agents.
-
-Two other metrics answer different questions. METR's **time horizon** is the
-human expert task duration at which a fitted agent has a stated probability of
-success. It is not a count of model steps, and it depends on the benchmark and
-on the scaffold, the harness code that wraps the model [@metr2026horizon]. The
-$\tau$-bench reliability metric asks whether the same task succeeds across
-repeated trials:
-
-$$
-\operatorname{pass}^{k}
-=
-\Pr(Y_1=1,\ldots,Y_k=1).
-$$
-
-where:
-
-- $k$ is the number of repeated trials of one task;
-- $Y_r$ is 1 when trial $r$ reaches the verified goal state and 0 otherwise;
-- $r$ indexes a trial; and
-- $\operatorname{pass}^{k}$ is the probability that all $k$ trials pass
-  [@taubench2024].
-
-Of the two quantities, $p^n$ is a within-trajectory baseline, whereas
-$\operatorname{pass}^{k}$ measures consistency across repeated trajectories.
-A deployment should report task distribution, scaffold and tool versions,
-retry policy, partial-credit rule, and confidence intervals rather than a
-single pass rate.
-
-The systems response is to give each consequential action a transaction
-boundary: declare preconditions, execute an idempotent or compensatable step,
-check postconditions against external state, persist a compact checkpoint,
-and either continue, retry, roll back, or escalate. The harness in
-@sec-the-harness and the evaluators in @sec-evaluating-agents implement these
-boundaries. They contain the consequences of a model's errors; raising the
-model's capability is a separate problem. The changing model frontier is
-tracked in @sec-capability-horizon, while this chapter asks what must surround
-a given model before it can be trusted to run for longer.
+The first result measures simulated failure exposure, and the second shows only
+that the setup runs at that scale, not at frontier scale. Goodput also counts
+only if the trained model reaches its target quality.
 
 ::: {.callout-important}
 ## What's contested
 
-- **Can component rates predict job interruption?** Independent hazard models
-  are useful for planning, but software releases, shared switches, maintenance,
-  and containment policy create correlated events. Operators disagree over how
-  much history transfers to a new topology.
-- **How much silent-corruption coverage is enough?** Wider duplication,
-  algorithm-based checks, and replay improve coverage but consume compute and
-  may delay detection. There is no field-wide workload coverage target.
-- **Should extreme-scale training remain synchronous?** Fast recovery preserves
-  familiar optimization semantics. Decoupled learners shrink blast radius and
-  tolerate slower links, but add stale-state and quality-validation burdens.
-- **Should prefill and decode be split?** Separate pools remove interference and
-  allow independent provisioning. Co-located scheduling avoids KV transfer and
-  duplicated capacity. The answer changes with the workload and SLO.
-- **Is long-horizon failure a model or harness problem?** Better models improve
-  conditional step success. Transactions, verifiers, checkpoints, and human
-  escalation limit the damage when the remaining errors occur. Production
-  systems need both.
+**Can component rates predict job interruptions?** An independent-hazard model is good enough to plan checkpoints. It is weaker as a forecast.
+Software releases, shared switches, and maintenance create correlated events,
+and operators disagree about how much of one cluster's history carries to
+another topology.
+
+**How much silent-corruption coverage is enough?** Duplicated computation,
+algorithm-level checks, and replay each raise coverage and cost compute or delay
+detection. No field-wide target exists.
+
+**Should extreme-scale training stay synchronous?** Fast recovery keeps familiar
+optimization behavior, and ByteRobust's 97 percent ETTR is the case for it.
+Decoupled learners shrink the failure domain and tolerate slower links, as the
+88 against 58 percent goodput suggests, but they add stale updates and the burden of
+showing equal quality at matched tokens and compute.
 :::
 
-## Make the evidence replayable
+## What serving and agents add
 
-A reliability review should be reconstructible from records alone. Freeze an
-event taxonomy and attach a source timestamp,
-software and firmware versions, topology, affected ranks, and failure-domain
-classification to every event. Record detection time, isolation time, recovery
-time, checkpoint age, lost accelerator time, first divergent step when known,
-and the verification that closed the incident.
+Serving and agents fail in the same spirit but at a different boundary. A
+serving request passes when its answer is accepted within the latency target, so
+a failure there is a late or wrong response and not a stalled collective.
+@sec-memory-scheduling develops the split of a request into prefill, which reads
+the prompt, and decode, which writes the reply, onto separate GPU pools. The
+split adds a failure that did not exist before. The attention state of the
+prompt, the KV cache, must cross from one pool to the other, and the scheduler
+would have to decide whether a lost transfer is retried, recomputed, or sent to a
+co-located replica.
 
-Training reports should separate planned and unexpected stops, fail-stop and
-fail-slow exposure, checkpoint overhead, ETTR, and numerical-integrity alerts.
-Serving reports should include the arrival and length distribution, TTFT and
-TPOT percentiles, SLO miss count, retry amplification, and accepted-output
-rate. Agent reports should retain the task version, complete action log,
-external-state diff, verifier output, and intervention. For every layer, keep a
-replay test, a fault injection that exercises the recovery path, an acceptance
-criterion, and an owner for failed evidence.
+An agent that works for hours makes many calls, and the chance that all $n$ of them go right is $p^n$, 61 percent at $p=0.99$ and $n=50$ (@sec-reliability). That model assumes independent steps. Tool failures, retries, shared hidden state, and a context that fills with earlier mistakes all break it.
 
-Records kept this way prevent three common mistakes: projecting one
-operator's event rate as a law of hardware, quoting a simulated failure model
-as field incidence, and reporting throughput without correctness or latency.
-It also makes improvements falsifiable: a new detector should reduce detection
-latency at stated coverage; a new checkpoint path should reduce lost work; a
-new serving split should improve SLO goodput; and a new agent harness should
-improve verified task completion on repeated trials.
+The last of these has been measured. Sinha and colleagues, in a controlled
+multi-turn task, found that errors inserted into earlier turns lowered accuracy
+on later ones, which they call self-conditioning: a model that sees its own
+earlier mistakes in context tends to repeat them. Scaling up the models that
+answer directly did not remove the effect, while the models that first write
+out a long reasoning trace did not show it [@longhorizon2025]. It comes from
+one task and is not a general decay rate for agents.
 
-## A machine that fails within bounds
-
-A reliable machine is one whose failures are defined, detected, contained, and
-recovered, and whose recovery is checked before more state is trusted. For training, reliability protects
-accumulated progress; for serving, the latency and correctness objectives of
-each request; for agents, the external state the agent is permitted to change.
-The mechanisms differ across the three layers, and all three rely on the same
-practices: counting failures at the workload boundary, stating the assumptions
-behind each model, and closing each recovery with a verification step.
-
-The infrastructure part of the book ends here. The next chapter turns to the
-limits of learning.
+Two other measures answer different questions. The $\tau$-bench reliability
+metric, pass$^k$, asks whether the same task succeeds across $k$ repeated
+trials [@taubench2024], and @sec-evaluating-agents uses it. METR's time horizon
+is the human task duration at which a fitted agent succeeds with a stated
+probability, and it is not a count of steps [@metr2026horizon]. @sec-capability-horizon
+tracks it. The systems answer to compounding is to give each consequential
+action a boundary where its result is checked before the run goes on. A harness
+that records each step and reconciles an unknown outcome, as @sec-the-harness
+describes, is where such a boundary lives.
 
 ## Further reading
 
