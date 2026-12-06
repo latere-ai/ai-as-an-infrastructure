@@ -10,6 +10,22 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **More chapters are rewritten** in English and Chinese under the same
+  conventions.
+  - *Law, Regulation, and Policy* follows one resume screener that a German
+    HR-software company sells in the European Union and in Colorado: which
+    kind of source each rule is, the AI Act's parallel classifications, how
+    roles move along the value chain, and how a provision becomes evidence.
+
+### Fixed
+
+- **A contract can reallocate a provider's duties in one case.** The law
+  chapter said a contract cannot erase a statutory role. Under Article
+  25(1)(a) of the AI Act a contract may allocate the obligations otherwise
+  for a rebrand, and not for a substantial modification.
+
 ## v0.11.3 - 2026-12-06
 
 ### Changed
