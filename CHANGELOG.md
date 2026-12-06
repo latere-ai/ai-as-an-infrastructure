@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.7 - 2026-12-06
+
 ### Changed
 
 - **Fifteen more chapters are rewritten** in English and Chinese, each
