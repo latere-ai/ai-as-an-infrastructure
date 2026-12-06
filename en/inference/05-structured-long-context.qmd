@@ -1,24 +1,32 @@
 # Structured and Long-Context Inference {#sec-structured-long-context}
 
-Two serving-time interventions change the decoder without changing model
-weights. Structured generation restricts which next tokens are admissible.
-Long-context policies restrict which previously computed key-value states
-attention retains or reads. They share the inference loop, but they provide
-different guarantees. A grammar can guarantee membership in an implemented
-formal language. Cache eviction and sparse reads approximate full attention and
-must be evaluated against the task.
+@sec-serving-problem served a coding assistant whose replies an engineer reads
+in a chat panel, an open-weight 8B model on one H100. Suppose the team adds an
+agent mode, and suppose the model is Llama 3.1 8B itself. The editor plugin
+sends the conversation and a slice of the repository, and the model ends its
+turn with one edit for the plugin to apply, a JSON object such as
+`{"file": "billing/invoice.py", "line": 212, "patch": "..."}`.
 
-In production, parseable JSON can still contain the wrong value, and a bounded
-cache can keep a stream fluent while forgetting a fact that appeared thousands
-of tokens earlier. Neither mechanism is a general correctness guarantee.
+An engineer skips a sentence before the code. The plugin's parser does not.
+Suppose 2 replies in 100 fail to parse: a sentence before the brace, the line
+number in quotes, or an object cut off at the output limit. Each retry costs a
+full generation. The slices are also long. Suppose a larger change sends
+120,000 tokens of code, twice the median agent call of @sec-serving-problem.
+Its cache is about 16 GB, as large as the weights.
 
-## Constrained decoding changes the token distribution
+Both are handled in the decoder, with the weights unchanged. A grammar restricts
+which tokens may come next and can guarantee that a finished edit parses. A
+long-context policy restricts which earlier tokens attention keeps or reads, and
+when it fails, the model writes an edit that parses for code it can no longer
+see.
 
-Consider @gls-constrained-decoding, the grammar-checked decode loop. Let
-$p(v\mid x_{<t})$ denote the model probability of vocabulary token $v$ after
-prefix $x_{<t}$. Let $s_t$ be the current parser configuration and $A(s_t)$ the tokens
-that preserve the possibility of a valid completion. Grammar-constrained
-sampling uses
+## Masking the tokens a grammar forbids
+
+Consider @gls-constrained-decoding, the decode loop in which a parser checks
+every candidate token. Let $p(v\mid x_{<t})$ be the model's probability of
+vocabulary token $v$ after prefix $x_{<t}$, $s_t$ the parser's current
+configuration, and $A(s_t)$ the tokens that keep a valid completion possible.
+Grammar-constrained sampling uses
 
 $$
 p_G(v\mid x_{<t},s_t)=
@@ -27,38 +35,51 @@ p_G(v\mid x_{<t},s_t)=
 $$
 
 Here $\mathbf 1[v\in A(s_t)]$ is one for an allowed token and zero otherwise.
-The denominator renormalizes the remaining probability mass. After sampling
-$v$, the parser consumes it and advances from $s_t$ to $s_{t+1}$. An
-end-of-sequence token is legal only when the parser is in an accepting
-configuration. If the allowed set is empty, the engine has reached a bug,
-unsupported constraint, or incompatible prefix; it must fail explicitly rather
-than sample from the original distribution.
+The denominator, written $Z$, is the probability the model gave to all allowed
+tokens, so dividing by it renormalizes what remains. After sampling $v$, the
+parser consumes it and advances to $s_{t+1}$. Suppose the team's grammar fixes
+key order and spacing, as the schema in the figure below does. Once the object
+reaches `"line": `, the parser admits only a digit or a minus sign, so the
+number cannot be quoted. End-of-sequence is legal only in an accepting
+configuration, so the model cannot end its turn mid-object. An empty allowed set
+means a bug, an unsupported constraint, or an incompatible prefix, and the
+engine must fail explicitly rather than sample from the original distribution.
 
-The definition of $A(s_t)$ is stronger than "the next character is legal." A
-token belongs to that set only if it keeps at least one accepting completion
-reachable. Otherwise a locally valid token can lead to a dead end from which no
-complete document can be formed. On accepted termination, a correct
-implementation guarantees that the emitted byte string belongs to the
-implemented language. A maximum-token stop,
-cancellation, or engine failure can still leave an incomplete document.
+A token belongs to $A(s_t)$ only if at least one accepting completion stays
+reachable after it, which is stronger than "the next character is legal."
+Suppose strings of balanced parentheses may be at most six characters long.
+After `((`, the token `((` is legal character by character, but four open
+parentheses cannot close in the two characters left, so it leads to a dead end.
+On accepted termination, a correct implementation guarantees that the emitted
+bytes belong to the implemented language. A maximum-token stop, cancellation,
+or engine failure can still leave an incomplete document, so the team's third
+failure, an object cut off at the output limit, survives unless the limit leaves
+room for the whole edit.
+
+The idea predates chat models. PICARD (2021) parsed the SQL written by
+fine-tuned T5 models incrementally and rejected inadmissible tokens at each
+decoding step [@scholak2021picard]. Synchromesh (2022) constrained GPT-3 and
+Codex to valid programs without retraining them [@poesia2022synchromesh].
+Checking every candidate token against the parser at every step is the cost
+later engines worked to remove.
 
 ### The parser runs on token bytes
 
-A model emits tokenizer IDs, while a grammar is defined over an alphabet such
-as bytes or Unicode code points. The runtime must compose the two. For each
-candidate token, it obtains the bytes produced by the tokenizer and asks whether
-the parser can consume the token's complete byte string. One token may cross
-several grammar transitions. A byte sequence for one character may also be
-split across tokens. Special tokens require explicit rules because they may not
-decode to ordinary text at all.
+A model emits tokenizer IDs, while a grammar is defined over bytes or Unicode
+code points. For each candidate token, the runtime asks whether the parser can
+consume the token's complete byte string. A token such as `":` closes a key and
+supplies its colon, two grammar transitions in one step. One character's bytes
+may also be split across tokens, and special tokens need explicit rules because
+they may not decode to text at all.
 
 Regular languages can be recognized by an @gls-fsm, a machine that tracks which
-grammar state the partial output is in. A context-free grammar also needs a
-parser stack to represent nested structures. JSON-like objects, for example,
-need unbounded nesting in the general case. Calling every constraint an FSM
-hides that difference and leads to incorrect caching assumptions.
-
-The generation loop therefore has five states that must agree:
+grammar state the partial output is in. The team's edit is flat, three keys
+holding a string, an integer, and a string, so an FSM suffices. A schema whose
+objects nest to any depth, or refer to themselves, also needs a parser stack,
+which is why OpenAI's 2024 implementation converted schemas to context-free
+grammars [@openai2024structuredoutputs]. @fig-slc-structured-loop runs the
+loop for Qwen2.5-0.5B on a different schema and shows the parser configuration,
+the admissible set, and $Z$ at every step.
 
 ```{figure}
 //| figure: constrained-decoding
@@ -67,54 +88,65 @@ The generation loop therefore has five states that must agree:
 mode: mask
 ```
 
-### What the guarantee includes
+### What the guarantee covers
 
-Syntactic validity is not value correctness. A grammar may ensure that output
-parses as JSON and that a field has an integer spelling. It cannot establish
-that the integer was copied from the source, that a tool call is authorized, or
-that a SQL statement is safe to execute. Those are semantic and policy checks.
+The guarantee is about form. The grammar ensures that `line` holds an integer
+and cannot ensure that it is 212 rather than 221, that the file exists, or that
+the user may change it. @sec-retrieval-practice checks extracted values, and
+@sec-security-authorization checks actions. A wrong line number is the hard
+case, a valid integer and usually in range. A patch that carries the lines
+around its change catches it, because it applies only where those lines match
+the file.
 
-JSON Schema support adds another limit. Engines commonly implement a supported
-subset of JSON Schema by translating it into a grammar or parser. Keywords for
-cross-field relationships, remote references, numeric ranges, or string
-semantics may be unsupported or enforced after generation. The advertised
-guarantee is therefore the intersection of the requested schema, the backend's
-grammar coverage, its tokenizer integration, and its termination behavior.
-Benchmarks of structured-generation engines find meaningful differences across
-schema coverage, compilation behavior, and output quality
-[@geng2025jsonschemabench].
+The schema may not be enforced in full either. Engines implement subsets of JSON
+Schema, leaving keywords such as numeric ranges unchecked or checked after
+generation, and benchmarks find that they differ in coverage, compilation
+behavior, and output quality [@geng2025jsonschemabench]. OpenAI's API began
+enforcing schemas in August 2024, and its announcement named the same limit and
+two more: a token limit can still cut the output short, and nothing protects
+against wrong values [@openai2024structuredoutputs]. So the plugin validates the
+finished object again.
 
-The consumer validates the finished object again. It should reject extra bytes,
-unsupported schema features, incorrect field values, unsafe operations, and
-truncated output. Constrained decoding removes one class of failure, malformed
-syntax; the application validator and the authorization layer remain
-responsible for every other class.
+The guarantee also needs a grammar to be applied. Serving engines such as
+vLLM, in their automatic tool-choice mode, let the model write a tool call as
+text and extract it with a parser written for that model's format, so a
+malformed call surfaces after generation. A reasoning model's thinking is free
+text too, so the engine has to find where it ends and mask only the answer.
 
-Hard token masking also changes the model's sequence distribution. The local
-renormalization above does not, in general, sample from the original model
-conditioned on eventual grammar membership because it ignores how much valid
-probability mass lies beyond each prefix. Grammar-Aligned Decoding formalizes
-this distinction and reports cases where ordinary grammar-constrained decoding
-produces valid but lower-quality outputs [@park2024grammaraligned]. The effect is
-workload- and model-dependent, so compare content accuracy as well as parse rate.
+::: {.callout-note .dated}
+## As of November 2026
 
-The runnable below makes both claims executable on a grammar small enough to
-enumerate: balanced parentheses of at most `N = 6` characters, a vocabulary of
-single- and two-character tokens such as `()` and `((`, and a random bigram
-model over those tokens. The parser consumes each token's characters, and with
-`lookahead` on it also rejects a token that leaves more open parentheses than
-the remaining length can close, which is the reachability condition in
-$A(s_t)$. The cell walks every path of the masked decoder to get its exact
-string distribution $p_G$, samples the same decoder 4,000 times, asserts that
-every sample parses and that the sample frequencies match $p_G$, and compares
-$p_G$ with the model conditioned on the grammar,
-$p(x)\mathbf 1[x\in L]/\sum_{y\in L}p(y)$. Both emit only valid strings, yet
-the masked decoder puts most of its mass on longer strings that the model
-itself rarely completes, because a renormalized step cannot see how little
-valid mass lies beyond the prefix it commits to. Set `lookahead = False`, so
-that $A(s_t)$ checks only the next characters: the decoder then reaches dead
-ends, legal prefixes with no legal continuation, with the probability the cell
-prints.
+- vLLM's documentation for its development branch says that with `tool_choice`
+  set to `auto`, a model-specific parser chosen with `--tool-call-parser`
+  extracts tool calls from raw text, "so arguments may occasionally be
+  malformed". Whether grammar constraints apply in that mode depends on each
+  tool's `strict` field and on `--tool-strict-level`. With `required` or a
+  named function, the call is constrained with structured outputs: "You are
+  guaranteed a validly-parsable function call - not a high-quality one"
+  [@vllm2026toolcalling].
+- The same documentation says that when a model's reasoning sits outside the
+  output grammar, constraints activate after the first reasoning-end marker
+  [@vllm2026structuredoutputs].
+:::
+
+### Masking changes the distribution
+
+Masking also changes which complete strings the model produces. The local
+renormalization does not, in general, sample from the model conditioned on
+eventual grammar membership, because it ignores how much valid probability lies
+beyond each prefix. Grammar-Aligned Decoding formalizes this and reports cases
+where ordinary constrained decoding produces valid but lower-quality outputs
+[@park2024grammaraligned]. The effect depends on the workload and the model, so
+content accuracy is measured along with parse rate.
+
+The runnable below uses the parentheses grammar with `N = 6`, one- and
+two-character tokens, a random bigram model, and the reachability condition when
+`lookahead` is on. It computes the masked decoder's exact string distribution
+$p_G$, checks 4,000 samples against it, and compares it with the model
+conditioned on the grammar, $p(x)\mathbf 1[x\in L]/\sum_{y\in L}p(y)$, where $L$
+is the set of valid strings. Both emit only valid strings, yet masking puts most
+of its mass on longer strings the model rarely completes. With `lookahead =
+False` the decoder reaches dead ends with the probability the cell prints.
 
 :::: {.runnable}
 ```python
@@ -188,130 +220,141 @@ print(f"unconstrained LM output in the grammar: {sum(target.values()):.3f}; "
 ```
 ::::
 
+::: {.callout-important}
+## What's contested
+
+Whether constraining the format lowers answer quality is unsettled. Zhi Rui Tam
+and colleagues (2024) found that models reasoned worse when the answer had to
+follow a format such as JSON, and worse the stricter the format
+[@tam2024speakfreely]. Will Kurt of .txt, which builds the Outlines
+library, replied that the study's conditions used different prompts and that
+its JSON prompts never described the schema. With matched prompts, his
+constrained runs scored slightly better on the three tasks he reran
+[@kurt2024saywhatyoumean]. Both can hold: masking moves probability, as the
+runnable shows, and a prompt that states the format moves the model toward it
+first.
+:::
+
 ## Making grammar execution affordable
 
 The direct implementation tests every vocabulary token against the live parser
-at every step. That repeats tokenizer and parser work tens of thousands of times
-per generated token. Practical engines move as much of that work as possible
-out of the decode loop.
+at every step. Llama 3's vocabulary has 128K tokens [@grattafiori2024llama], so
+each token the team's model emits would repeat tokenizer and parser work that
+many times. Engines move that work out of the decode loop.
 
 For a regular constraint, a runtime can precompute transitions from each
-automaton state through every vocabulary token. Willard and Louf describe a
-vocabulary index that makes the state-to-allowed-token lookup inexpensive
-[@willard2023guided]. The compile cache key must include the canonical grammar,
-tokenizer revision, special-token policy, byte encoding, and backend version.
-Reusing an index with a different tokenizer can admit the wrong token IDs.
+automaton state through every vocabulary token, which Willard and Louf (2023)
+describe as a vocabulary index [@willard2023guided]. The compiled index is
+keyed by the grammar, the tokenizer revision, and the backend version, because
+an index built for another tokenizer admits the wrong token IDs. Compiling is
+slow enough to cache. OpenAI reported that a typical new schema took under 10
+seconds on its first request [@openai2024structuredoutputs].
 
-Precomputation does not make the whole operation constant-cost. Mask
-application still touches the selected logits or a vocabulary-sized mask;
-device transfer, synchronization, heterogeneous grammars within a batch, and
-parser-stack updates can remain visible. XGrammar reduces context-free grammar
-overhead by prechecking context-independent tokens, checking a smaller
-context-dependent set against persistent parser stacks, and overlapping CPU
-grammar work with accelerator execution. Its near-zero end-to-end overhead is
-an empirical result for evaluated engines and workloads, not a universal bound
-[@dong2025xgrammar].
+Precomputation does not make masking free, since applying the mask still touches
+a vocabulary-sized array every step. XGrammar (2024) sorts tokens by whether
+their validity depends on the stack. A letter inside a string is legal whatever
+the stack holds, while a closing brace is legal only when an object is open.
+XGrammar prechecks the first kind ahead of time, checks the smaller second set
+against persistent parser stacks, and overlaps CPU grammar work with accelerator
+execution. Its near-zero end-to-end overhead is an empirical result for the
+engines and workloads evaluated, not a universal bound [@dong2025xgrammar].
 
 ### Forced spans use an extend pass
 
-A grammar often has deterministic spans such as punctuation and field names.
-SGLang compresses paths that have a single legal continuation and jumps to the
-next branch [@zheng2024sglang]. This avoids one autoregressive decode iteration
-per forced token. The forced span must still enter the model state so later
-tokens attend to it. Concatenated text can split into different tokens than its
-parts did, so the runtime retokenizes the combined suffix at the boundary,
-reconciles any changed tokenization, and processes the deterministic tokens
-together in a prefill-style pass that extends the KV cache. The jump-forward
-setting of @fig-slc-structured-loop runs the same schema this way.
+With key order and spacing fixed, everything in the edit admits one
+continuation except the three values and the point where each ends. SGLang (2024)
+compresses paths with a single legal continuation and jumps to the next branch,
+which saves one decode iteration per forced token [@zheng2024sglang]. The forced
+span must still enter the model state so later tokens attend to it. Concatenated
+text can tokenize differently than its parts, so the runtime retokenizes at the
+boundary and processes the forced tokens together in one prefill-style pass that
+extends the KV cache.
 
-This path needs the same reserve, commit, and rollback discipline as other
-cache updates. If boundary retokenization changes an already cached suffix, the
-runtime must invalidate and recompute the affected KV entries. A failed extend
-must not leave the parser ahead of model state. Jump-forward performance depends
-on deterministic-span length, retokenization cost, extend-kernel efficiency,
-and scheduler load.
+Retokenizing can merge the model's last token with the forced text, and the
+cached keys and values of the token it replaces must then be recomputed. The
+extend therefore goes through the reserve, commit, and rollback steps of
+@sec-memory-scheduling, because a parser left ahead of a failed extend would
+compute the next mask for text the cache never saw. The jump-forward setting of
+@fig-slc-structured-loop counts the passes saved.
 
-## Long context has four separate limits
+## How long a context one H100 can serve
 
-A deployment that advertises "supports 128K" still has to separate four
-limits:
+Four limits decide whether the assistant can serve the 120,000-token slice. No
+policy extends the first, and a policy that frees memory or reads less pays in
+the fourth.
 
-1. **The model's supported context length.** Position encoding, training
-   distribution, and architecture determine whether the model behaves sensibly
-   at a given logical position. Evicting KV entries does not extend this learned
-   capability.
-2. **KV capacity.** Resident keys and values grow with retained tokens, layers,
-   heads, batch, and element width. This can cap admitted concurrency.
-3. **Attention traffic.** Even when the full cache fits, decode attention may
-   read an increasingly large state for every new query. The bandwidth bound
-   from @sec-quantization-kernels applies: a decode step takes at least the
-   bytes it reads, now including the retained KV, divided by the achieved
-   memory bandwidth.
-4. **Information retention.** A policy that drops or skips state may remove the
-   evidence a later query needs. Stable perplexity (a measure of how well the
-   model predicts each next token) or fluent generation is not proof of
-   long-range recall.
+The first is the length the model was trained on. Llama 3's pretraining raised
+its context window in six stages from 8K to 128K tokens [@grattafiori2024llama],
+so the slice fits, and a longer one would put tokens at positions the model
+never learned. Models can also fall short of their trained length. RULER found
+that only half of 17 models claiming 32K tokens or more performed
+satisfactorily at 32K [@hsieh2024ruler]. @sec-mid-training covers trained and
+effective length.
 
-Here $\kappa$ is the logical KV bytes per retained token from
-@sec-quantization-kernels. Full attention retains approximately
+The second is capacity: the pool holds three such sessions. The third is memory
+traffic. Every decode step reads the session's whole cache along with the
+weights, so by the bound of @sec-serving-problem one session's step takes at
+least 9.5 ms, against 5 ms for a chat request. The fourth is retention. A policy
+that drops or skips cached state may remove evidence a later step needs, and
+stable perplexity (how well the model predicts each next token) or fluent output
+does not show whether it did.
+
+Reading the prompt costs about 6 s of arithmetic, six times the chat panel's
+target for the first token, so suppose agent sessions get a target of their
+own. Chunked prefill keeps the long prompt from stalling other streams at the
+cost of its own first token (@sec-memory-scheduling). The prefill is paid once
+if the cache stays resident between calls, which is why capacity binds.
+
+::: {.callout-tip}
+## Lower-layer constraint
+
+Training decided which long-context options the team has. Pretraining set the
+128K window, and the grouped key-value heads fixed 128 KiB per token
+(@sec-serving-problem). The model learned to attend to every earlier token, so
+each policy below approximates a computation it learned in full. A model
+trained with sparse attention carries its selection in its weights, but for
+this team that means serving and evaluating a different model.
+:::
+
+Write $\kappa$ for the cache bytes per retained token, 128 KiB here
+(@sec-transformer-architecture derives it), so full attention over $T$ tokens
+retains about $T\kappa$. A sink-plus-window policy keeps $s$ initial tokens,
+called sinks for a reason given below, and a recent window of $w$ tokens. With
+budget $K=s+w$, after warm-up it retains at most
 
 $$
-M_{\mathrm{full}}(T)=T\kappa
+M_{\mathrm{window}}\lesssim K\kappa+M_{\mathrm{policy}},
 $$
 
-bytes for a sequence of $T$ tokens, before allocator and metadata overhead.
-Here $T$ is the logical sequence length. A sink-plus-window policy keeps $s$
-initial tokens, called sinks for a reason explained below, and a
-recent window of $w$ tokens. It has budget $K=s+w$ and, after warm-up, retains
-at most
+where $M_{\mathrm{policy}}$ covers block tables, scores, page summaries, and
+padding. Suppose the team keeps 4 sinks and 8,192 recent tokens. A session then
+holds about 1 GB instead of 16, the pool holds about 50 sessions instead of
+three, and one session's decode step returns to about 5 ms. A method that
+compresses only after reading the full prompt may still pay prefill's peak
+memory and compute for all $T$ tokens.
 
-$$
-M_{\mathrm{window}}\lesssim K\kappa+M_{\mathrm{policy}}.
-$$
-
-Here $M_{\mathrm{policy}}$ covers block tables, scores, page summaries, and
-padding. The formula describes resident decode state. A method that compresses
-only after processing a full prompt may still pay prompt-prefill peak memory
-and compute for all $T$ tokens.
-
-## Four policy families, four failure modes
-
-The table compares long-context methods by what they store and what they read
-for each query; the subsections that follow define each row's terms.
-
-| Policy | Stored KV after setup | KV read for a query | Selection time | Primary failure mode |
-|---|---|---|---|---|
-| Sink plus recent window | Bounded by sinks and window | All retained entries | Fixed by position | Evicted middle evidence cannot be recalled |
-| H2O-style eviction | Bounded by recency and historical heavy hitters | All retained entries | Updated during generation | Past attention may not predict future importance |
-| SnapKV prompt compression | Compressed prompt plus generated state | All retained entries | End-of-prompt observation window | Prompt evidence outside selected per-head positions is discarded |
-| Query-aware page selection | Full cache plus page summaries | Selected pages | Recomputed for each query | Relevant pages may not enter the top-$k$ read set |
-| Trained sparse or compressed attention | Full or learned-compressed KV plus selector keys | Entries or blocks a trained selector picks, usually with a local window | Learned in training, scored for each query | The selector misses needed evidence, and the same weights offer no full-attention baseline |
-
-The first three reduce resident KV by deleting entries. Eviction is
-irreversible unless the system stores enough source state to recompute them.
-Query-aware page selection instead keeps the full cache and reduces attention
-traffic by reading a subset. Selected pages can change at the next query, so an
-unselected page remains recoverable even though the current attention result is
-still approximate. The trained family can do either, and the checkpoint fixes
-which: selection alone reduces reads, while learned compression also shrinks
-the stored cache.
+## What each policy keeps, reads, and loses
 
 ### Sinks and a recent window
 
-Some evaluated transformer families exhibit @gls-attention-sink behavior where
-early tokens keep attracting attention even when they are not semantically
-important. StreamingLLM reports that preserving a few initial KV entries along
-with a recent window avoids the sharp degradation observed when a naive window
-drops the prefix. In its evaluated Llama-2, MPT, Falcon, and Pythia settings,
-the policy supported stable streaming language-model evaluation for very long
-sequences without fine-tuning [@xiao2023streaming].
+Some evaluated transformer families show @gls-attention-sink behavior: early
+tokens keep attracting attention even when they are not semantically important.
+StreamingLLM (2023) reports that keeping a few initial KV entries with a recent
+window avoids the sharp degradation of a naive window that drops them, without
+fine-tuning, on the Llama-2, MPT, Falcon, and Pythia models it tested
+[@xiao2023streaming]. The paper proposes softmax normalization
+as part of the explanation: when a head has no strongly relevant token, initial
+positions can absorb attention mass. Sink count and window size depend on the
+model and workload.
 
-The paper proposes softmax normalization as part of the explanation: when a
-head has no strongly relevant token, initial positions can absorb attention
-mass. The behavior was observed in the evaluated models and need not hold for
-every head. Sink count and window size are model- and workload-specific. The
-policy keeps generation going over a long stream, and content it has evicted
-cannot be recalled.
+The policy keeps generation going and forgets what it evicted. Suppose the
+function the edit must change sits 40,000 tokens into the slice. Under the
+8,192-token window its keys are gone long before the model writes the edit, so
+the model writes the patch and its line number without the code in view, and
+the object still parses. Only the patch's context lines, which will not match
+the file, show it. @fig-slc-sink-window measures both effects on a smaller
+model. Planting a fact at a known position and asking for it later is how a
+test observes this failure.
 
 ```{figure}
 //| figure: sink-window-eviction
@@ -323,61 +366,46 @@ window: 64
 
 ### Attention-history eviction and prompt compression
 
-H2O retains recent tokens and tokens with large accumulated attention scores,
-which the paper calls heavy hitters, in the models and tasks it evaluates
-[@zhang2023h2o]. The score reflects past attention only. A token with little
-attention so far may still become essential to a later query, so the
-heavy-hitter budget must be tested against future-use patterns rather
-than only average language-model loss.
+H2O (2023) keeps recent tokens and tokens with large accumulated attention
+scores, which the paper calls heavy hitters [@zhang2023h2o]. The score reflects
+past attention only, and a token little attended so far may become essential to
+a later query.
 
-SnapKV compresses the prompt once, before generation. It observes attention
-near the end of the prompt, selects important prompt positions separately by
-head, and compresses prompt KV accordingly [@li2024snapkv]. The selection then
-stays fixed, whereas H2O updates its heavy-hitter set throughout generation.
-SnapKV can reduce decode-state memory and reads, but it may not reduce prefill
-peak cost because the observation is made after the prompt has been processed.
+SnapKV (2024) compresses the prompt once, before generation. It observes
+attention near the end of the prompt, selects important prompt positions
+separately by head, and keeps only those [@li2024snapkv]. For the agent, the end
+of the prompt is the engineer's request, so SnapKV keeps what that request
+attends to, and a follow-up about a different file finds its entries discarded.
 
 ### Query-aware page selection
 
-Quest keeps the full cache and stores, for each page, the minimum and maximum
-of every key channel. For a new query, those summaries provide an upper-bound
-score used to choose the top-$k$ pages to load for attention [@tang2024quest]. Storage remains close
-to full KV plus summaries, while device-memory traffic and attention work can
-fall. This changes the failure from permanent deletion to query-specific
-omission, but it does not guarantee that every relevant page is selected.
+Quest (2024) keeps the full cache and stores, for each page, the minimum and
+maximum of every key channel. In each channel, a query's product with any key
+in the page lies between its products with the page's minimum and maximum, so
+summing the larger of the two over channels bounds the score of every key in
+the page. Quest loads the top-$k$ pages by that bound [@tang2024quest]. For the
+team, the H100 still holds three sessions, and each step reads only the chosen
+pages. Nothing guarantees that every relevant page is chosen.
 
 ### Trained sparse and compressed attention
 
-The three families above retrofit a policy onto a checkpoint trained with
-dense attention. The fourth moves the policy into the model: training teaches
-the model which past tokens each query reads and, in some designs, how to merge
-the keys and values of several tokens into one stored entry. The attention
-designs themselves, including native sparse attention and DeepSeek Sparse
-Attention, are described in @sec-transformer-architecture; this section covers
-what they change for serving.
-
-Two mechanisms recur. A trained selector, often called an indexer, is a small
-scoring network with low-dimensional keys of its own. It ranks past tokens or
-blocks for the current query, and the main attention reads only the top-$k$ of
-them, often together with a local window of recent tokens. The selector still
-scores every candidate for each query, at a lower dimension than the main
-attention, so its work grows with context length while the main attention's
-stays near $k$. Learned compression
-replaces each run of consecutive tokens' keys and values with one entry
-computed by trained weights, so the stored cache for those layers shrinks by
-about the run length. Selection alone cuts KV reads and attention arithmetic
-while the full cache can stay resident; compression reduces the stored cache
-as well. The model is trained with these reads, so the approximation is part of
-its learned behavior rather than an error introduced at serving time.
+These retrofits came first. From 2025, labs trained the choice into the model
+instead, with designs such as native sparse attention [@yuan2025nsa] and
+DeepSeek Sparse Attention, which @sec-transformer-architecture describes. Two
+mechanisms recur. A trained selector, often called an indexer, scores past
+tokens or blocks with small keys of its own, and the main attention reads only
+the top-$k$, often with a local window. The selector still scores every
+candidate, so its work grows with context length while the main attention's
+stays near $k$. Learned compression merges each run of consecutive tokens' keys
+and values into one entry computed by trained weights, which shrinks the stored
+cache by about the run length.
 
 For the serving engine the policy is fixed by the checkpoint. The engine stores
-and schedules the selector's keys, which belong in $M_{\mathrm{policy}}$ above
-alongside page summaries; runs sparse gather kernels over paged blocks; and
-keeps compressed entries, windows, and selector state consistent through prefix
-reuse and eviction. The evaluation baseline changes too. The same weights have
-no full-attention mode, so a long-context check compares the model with a
-dense predecessor or variant and still reports retrieval accuracy by evidence
-position.
+the selector's keys, which belong in $M_{\mathrm{policy}}$, runs sparse gather
+kernels over paged blocks, and keeps compressed entries, windows, and selector
+state consistent through prefix reuse and eviction. The same weights have no
+full-attention mode, so a long-context check compares the model with a dense
+predecessor and still reports retrieval accuracy by evidence position.
 
 ::: {.callout-note .dated}
 ## As of September 2026
@@ -406,99 +434,45 @@ mechanism.
 - All figures above are the labs' own measurements.
 :::
 
-## Cache state must remain internally consistent
+### How the policies compare
 
-A keep or read policy operates on key and value arrays together with per-entry
-metadata. Each retained entry needs its logical position, layer and head identity, numeric format, and
-ownership state. Position metadata must remain consistent with the model's
-rotary or other positional encoding. Renumbering retained tokens as if gaps had
-never existed changes the relative positions that attention scores depend on,
-unless the method explicitly requires and validates that transformation.
+| Policy | Stored KV after setup | KV read for a query | Selection time | Primary failure mode |
+|---|---|---|---|---|
+| Sink plus recent window | Bounded by sinks and window | All retained entries | Fixed by position | Evicted middle evidence cannot be recalled |
+| H2O-style eviction | Bounded by recency and historical heavy hitters | All retained entries | Updated during generation | Past attention may not predict future importance |
+| SnapKV prompt compression | Compressed prompt plus generated state | All retained entries | End-of-prompt observation window | Prompt evidence outside selected per-head positions is discarded |
+| Query-aware page selection | Full cache plus page summaries | Selected pages | Recomputed for each query | Relevant pages may not enter the top-$k$ read set |
+| Trained sparse or compressed attention | Full or learned-compressed KV plus selector keys | Entries or blocks a trained selector picks, usually with a local window | Learned in training, scored for each query | The selector misses needed evidence, and the same weights offer no full-attention baseline |
 
-Paged allocation helps when a policy keeps or evicts whole blocks. It does not
-make arbitrary per-token or per-head eviction free. A physical block may contain
-both retained and discarded slots, may be shared by prefix-cached requests, and
-may have outstanding readers. Fine-grained policies need block-aligned choices,
-gather indirection, compaction, or specialized sparse kernels. Reference counts,
-reserve/commit/rollback, cancellation, and prefix-cache identity from
-@sec-memory-scheduling still apply.
+Deleting entries, as sinks, H2O, and SnapKV do, cannot be undone unless enough
+source state is kept to recompute them, while a page Quest skips for one query
+can be read for the next. The trained family can do either, and the checkpoint
+fixes which. A comparative study found that the methods' rankings change from
+one task to another [@yuan2024kvcompression], so each is tested on the workload
+it will serve.
 
-The policy metadata also consumes memory and bandwidth. H2O-style scores,
-SnapKV per-head indices, and Quest page summaries should be included in peak and
-resident measurements. A policy that stores less KV but launches slow gather
-kernels can have worse latency even while capacity improves.
+## What a cache policy must keep consistent
 
-## Verify the complete service path
+A policy works on keys and values together with metadata for each entry, such as
+its position, layer, head, and owner. Renumbering retained tokens as if the gaps
+had never existed changes the relative positions that attention scores depend
+on, which is safe only when the method requires and validates that
+transformation. StreamingLLM numbers positions by place in the cache as part of
+its method, while @fig-slc-sink-window keeps the original positions.
 
-Structured generation and long-context policies need different correctness
-tests, followed by one shared load test.
+Paged allocation helps when a policy keeps or evicts whole blocks. The team's
+blocks hold 64 tokens and 8 MiB each, and a block from which a policy evicted
+most tokens still occupies all 8 MiB. Compaction copies the retained tokens of
+several such blocks into one and frees the rest, at the price of the copy and of
+updating every block table that pointed at them. A block may also be shared, as
+the system prompt's are, or still being read, so the reference counts and
+prefix identity of @sec-memory-scheduling still apply.
 
-For structured generation:
-
-1. Run the official parser or schema validator over adversarial and real
-   schemas. Include nested objects, Unicode, token pieces that span several
-   transitions, special tokens, empty allowed set, and maximum-length stops.
-2. Report schema-valid rate, grammar coverage, field-level correctness, and
-   downstream rejection separately. A valid object with wrong fields is not a
-   successful extraction or tool call.
-3. Measure grammar compilation latency, compiled-cache hit rate and memory,
-   mask preparation and application time, allowed-set size, and time per output
-   token. Test mixed grammars in one batch.
-4. Compare jump-forward output and KV state with ordinary token-by-token
-   extension across tokenizer boundaries, cancellation, and allocation failure.
-
-For long-context inference:
-
-1. Compare with a full-KV baseline inside the model's supported context length;
-   for a model trained with sparse attention, the baseline is a dense
-   predecessor or variant. Sweep prompt length, generation length, cache
-   budget, and page-selection budget.
-2. Report retrieval accuracy by evidence position, multi-hop answer quality,
-   long-generation quality, and adversarial cases where a low-attention fact is
-   needed later. Perplexity alone is insufficient. Comparative studies find
-   that cache-compression rankings vary across tasks and models
-   [@yuan2024kvcompression].
-3. Measure prompt peak memory, resident and peak KV memory, metadata, KV bytes
-   read per step, time to first token, time per output token, throughput,
-   goodput, and latency tails at matched load.
-4. Exercise shared prefixes, block reference counts, cancellation, position
-   boundaries, quantized KV, unsupported kernels, and rollback after failed
-   compaction or selection.
-
-::: {.callout-important}
-## What's contested
-
-There is no workload-independent best cache policy. Streaming generation may
-tolerate a sink-plus-window budget while question answering fails on one
-evicted sentence. Attention-history scores can work well on one model and miss
-a future dependency on another. Query-aware selection preserves stored KV but
-still approximates the pages read for each query. Trained selection moves the
-approximation into the model, so its quality can be compared only with a
-different model, such as a dense predecessor. Report the model, task,
-prompt distribution, generation length, budget, kernel, and full-cache baseline
-with every quality or speed claim.
-:::
-
-::: {.callout-tip}
-## Constraint arrow
-
-The preceding chapters determine whether these policies are cheap enough to
-use. The scheduler must admit grammar compilation and heterogeneous masks; the
-allocator must preserve cache ownership through eviction or compaction; the
-quantization contract must cover any retained KV and policy metadata; and
-speculative decoding must apply the same grammar to the target distribution.
-The next chapter adds multimodal tokens, whose larger and less uniform prefixes
-make grammar batching, prefill peaks, and cache selection more demanding.
-:::
-
-## Payoff and boundary
-
-When grammar, tokenizer, and termination agree, constrained decoding can make
-malformed syntax unreachable; whether the values are correct remains a question
-for semantic validation. Long-context policies can bound resident state or
-reduce attention reads, and evidence they discard is unavailable to later
-queries. A production deployment states these limits and measures the
-guarantee, task quality, and service result together.
+Metadata takes memory and bandwidth as well. Suppose Quest's pages are the
+team's blocks and its summaries are kept in BF16. A page's minimum and maximum
+keys then take as many bytes as one token's keys and values, a sixty-fourth of
+the cache, about 250 MB for the session. A policy that stores less KV but
+launches slow gather kernels can have worse latency even as capacity improves.
 
 ## Further reading
 
