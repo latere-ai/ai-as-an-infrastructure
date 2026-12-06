@@ -10,6 +10,63 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Fifteen more chapters are rewritten** in English and Chinese, each
+  around one running case. For the help desk: *Compute Markets and Unit
+  Economics*, *The AI Value Chain*, *Choosing a Model*, *Statistical
+  Reliability as a Decision Contract*, and *Retrieval and Document
+  Intelligence*. For Llama 3: *Accelerators and Networking* and *Compilers
+  and Kernels*. For the consultancy: *Safety Tuning and Instruction
+  Hierarchy*. For the agent that fixes a flaky test: *Context Engineering*
+  and *Adversarial Robustness and Red-Teaming*. Three continue the case of
+  the chapter before them: *Embeddings and Representation Learning* keeps
+  the on-call assistant of *RAG and Retrieval*, *Structured Reasoning as
+  Search* the quoting assistant of *Eliciting Reasoning*, and *Making the
+  Silicon* the rack order of *The Compute Frontier*. With a case of their
+  own: *Speech and Realtime Voice* and *Mechanistic Interpretability*.
+- **The fifteen were tightened and cut for repeats before release.** Where
+  one of them explained what another chapter explains, it gives the idea in
+  one clause and points there. Six chapters rewritten earlier now point to
+  the new ones for ideas those own.
+- ***Compute Markets and Unit Economics* carries getdeploying's H100
+  rental index for the week of 30 November 2026**: a median of USD 3.80
+  per GPU-hour across 50 providers, up 27 percent over 12 months. It had
+  the figures for the week of 23 November, USD 3.93 across 48 providers.
+
+### Fixed
+
+- **Two passages that the cuts of v0.11.6 left short of a fact are
+  repaired, and eight more are reworded.** *Beyond Dense Transformers* has
+  back the 16 GB of weights and the KV pool of about 56 GB that two later
+  sections use. *Training at Scale* gives the 54 days over which Meta
+  recorded 419 interruptions.
+- **Two statements on cost say what their sources say.** *Operating
+  Contracts* said FOCUS's virtual-currency fields can record the purchase
+  and consumption of tokens. Version 1.4 lists use cases for recording
+  virtual currency, and showing a model's token consumption is the stated
+  scope of version 1.5. *Compute Markets and Unit Economics* attributed
+  Alphabet's US$3.9 billion cut in 2023 depreciation to servers alone. It
+  came from longer lives for servers and for some network equipment.
+- ***Embeddings and Representation Learning* restated four papers more
+  strongly than they read.** Ethayarajh reports an almost perfect average
+  cosine similarity in GPT-2's last layer, not a value close to 0.99.
+  Poole and colleagues show that such bounds carry high bias or high
+  variance. In MMTEB, models with billions of parameters led on some
+  language subsets and task categories, and BEIR found dense retrievers
+  often underperforming other approaches outside their training domain,
+  with BM25 a robust baseline.
+- **Three dated statements in *Choosing a Model* are corrected.** A
+  sentence said GPT-5.6 Sol had left OpenAI's price table and was on
+  promotional pricing until 30 November 2026. The pricing page did not
+  support it, and it is removed. Amazon Bedrock lists Z.ai's GLM 5.4, not
+  5.3. Anthropic's deprecations page says it gives at least 60 days'
+  notice before retiring a model, which the chapter had called a
+  commitment.
+- ***Retrieval and Document Intelligence* listed Voyage's rerank-3 as in
+  preview.** Voyage's documentation now recommends rerank-3 and lists
+  rerank-2.5 as an older model.
+
 ## v0.11.6 - 2026-12-06
 
 ### Changed
