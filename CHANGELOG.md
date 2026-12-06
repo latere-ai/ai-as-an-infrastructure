@@ -26,9 +26,9 @@ committed: the commit log already holds that.
 - **The thirteen were tightened and cut for repeats before release.** Where
   one of them explained what another chapter explains, it gives the idea in
   one clause and points there. Four chapters released earlier now point to
-  the new ones: *Choosing a Model*, *Mechanistic Interpretability*, *Law,
-  Regulation, and Policy*, and *Compilers and Kernels*. *Supervised
-  Fine-Tuning and PEFT* gains a sentence on DoRA.
+  the new ones: *Choosing a Model*, *Mechanistic Interpretability*,
+  *Compilers and Kernels*, and *Law, Regulation, and Policy*. *Supervised
+  Fine-Tuning and PEFT* gains a sentence on DoRA, a variant of LoRA.
 - **Two repeats went to the chapters that own them.** *Where Learning Hits
   Limits* no longer has the pass@k formulas and the runnable cell that
   showed how training that only sharpens a model helps at one sample and
