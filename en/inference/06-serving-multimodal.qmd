@@ -1,237 +1,177 @@
 # Serving Multimodal Models {#sec-serving-multimodal}
 
-A text server receives token IDs. A multimodal server may first have to fetch,
-decode, resize, sample, encode, and project an image, a video, or an audio clip.
-Those stages add their own queues and failure modes before the language model
-starts prefill, the pass that processes the whole input and stores its attention
-keys and values for the decode steps that follow. They may also produce hundreds
-or thousands of feature vectors whose count depends on the media and its
-preprocessing policy. Prompt length alone is therefore not enough for admission
-control.
+@sec-serving-problem's handler took a prompt as text, and every chapter since
+has priced a request in tokens. Then an engineer pastes a screenshot of a
+failing build into the chat panel, and the request carries a PNG of 1,920 by
+1,080 pixels. Before prefill can start, the server has to decode the file,
+resize it, and run a vision encoder, a separate network that turns pixels into
+vectors the language model can read (@sec-multimodal). How many positions those
+vectors take, and where their keys and values are kept, is set by the model's
+design. The length of the text says nothing about it.
 
-This chapter covers two workloads that use the same media formats and are
-served in different ways. In **media-input serving**, an encoder network
-converts the image, video, or audio into feature vectors, and a language model
-reads those features and generates text. In **media-generation serving**, a
-model produces an image or video through an iterative or autoregressive process.
-The first extends the serving path developed in this part; the second needs a
-different cost model and scheduler.
+The team is the one of @sec-serving-problem. Its coding assistant is an 8B model
+with the shape of Llama 3.1 8B on one H100, whose 56 GB pool holds about
+430,000 tokens of KV cache at 128 KiB each. A typical prompt is 4,000 tokens,
+opening with a 2,000-token system prompt that @sec-memory-scheduling stores once
+and shares among all requests. The targets at the 99th percentile are a first token within
+1 s and 50 ms per token after it, and about 20 requests arrive each second at
+the morning peak. The last sections turn to a model that makes images.
 
-## Start with the fusion contract
+## What a screenshot costs the cache
 
-The architecture determines where media features live and which cache pays for
-them. This chapter calls that architectural rule the **fusion contract**: it
-states where the projected media features enter the language backbone (the
-language model that generates the text) and what state they leave behind during
-generation. Two common contracts illustrate why there is no universal “visual
-token” cost [@qiu2025modserve]. Both rely on attention, in which each position
-reads other positions through their stored keys and values (KV). Self-attention
-reads positions of the same sequence; cross-attention lets text positions read
-a separate set of media features.
+The simplest design treats an image as more prompt. The encoder cuts the image
+into patches, small squares of pixels, and emits a vector for each. A small
+trained network, the connector, maps each vector to the language model's width,
+and the results are spliced into the prompt. This is decoder-only fusion. An
+image position is then an ordinary position: it passes through every layer in
+prefill and leaves 128 KiB of keys and values that every decode step reads.
 
-| Fusion contract | What enters the language backbone | Persistent state during text generation | Main serving consequence |
-|---|---|---|---|
-| **Decoder-only fusion** (also called projected-prefix or early fusion) | A connector maps media features to the language-model width and inserts them among the input embeddings. LLaVA is the canonical example [@liu2023llava]. | The inserted positions normally create self-attention keys and values in the same cache allocation as text positions. They are continuous embeddings, not tokenizer-produced vocabulary IDs. | Media length increases language-model prefill, self-attention KV memory, and the KV bytes read during every decode step. |
-| **Cross-attention fusion** | Text remains the self-attention sequence. Selected layers read a separate media memory through cross-attention. Flamingo resamples each image to 64 features before these layers [@alayrac2022flamingo]. | Text self-attention KV and media cross-attention state are separate. The number of cross-attention layers and their cache implementation determine the media cost. | Media need not consume ordinary text positions, but encoding, cross-attention computation, and persistent media keys and values still cost time and memory. |
+The model's preprocessing decides how many positions an image becomes.
+LLaVA-1.5 (2023) resizes every image to 336 pixels and reads it in 14-pixel
+patches, a 24-by-24 grid, so any image becomes 576 positions
+[@liu2023llava15]. The cost is predictable and the detail is gone: across a
+1,920-pixel screenshot, each patch covers 80 pixels, several characters of
+code. Qwen2-VL (2024) keeps the image's own resolution. It reads 14-pixel
+patches and merges each two-by-two group into one position, so a position
+covers 28 by 28 pixels and the count grows with the image's area
+[@wang2024qwen2vl].
 
-Discrete image or audio codes, integer IDs produced by a learned media
-tokenizer, add another representation choice and leave the same architectural
-question open. After lookup, code IDs also become continuous vectors, and the
-model must still specify whether they join self-attention or a separate memory.
-@sec-multimodal develops these model designs. For serving, the consequence is
-that capacity accounting is architecture-dependent.
+Suppose the team's model reads images the way Qwen2-VL does, into the same 8B
+backbone. Qwen2-VL's processor rounds each side to a multiple of 28
+[@qwen2024qwen2vlcard], so the screenshot becomes 69 by 39, or 2,691
+positions, about 2,700 with the two markers that delimit an image. That is about
+340 MiB of cache and about 50 ms more prefill arithmetic. The pool that held
+about 180 typical requests, each with about 2,300 positions of its own, holds
+about 85 that add a screenshot to each.
 
-## Account for the input after preprocessing
+A request's cache is its text positions plus the positions of each image, times
+the 128 KiB per position that @sec-serving-problem derived from 32 layers, 8
+key-value heads of width 128, and 2 bytes per number.
 
-For decoder-only fusion, let the final input length be
+A screen recording multiplies this by time. Qwen2-VL samples video at two
+frames a second and folds each pair of frames into one grid
+[@wang2024qwen2vl], so a one-minute recording at the screenshot's resolution
+would be 60 grids of 2,691 positions, about 21 GB of cache. Qwen2-VL's
+training capped a video at 16,384 positions by lowering each frame's resolution
+[@wang2024qwen2vl]. Under such a cap a recording's length stops setting its cost
+and sets its detail instead. One minute leaves about 270 positions per pair of
+frames. Ten minutes leave about 27, so each position covers a 280-by-280 patch
+of the real screen and the frame is read as roughly a 150-pixel square.
 
-$$
-N_{\mathrm{in}}
-= n_{\mathrm{text}} + n_{\mathrm{special}}
-+ \sum_{i=1}^{q} n_i,
-\qquad
-n_i = g(m_i; P,E,C).
-$$
+## Keeping the image out of the text sequence
 
-Here, $m_i$ is media item $i$; $q$ is the number of media items; $P$ is the
-decode, resize, crop, frame-sampling, and padding policy; $E$ identifies the
-media encoder revision; $C$ identifies the connector, merger, or resampler
-between the encoder and the language model;
-$g$ returns the number of features inserted for one item; and
-$n_{\mathrm{text}}$ and $n_{\mathrm{special}}$ count text and model-specific
-separator positions. Every symbol is a deployment value. A vision encoder cuts
-an image into patches, small squares of pixels that serve as its input units.
-Counting raw patches without $P$, $E$, and $C$ is not enough to predict the
-sequence seen by the language model.
+Flamingo (2022) took the other route. Its language model's sequence stays text.
+Cross-attention layers, in which text positions read a separate set of image
+features, sit between the language model's layers, and a resampler first
+reduces each image to 64 features, a fixed budget set by a small number of
+learned queries that read the encoder's output [@alayrac2022flamingo]. The
+encoder still processes the whole image. Llama 3.2 Vision (2024), a model the
+team could download, adds such layers to the Llama 3.1 text model
+[@hf2026mllama], one after every fourth self-attention layer
+[@grattafiori2024llama]. Its authors gave a serving reason: full-resolution
+images never pass through the language backbone [@grattafiori2024llama].
 
-If all $N_{\mathrm{in}}$ positions remain in self-attention, their KV allocation
-is
+That changes the cache in two ways. The image's keys and values exist only at
+the cross-attention layers. Hugging Face's configuration of the model places 8
+of them beside the backbone's 32 self-attention layers, with the same 8
+key-value heads of width 128 [@hf2026mllama], so an image feature costs 32 KiB
+where a text position costs 128. They also sit apart from the text, computed
+once at prefill and the same size however long the reply runs.
 
-$$
-M_{\mathrm{KV}}
-= 2 L N_{\mathrm{in}} n_{\mathrm{kv}} d_h b_{\mathrm{kv}}.
-$$
+The saving per feature is partly spent on more features. The default configuration
+has tiles of 448 pixels in 14-pixel patches, up to four tiles per image
+[@hf2026mllama], so a tile is 1,024 patches and a screenshot cut into four holds
+about 4,100 features, 128 MiB at 32 KiB each. That is about 38 percent of the
+decoder-only 340 MiB, not a quarter. These are the library's defaults. A
+released checkpoint may use larger tiles.
 
-In this expression, $L$ is the number of language-model layers that store
-self-attention KV state, $n_{\mathrm{kv}}$ is the number of key-value heads,
-$d_h$ is one head's width, and $b_{\mathrm{kv}}$ is the bytes used for each
-cached scalar. The factor 2 represents keys and values. This formula applies to
-the projected-prefix contract. A cross-attention model needs a separate term
-for media keys and values at the layers that contain cross-attention;
-it should not be charged as though every feature were an ordinary text prefix.
+The work moves to the encoder. In ModServe's 2025 measurements, image encoding
+took 79 percent of the time to first token for Llama 3.2 11B Vision and 25
+percent for InternVL-26B, a decoder-only model. The language prefill of the
+cross-attention models was up to an order of magnitude faster than that of
+decoder-only models of similar size [@qiu2025modserve]. These are two
+measured models, not a controlled comparison, but they fit the cache arithmetic
+above. @fig-mm-input-contracts draws both caches for
+LLaVA-1.5's 576-position image, which holds 72 MiB in the decoder-only design.
 
 ```{figure}
 //| figure: fusion-kv-cost
 //| label: fig-mm-input-contracts
-//| fig-cap: "The per-request KV cache of the two fusion contracts, drawn as layers by positions so that area is bytes, for a model with 32 layers, 8 KV heads of width 128, 2 bytes per value. Decoder-only fusion stores keys and values for every media position at every layer. Cross-attention fusion stores the text at every layer and media keys and values only at its cross-attention layers, assumed here to be evenly spaced and to use the same head shape. Features per image follow the chapter's examples: 576 for a 336-pixel image in 14-pixel patches (LLaVA-1.5), 2,304 at 672 pixels, 576 after a 2 × 2 merge, and 64 from a Flamingo-style resampler. Separator positions are not counted, so one 336-pixel image with no text gives 72.0 MiB."
+//| fig-cap: "One request's KV cache under decoder-only and cross-attention fusion, drawn as layers by positions so that area is bytes, for the assistant's backbone shape: 32 layers, 8 key-value heads of width 128, 2 bytes per number, 128 KiB per position. Decoder-only fusion stores keys and values for every image position at every layer. Cross-attention fusion stores the text at every layer and the image's keys and values only at its cross-attention layers, assumed here to be evenly spaced and to use the same head shape, so at 8 such layers an image feature costs 32 KiB. The image settings are LLaVA-1.5's grid (576 features for a 336-pixel image in 14-pixel patches), the same grid at 672 pixels (2,304), the 672-pixel grid after a 2 × 2 merge (576), and a Flamingo-style resampler (64). Marker positions are not counted, so one 336-pixel image alone holds 72.0 MiB in the decoder-only cache. The screenshot in the text, about 2,700 positions, holds a little more than the 672-pixel grid."
 media: grid336
 images: 1
 text: 500
 xlayers: 8
 ```
 
-The time to first token has more stages as well:
-
-$$
-T_{\mathrm{TTFT}}
-= T_{\mathrm{ingress}} + T_{\mathrm{preprocess}} + T_{\mathrm{encoder\ queue}}
-+ T_{\mathrm{encode}} + T_{\mathrm{connector/transfer}}
-+ T_{\mathrm{LM\ queue}} + T_{\mathrm{prefill}}.
-$$
-
-Each $T$ is elapsed time in the named stage. Some stages can overlap, so the
-sum is an upper bound on time to first token, reached when the stages run one
-after another. It is still more useful than a single “prefill latency”
-number because it reveals whether a slow request waited for an encoder, crossed
-a network boundary, or occupied the language backbone.
-
-Language prefill cost grows faster than linearly with media length. Dense layers
-add work roughly proportional to $N_{\mathrm{in}}$, while dense self-attention
-has a quadratic attention term in the combined sequence length. Optimized
-kernels change the constants and memory traffic of both terms, and the quadratic
-term remains. During decode, each
-new text query also reads the retained media state: from the self-attention KV
-cache in decoder-only fusion or through the model's cross-attention path.
-
-## Derive visual length from the actual policy
-
-For a fixed grid with preprocessed height $H'$, width $W'$, and patch dimensions
-$P_h \times P_w$, the raw patch count is
-
-$$
-n_{\mathrm{patch}}
-= \left\lceil \frac{H'}{P_h} \right\rceil
-  \left\lceil \frac{W'}{P_w} \right\rceil.
-$$
-
-Here, $H'$ and $W'$ are dimensions *after* resizing, cropping, or padding;
-$P_h$ and $P_w$ are the patch height and width; and the ceiling accounts for a
-policy that pads incomplete edge patches. A policy that rejects or center-crops
-non-divisible dimensions has different behavior. The language-model count may
-then remove a class feature (a single summary vector that some encoders emit
-alongside the patch features), add separators or a global view, concatenate
-several tiles, merge neighboring features, or replace the whole grid with a
-fixed number of resampler queries.
-
-For example, LLaVA-1.5 uses a 336-pixel CLIP ViT-L/14 encoder, a large vision
-transformer that reads 14-pixel square patches. After the class feature is
-removed, its $24\times24$ patch grid contributes 576 projected image
-positions [@liu2023llava15]. That is a model-specific result, not a generic
-property of CLIP or of 336-pixel images.
-
-Under that fixed-grid policy, with no class or separator positions and every
-patch inserted into all 32 layers of a language model that caches eight
-128-dimensional key-value heads per layer at 2 bytes per value, as in
-grouped-query attention (GQA), where several query heads share one cached
-key-value head, one 336-pixel image holds 72.0 MiB of KV cache. A 672-pixel
-image has 2,304 patches and holds 288.0 MiB. @fig-mm-input-contracts draws the
-same accounting.
-
-Real systems use several mechanisms to change this count:
-
-- A **fixed grid** makes cost predictable but may resize away small text or
-  small objects.
-- **Tiling** preserves more spatial detail by encoding multiple supported
-  crops. It is a trained model feature, not an arbitrary server-side operation;
-  global views, overlap, separators, and padding make the final count
-  model-specific.
-- **Dynamic resolution** lets the count vary with aspect ratio and input size.
-  Qwen2-VL combines this policy with a $2\times2$ visual merger and multimodal
-  rotary positions, which encode each feature's height, width, and time
-  position, so its raw patch count and language-backbone count are not
-  the same [@wang2024qwen2vl].
-- A **spatial merge** or pixel shuffle folds neighboring spatial features into
-  channels before projection. This shortens the sequence. How much fine detail
-  survives depends on what the connector learned during training, so a shorter
-  sequence alone does not show that detail was lost. InternVL 1.5 combines such
-  a connector with dynamic tiling
-  [@chen2024internvl15].
-- A **fixed-budget resampler** maps a variable encoder grid to a chosen number
-  of features. Language-model cost becomes predictable per media item, although
-  the encoder and resampler still process the larger input [@alayrac2022flamingo].
-- **Token pruning** removes features after some backbone layers. FastV, for
-  example, applies a layer-2 attention-based policy to evaluated vision-language
-  models (VLMs) and reports lower FLOPs [@chen2024fastv]. Earlier layers still pay for
-  the full sequence; only later layers become cheaper. Attention weight is not
-  a proof of causal importance, so aggressive pruning must be tested on OCR,
-  charts, small text, and small objects rather than accepted from an average
-  visual question answering (VQA) score.
-
-Video and audio add time as another length axis. A video policy may sample
-frames, form spatiotemporal patches, or merge across time. An audio policy may
-chunk a waveform or spectrogram into encoder frames. Duration, sample rate,
-frame rate, temporal stride, and per-request media limits therefore belong in
-the same capacity model as image resolution. None of these policies can be
-inferred from the user's text-token count.
-
 ::: {.callout-tip}
-## Constraint arrow
+## Lower-layer constraint
 
-The trained model defines the valid preprocessing and connector choices, and the
-serving layer sets limits within them. Its resolution, tile, frame, duration,
-and downsampling rules set the visual token count or audio feature count
-presented to the backbone, and with it both the serving cost and the answer
-quality.
+Training fixed these choices, and serving works inside them. Qwen2-VL was
+trained on images at their own resolution, so a server can lower the ceiling on
+positions per image within the range the model saw. It cannot turn the model
+into one with a fixed grid or a resampler, because that would be a different
+model. The Llama 3 team chose cross-attention for its
+inference cost, and kept the language model's weights frozen during vision
+fine-tuning to preserve its text-only performance [@grattafiori2024llama].
 :::
 
-## Schedule by resource vector
+## Admission before the pixels are decoded
 
-A useful admission record describes the work before it reaches any queue. At a
-minimum it contains a resource vector with media bytes, decoded pixels, image
-count, video frames or audio duration, estimated encoder work, projected token
-count, text-token count, output-token limit, required model and adapter (a small
-set of fine-tuned weights loaded on top of the base model), and the applicable
-latency class. Limits should be checked before allocating large
-decoded buffers or accelerator memory.
+Nothing in the text tells the scheduler how many positions an image becomes, but the pixel dimensions do. The
+server reads the width and height from the file header, applies the model's
+resize rule, and reserves cache and estimates prefill as it does for text. The same arithmetic
+lets it refuse early. A PNG of 20,000 by 20,000 pixels can be a small file if it is mostly one color, and it decodes to
+1.2 GB of pixels, so a server that decodes first and checks afterward has spent
+that memory before the request reaches any queue.
 
-The request then passes through two different batching problems:
+A ceiling on positions per image bounds what one image can cost, and a server
+can set a lower one than the model's processor allows, which shrinks the image
+before encoding. Suppose the team sets 1,280 positions. The screenshot then
+holds 160 MiB of cache, and the model sees it at about 70 percent of its size in
+each direction, with fewer pixels for the small text the engineer pasted it
+for. Whether that text stays readable is tested on the product's own
+screenshots. Without a ceiling, the model's range of 16,384 positions would mean
+2 GiB for one image.
 
-1. The media side benefits from shape buckets. Grouping compatible resolutions,
-   frame counts, or audio lengths reduces padding waste and makes encoder kernels
-   efficient. A single large item should not force every item in the batch to
-   pad to its shape.
-2. The language side batches by total prefill and KV demand. It must reserve
-   enough cache for the projected token count and output-token limit, and may
-   chunk a long multimodal prefill so that it does not monopolize the engine.
+::: {.callout-note .dated}
+## As of November 2026
 
-Separate encoder and language-model queues make their backlogs visible. They
-also allow admission control and fairness policies to prevent a burst of
-high-resolution requests from causing head-of-line blocking for short text or
-small-image traffic. Production traces are commonly heavy-tailed and bursty,
-so averages hide the requests that set tail latency [@qiu2025modserve].
+The model card of Qwen2-VL-7B-Instruct gives a default range of 4 to 16,384
+visual tokens per image and shows a setting of 256 to 1,280 tokens to balance
+speed and memory use.
+Images are resized to keep their aspect ratio within the range
+[@qwen2024qwen2vlcard].
+:::
 
-The runnable below simulates that head-of-line blocking on one accelerator
-over ten seconds of traffic: 200 text requests with 20 ms of prefill each, and
-20 image requests whose encoder and prefill work follows a heavy-tailed
-distribution, twelve of them in a burst between the second and third second.
-It serves the same trace twice, once from a single first-in, first-out queue in
-which every request runs to completion, and once from separate text and image
-queues in which text goes first and image work runs in 25 ms slices. Both
-policies keep the accelerator busy whenever work is waiting, so the cell
-asserts that they finish the trace at the same instant: separating queues
-moves waiting time between classes and removes none. Set `chunk = 1e9` so
-that image work is not sliced: text then waits behind one image at a time
-instead of the whole burst.
+## A burst of screenshots
+
+A request with an image waits in more places than a text request: the CPU
+workers that fetch and decode it, the encoder, and the language model's queue.
+ModServe's production traces showed why the extra queues matter. Image-text
+requests arrived in bursts, and their peaks were largely independent of those
+of text-only traffic [@qiu2025modserve]. Suppose a dozen engineers paste
+screenshots within one second. In one first-in, first-out queue, every text
+request behind them waits for all of their encoding and prefill. The encoder
+also batches badly when a large image pads the small ones beside it, so a
+server groups images of similar size.
+
+The cell below serves one trace twice on one accelerator. Over ten seconds, 200
+text requests arrive, twenty a second, each needing a stand-in 20 ms of prefill.
+Twenty image requests need 40 ms of encoding and
+prefill plus a heavy-tailed term with a median of 120 ms, and twelve of them
+arrive in a burst between the second and third second. The first policy runs
+one first-in, first-out queue and finishes each request before starting the
+next. The second keeps text and image queues, serves text first, and runs image
+work in 25 ms slices. The 95th-percentile time to first token for text falls
+from about 1.6 s, over the team's target, to under 60 ms, and for images it
+rises from about 1.8 s to 2.9 s. Separating the queues trades one class's tail
+for the other's, so images need their own target or capacity. Both policies keep the accelerator busy
+whenever work waits, so the cell asserts that they finish the trace at the same
+instant: separate queues move waiting between classes and remove none. The
+figure for text assumes that the encoder's work can be sliced too. Set
+`chunk = 1e9` so that image work is not sliced, as an encoder's pass is. Text
+then waits behind one image at a time, about 0.5 s at the 95th percentile.
 
 :::: {.runnable}
 ```python
@@ -287,27 +227,44 @@ fig.tight_layout()
 ```
 ::::
 
-Colocation keeps media features on the same accelerator and avoids network
-transfer, but encoder work can interfere with prefill and decode. Disaggregation
-lets encoder replicas scale independently and protects the language tier from a
-modality burst. In exchange, feature tensors must be serialized, transferred,
-routed, and invalidated across another service boundary. The transfer grows
-with feature count and width, and an undersized encoder pool or network becomes
-the new queue.
+Separate queues need a rule for images as well, since text that always goes
+first can starve them through a long text burst, so a server gives images a
+share of service or lets their priority grow with their age. The language model's share of image work can be sliced as in chunked prefill
+(@sec-memory-scheduling), but the encoder's pass is harder to cut: the encoder attends across all of an image's patches in both directions,
+so it cannot run in causal slices as a prompt can.
 
-Encode-prefill-decode (EPD) systems separate the three stages for this reason.
-An ICML 2025 study reports that the stages have different resource profiles and
-benefit from independent placement [@singh2025epd]. vLLM later exposed native
-encoder disaggregation and reported roughly 2--2.5 times goodput, the rate of
-requests completed within their latency targets, in specific Qwen3-VL
-benchmarks on four A100 GPUs [@vllm2025epd]. Those figures demonstrate the
-mechanism; they are not a capacity promise for another model, workload, or
-network.
+A shared GPU lets the encoder interfere with prefill and decode. Encode-prefill-decode (EPD) disaggregation, presented
+at ICML 2025, runs the three stages on separate devices, as @sec-memory-scheduling separated prefill from decode. The encoder
+has a load shaped by images, unlike either of the other two, so its pool can be
+sized to the image traffic alone. The authors reported up to 71 percent lower time to first token [@singh2025epd]. What crosses the
+new boundary is small next to a cache: the screenshot's 2,700 vectors at the
+backbone's width of 4,096 numbers [@hf2026mllama] come to about 22 MB in BF16,
+where its keys and values were 340 MiB. The price is another service to size. Features have to be sent and
+freed, and an encoder pool too small for a burst becomes the new queue.
 
-## Cache the stage a hit skips
+::: {.callout-note .dated}
+## As of November 2026
 
-“Image caching” can refer to three different objects. They have different keys
-and save different work.
+vLLM has offered encoder disaggregation natively since release 0.11.1, after
+the change merged in early November 2025. In the project's benchmark
+(Qwen3-VL-4B-Instruct on four A100 GPUs, one encoder instance and three
+prefill-decode instances against four data-parallel instances, synthetic
+requests with 640-pixel images of about 400 visual tokens each and 150 output
+tokens), goodput was the highest request rate at which a P99 TTFT of 20,000 ms
+and a P99 TPOT of 100 ms both held. With about 400 text tokens, goodput rose
+from 23 to 24 requests a second at one image per request and from 6 to 12 at
+four. With about 2,000 text tokens, the post reports 2 to 2.5 times the
+baseline's goodput [@vllm2025epd].
+:::
+
+## Three caches for one image
+
+An engineer gets an answer about the screenshot and asks a follow-up. The
+second request resends the conversation, screenshot included, and three
+different caches could save work on it. They store different objects and skip
+different stages. The identity column says what must match for an entry to be
+reused: the same bytes after the same decoding, the same encoder and connector,
+or the same model and the same prefix in the same order.
 
 | Cache | Stored object | A hit skips | Required identity |
 |---|---|---|---|
@@ -315,58 +272,45 @@ and save different work.
 | **Encoder-output cache** | Media embeddings produced by the encoder and connector boundary | Encoder execution; language-model prefill still runs unless its prefix also hits | Processor identity plus encoder revision, projector revision, precision, and layout |
 | **KV prefix cache** | Completed language-model KV blocks | Prefill for the exact cached prefix blocks | Model and adapter revision, exact prefix order and positions, media-derived embeddings or their stable identity, cache format, and block alignment |
 
-vLLM, for example, manages encoder outputs by multimodal-item hash and reference
-count, separately from its language-model prefix cache [@vllm2026encodercache].
-An encoder-output hit does not imply a KV prefix-cache hit, and a changed system
-prompt, adapter, preprocessing rule, or projector can invalidate one cache while
-leaving another usable.
+The KV prefix cache needs the image's identity in its hash. The prompt holds an
+image as placeholder tokens, the same IDs for any image of the same size, and
+prefill replaces them with the encoder's vectors. A hash over token IDs alone
+would let another screenshot of that size hit this one's blocks. vLLM therefore adds a hash of the
+image to the blocks that hold it, and the per-tenant salt that
+@sec-memory-scheduling described keeps one team from probing another's images
+[@vllm2026prefixcaching]. The three caches also go stale separately. A new
+system prompt invalidates the prefix cache and leaves the encoder's outputs
+usable, while a new connector invalidates both, which is why each entry's key
+names the revisions it depends on.
 
-Cache keys also need a tenant scope, authorization decision, collision-safe
-comparison, retention policy, and revision-based invalidation. Reuse across a
-conversation can be valuable for a document or repeated video, but global reuse
-must not reveal that another tenant supplied the same private media. Measure hit
-rate and saved stage time under the real workload before reserving a large cache.
+In the follow-up the screenshot and system prompt are unchanged, so the KV
+prefix cache hits and the request skips the image's 50 ms of prefill and its
+encoder pass. The other two caches matter when that hit is lost, because the
+blocks were evicted or the system prompt changed: the encoder cache then saves
+the encoder's pass, and the processor cache the decoding. Entries cost memory
+too, so a team measures hit rates before reserving much space.
 
-## Verify media-input serving end to end
+::: {.callout-note .dated}
+## As of November 2026
 
-Profile the complete request path under a replay that preserves modality mix,
-item counts, resolution, duration, text length, output length, and arrival
-bursts. Report p50, p95, and p99 rather than a single average.
+In vLLM's encoder cache manager, an entry holds the encoder's embeddings for
+one media item and is identified by the item's hash, so requests that send the
+same item share it. Each entry records the requests that reference it. With
+none it becomes freeable, and the oldest freeable entries are evicted first
+when space is needed. The cache's size is counted in encoder embeddings
+[@vllm2026encodercache].
+:::
 
-For language-producing requests, record at least:
+## Serving the image generator
 
-- ingress/decode time, preprocessing time, encoder queue and execution time,
-  connector or transfer time, language queue time, time to first token, and
-  inter-token latency;
-- decoded pixels or frames, projected token count, peak encoder memory, peak KV
-  memory, rejected or downsampled requests, and accelerator utilization by
-  stage;
-- processor-cache hit rate, encoder cache hit rate, and KV prefix-cache hit
-  rate, including bytes retained and time actually saved;
-- goodput and tail latency at matched load, both for the total workload and for
-  each modality and size bucket;
-- answer quality at each shipped resolution, frame, merge, resampler, or pruning
-  policy on the product's OCR, chart, small-object, multi-image, video, and audio
-  tasks, compared with a full-detail baseline.
+@sec-diffusion followed a team serving a text-to-image model. Each 1,024-pixel
+image is a 128-by-128 latent read in two-by-two patches, so every network call
+processes 4,096 positions. The sampler runs 50 steps with two calls each, with
+the prompt and without it, for 100 calls. Suppose a call takes 40 ms, as there:
+an image takes 4 s, and the product wants one in under a second.
 
-This measurement prevents two common mistakes: calling an optimization useful
-because one isolated kernel is faster, and calling compression safe because an
-aggregate benchmark hides the detail-sensitive cases.
-
-## Media generation is a different serving path
-
-Media output needs a cost and scheduling model of its own. A common latent
-image pipeline has a text encoder, an iterative denoiser or flow model, and a
-latent decoder [@rombach2022ldm]. The denoiser or flow model starts from random
-noise in a compressed image representation, the latent, and refines it over
-many steps; the latent decoder converts the final latent to pixels. Other
-systems generate discrete visual codes autoregressively or predict
-coarse-to-fine blocks. The scheduler must know which of these generation
-processes it is running.
-
-For an iterative latent model, a sampler (the procedure that turns the initial
-noise into a finished latent) runs a number of steps, and each step evaluates
-the denoiser network one or more times. A useful latency decomposition is
+The pipeline runs a text encoder once, the network for every call, and a
+decoder once to turn the latent into pixels [@rombach2022ldm]. Its time is:
 
 $$
 T_{\mathrm{output}}
@@ -374,171 +318,117 @@ T_{\mathrm{output}}
 + T_{\mathrm{decode}} + T_{\mathrm{encode/store}}.
 $$
 
-Here, $S$ is the number of solver steps;
-$s$ identifies one step; $z_s$ is the latent state processed at that step;
-$e_s$ is the number of denoiser evaluations required at that step, including
-any guidance branches that are not fused (classifier-free guidance, for example,
-evaluates the denoiser with and without the prompt and combines the two
-results), so the total number of neural-function evaluations is
-$\sum_{s=1}^{S} e_s$; $T_{\mathrm{condition}}$ covers text
-or reference-media conditioning; $T_{\mathrm{denoise}}$ is measured denoiser
-time for the chosen shape and batch; $T_{\mathrm{decode}}$ converts the final
-latent to media; and $T_{\mathrm{encode/store}}$ covers output encoding,
-storage, or delivery. Fewer steps shrink only the middle term; conditioning,
-final decoding, and output encoding remain.
+Here $S$ is the number of steps, $e_s$ the network calls at step $s$ (two for
+the team), $z_s$ the latent at that step, and $T_{\mathrm{denoise}}$ the
+measured time of one call at that shape and batch. $T_{\mathrm{condition}}$ is
+the text encoder, $T_{\mathrm{decode}}$ the decoder, and
+$T_{\mathrm{encode/store}}$ compressing and delivering the file. Fewer steps
+shrink only the sum. A four-step distilled model, which @sec-diffusion
+describes, costs the team 4 calls, about 160 ms. The once-per-image terms are
+then no longer negligible beside it and belong in the latency budget. A step
+count alone is not a latency: four guided steps are eight calls.
 
-Resolution and duration change the latent length. The latent comes from an
-autoencoder, a pair of networks that compresses pixels into the latent and
-decodes the latent back to pixels. For a two-dimensional latent
-with image size $H\times W$, autoencoder compression $f_h\times f_w$, and
-transformer patch size $p_h\times p_w$, the latent token count is
+This request differs from a text request in three ways. Its work is known at
+admission, 100 calls of one shape, where a reply's length was not. Its memory
+is flat, since no cache grows from step to step. And
+each call is bound by arithmetic. Suppose the team's GPU is an H100 like the
+assistant's. A call does 2 operations for each 2-byte weight on each of 4,096
+positions, about 4,096 operations per byte of weights, far above the ratio of
+about 295 below which @sec-serving-problem found memory binding, so a call behaves like a long prefill. Batching two images into one
+call then roughly doubles the call's time, which gains little throughput and
+lengthens each image's wait, the reverse of decode.
 
-$$
-N_z
-= \left\lceil \frac{H}{f_h p_h} \right\rceil
-  \left\lceil \frac{W}{f_w p_w} \right\rceil.
-$$
+Step boundaries still matter to the scheduler. A long job ahead of a short one
+blocks it as the burst of screenshots blocked text, and interleaving at step
+boundaries helps as slicing did. The same boundaries let a scheduler drop
+abandoned work. A user who gives up after 10 of the 50 steps leaves 80 calls,
+3.2 s of GPU time, which the server saves only if it checks for a closed
+connection between steps.
 
-In this formula, $H$ and $W$ are output pixels; $f_h$ and $f_w$ are the
-autoencoder's spatial compression factors; $p_h$ and $p_w$ are the denoiser's
-latent-patch dimensions; and $N_z$ is the number of latent tokens per denoiser
-evaluation. Video adds a temporal factor after temporal compression and
-patching. Dense global attention can add a quadratic term in $N_z$; local,
-factorized, or sparse attention changes that term.
+## Where else the four seconds can go
 
-The runnable below takes the cost side of this formula as given, a 1024-pixel
-square with 8-fold latent compression, $2\times2$ latent patches, and two
-guidance branches, and measures what the number of denoiser evaluations buys.
-It samples a two-dimensional Gaussian mixture with the exact flow-matching
-field, so the only error is the solver's, integrates the same noise with
-Euler's method and with Heun's second-order method at step counts from 1 to
-128, and marks the 4- and 50-evaluation budgets in token-passes, latent tokens
-multiplied by evaluations and branches. The cell asserts that each solver's
-error falls at its order of accuracy, in proportion to the inverse of the
-evaluation count for Euler and to its inverse square for Heun. At 50
-evaluations the second-order solver is far more accurate; at 4, the two
-coincide and neither is close to the exact endpoint, so a few-step deployment
-needs a model trained for it. The proxy omits attention shape, model width,
-fixed stages, communication, sparsity, batching, and utilization. Narrow the
-modes with `sig = 0.15`: at four evaluations Euler's method then beats Heun's,
-which spends its four evaluations on only two steps.
+@sec-diffusion cut calls by changing the model. A server can also spread one
+image over several GPUs, or skip work whose result it can predict.
 
-:::: {.runnable}
-```python
-import numpy as np
-import matplotlib.pyplot as plt
+Guidance gives the easiest split, since the two calls of a step are
+independent. On two GPUs each runs 50 calls, 2 s. xDiT (2024) combines that
+split with dividing the 4,096 positions themselves across GPUs, within a call
+or as a pipeline over patches, and showed it scaling on GPUs joined only by
+Ethernet [@fang2024xdit]. DistriFusion (2024) splits one image's patches across
+GPUs and lets each use the other patches' features from the previous step, so
+communication overlaps computation at the price of slightly stale context
+[@li2024distrifusion]. Each design buys latency with GPUs that the
+image holds for its whole run.
 
-tokens = (1024 // (8 * 2)) ** 2            # 1024-pixel square, 8x latent, 2x2 latent patches
-branches = 2                               # conditional and unconditional guidance passes
-mu = np.array([[-2.0, 0.0], [2.0, 1.0], [0.0, -2.5]])     # a 2-D stand-in for the data
-w, sig = np.array([0.5, 0.3, 0.2]), 0.35
+Adjacent steps change the latent little, so some of their work can be reused.
+DeepCache (2024) reuses a U-Net denoiser's high-level features
+[@ma2024deepcache], but the team's network is a transformer over patches with no
+U-Net to cache from (@sec-diffusion). TeaCache (2025) works for video diffusion models without
+retraining: from each step's inputs it estimates how much the output will
+change, and reuses the previous output when the change is small. It reported
+up to 4.41 times the speed of Open-Sora-Plan with negligible loss of visual
+quality [@liu2025teacache].
 
-def velocity(x, t):
-    """Exact flow-matching field for x_t = (1 - t) x_0 + t x_1, x_0 ~ N(0, I)."""
-    var = (1 - t) ** 2 + (t * sig) ** 2
-    d = x[:, None, :] - t * mu
-    logr = np.log(w) - (d ** 2).sum(-1) / (2 * var)
-    r = np.exp(logr - logr.max(1, keepdims=True))
-    r /= r.sum(1, keepdims=True)           # posterior over mixture components
-    return (r[..., None] * (mu + (t * sig**2 - (1 - t)) / var * d)).sum(1)
+Requests can share work too. NIRVANA (NSDI 2024) starts a new prompt from an
+intermediate state saved while generating an image for a similar earlier
+prompt, which skips the steps that produced that state. On two production
+workloads it reported 21 percent less GPU compute and 19.8 percent lower
+latency [@agarwal2024nirvana].
 
-def sample(x, steps, heun):
-    h = 1.0 / steps
-    for i in range(steps):
-        k1 = velocity(x, i * h)
-        x = x + h / 2 * (k1 + velocity(x + h * k1, (i + 1) * h)) if heun else x + h * k1
-    return x
+The guidance split and the split within a call compute the same image faster.
+The pipelined variant, DistriFusion, TeaCache, and NIRVANA return an image that
+the full 100 calls would not have produced exactly, so each is judged on the
+product's own prompts. A cache built from other users' prompts carries the tenant question of the
+three-caches section. It applies to the encoder and processor caches too, since
+a hit is faster and so tells a user that someone else sent the same image.
 
-x0 = np.random.default_rng(0).normal(size=(1000, 2))
-exact = sample(x0, 1000, heun=True)        # reference endpoint of the same ODE
-steps = np.array([1, 2, 4, 8, 16, 32, 64, 128])
-plt.figure(figsize=(5.6, 4.2))
-for k, (heun, name) in enumerate([(False, "Euler, 1 evaluation per step"),
-                                   (True, "Heun, 2 evaluations per step")]):
-    nfe = steps * (2 if heun else 1)
-    err = [np.linalg.norm(sample(x0, s, heun) - exact, axis=1).mean() for s in steps]
-    order = -np.polyfit(np.log(nfe[-4:]), np.log(err[-4:]), 1)[0]
-    assert abs(order - (2 if heun else 1)) < 0.3   # the solver's order of accuracy
-    plt.loglog(nfe, err, "o-", ms=3, color=f"C{k}", label=f"{name}: order {order:.2f}")
-for n in (4, 50):
-    plt.axvline(n, color="gray", ls=":", lw=1)
-    plt.text(n, 0.97, f" {n * tokens * branches:,}\n token-passes", fontsize=8, va="top",
-             transform=plt.gca().get_xaxis_transform())
-plt.xlabel("denoiser evaluations per sample")
-plt.ylabel("mean distance to the exact endpoint")
-plt.title("At 4 evaluations, a higher-order solver no longer helps")
-plt.legend(fontsize=9, loc="lower left")
-print(f"latent tokens per evaluation: {tokens}, branches: {branches}")
-```
-::::
+Against the one-second target: 100 calls on eight GPUs would take 0.5 s at
+best, before communication, and four distilled calls take 160 ms on one GPU.
+Reaching 1 s takes fewer calls, more GPUs, or both, and costs a different model
+or devices held for a whole image.
 
-Progressive distillation, consistency models, and adversarial diffusion
-distillation show that a trained model can reduce neural-function evaluations
-from many steps to a few [@salimans2022progressive; @song2023consistency;
-@sauer2023add]. The result is a new quality--latency point, not a free runtime
-switch. Sampler, guidance, and step count can all change output quality and must
-be evaluated together.
+## What can be streamed
 
-Repeated denoising creates other serving opportunities. Compatible requests can
-batch at the same model, shape, and iteration, while mismatched step counts can
-cause head-of-line blocking or padding-like waste. A scheduler should support
-cancellation between iterations so abandoned jobs stop consuming accelerator
-time. Within a request, DeepCache reuses selected intermediate features of the
-U-Net denoiser across nearby steps [@ma2024deepcache], and DistriFusion
-partitions a high-resolution sample across devices using stale context from the
-previous step [@li2024distrifusion].
-Both are method-specific approximations with quality and hardware assumptions,
-not generic KV-cache behavior.
+A text server streams each token as it is chosen. A diffusion sampler revises
+the whole latent at every step, so no part of the image is final before the
+last step. A server can decode previews, at the cost of a decoder run for each,
+but a preview is a noisy draft. Generation in a fixed order streams the way text does. CausVid
+(2025) distills a 50-step bidirectional video model into a four-step causal
+one, in which each block of frames depends only on earlier blocks and reuses
+their keys and values from a KV cache. It reported 9.4 frames a second on one
+GPU after 1.3 s of initial latency [@yin2024causvid].
 
-A conventional bidirectional denoiser updates the whole latent repeatedly, so
-it does not provide independent finalized tokens like autoregressive text. Services can still decode
-and stream a preview, but preview cadence adds decoder work and a noisy
-intermediate image is not a completed result. Causal video generation, in which
-each frame block depends only on earlier blocks, behaves more like text. CausVid
-generates frame blocks left to right and uses a KV cache, which shows that
-causal media generation can stream finished frame blocks the way a text server
-streams tokens [@yin2024causvid].
-
-For media output, measure queue time, first-preview latency, final latency,
-neural-function evaluations, guidance branches, accelerator-seconds per output,
-cancellation waste, output encoding and egress, and quality at each step count,
-resolution, duration, sampler, and batch policy. Compare quality with matched
-prompts, seeds, and settings. A cost reduction counts as a serving improvement
-only while the output still meets the product's quality target.
+Emu3 (2024) drops the sampler and generates images by a language model's
+next-token prediction. A 512-pixel image is 4,096 tokens [@wang2024emu3], so
+every mechanism of this part applies, from continuous batching to paged caches,
+and so does decode's cost. At the floor of about 5 ms per step that
+@sec-serving-problem found for an 8B model on an H100, one image's 4,096 steps
+take at least 20 s, against 4 s for the diffusion generator's image of four
+times the pixels. A spoken reply adds a deadline on its first sound, which
+@sec-speech takes up.
 
 ::: {.callout-important}
 ## What's contested
 
-- **Fixed or variable media budgets?** Fixed resampling simplifies capacity
-  planning. Dynamic resolution and tiling preserve more input detail but create
-  a heavier-tailed workload. Neither policy is best across documents, natural
-  images, video, and audio.
-- **Colocate or disaggregate?** Disaggregation protects stages from interference
-  and allows independent scaling. Colocation avoids transfer and can use idle
-  capacity more efficiently. The answer depends on the measured stage mix and
-  network.
-- **Compress before or after seeing the prompt?** Early merging and resampling
-  save the most language-model work but cannot use deep prompt context. Later
-  pruning can be query-aware but pays the early layers and complicates cache
-  shapes.
-- **One serving engine or two?** Input VLMs, iterative image generators, and
-  causal video can share kernels and fleet management, but their admission
-  units, batching constraints, progress semantics, and service objectives remain
-  different.
+Whether the encoder deserves devices of its own is unsettled, and the evidence
+divides by workload. ModServe reported 3.3 to 5.5 times the throughput with
+each stage scaled on its own, on production traces and a 128-GPU cluster
+[@qiu2025modserve], and the EPD authors reported much larger batches and lower
+time to first token [@singh2025epd]. vLLM's measurement in the dated note above
+shows where the gain goes: it grew with the images per request, and with one image and a
+short prompt it was 24 requests a second against 23. Its goodput also counted a first token within 20 s as met.
+The team's traffic, mostly text with an occasional screenshot and a 1 s target,
+sits where that evidence is thinnest.
+
+Where to compress an image is also open. Merging and resampling before the
+language model cannot know the question. FastV prunes
+image positions after the language model's second layer, ranking them by the
+attention the prompt pays them, and its authors reported 45 percent fewer
+operations with negligible loss [@chen2024fastv]. The first layers still pay
+for every position, the pruned set differs by prompt, which complicates prefix
+reuse, and a ranking judged on averages can drop the small text that a
+screenshot of code depends on.
 :::
-
-## The operating rule
-
-Treat media policy as part of the service contract. Publish accepted formats,
-byte and dimension limits, image and frame counts, duration, resize or sampling
-behavior, token or feature ceilings, downsampling and rejection behavior, and
-output quality tiers. Then make the scheduler enforce the same contract used by
-capacity tests.
-
-Media capability has an explicit path through preprocessing, encoder work,
-persistent state, queueing, and quality. Once those terms are visible, encoder
-placement, image prefix caching, resolution limits, pruning, and step reduction
-become testable engineering choices.
 
 ## Further reading
 
