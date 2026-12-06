@@ -1,30 +1,36 @@
 # The Compute Frontier: Bandwidth, Not FLOPs {#sec-compute-frontier}
 
-@sec-accelerators-networking introduced arithmetic intensity, the number of
-operations a kernel performs per byte it moves, and the bandwidth tiers inside
-an accelerator cluster. This chapter turns those ideas into a method for
-locating a system's limit. Its working thesis is that the frontier's scarce
-resource is bytes rather than arithmetic. The thesis is not universal. It can
-be checked only against a named workload, a named memory boundary, and the
-measured traffic that crosses that boundary. A matrix multiplication with
-enough reuse can exhaust the arithmetic units; token-by-token inference can
-instead wait on weights, on the KV cache that stores attention keys and values
-for earlier tokens, or on a collective. “Bandwidth-bound” is therefore a
-diagnosis made for one workload on one system.
+@sec-accelerators-networking drew the roofline: one kernel, one memory
+boundary, and a ratio of arithmetic to bytes that says whether arithmetic or
+memory sets the pace. A model too big for one accelerator crosses more
+boundaries, because its pieces exchange data, and the roofline at one of them
+no longer says where the time goes.
 
-The diagnosis depends on where the boundaries sit, and two recent changes have
-moved them: accelerators have become chiplet packages, and the NVLink boundary
-has moved from a chassis to a multi-node domain in one prominent system.
-NVLink is NVIDIA's direct GPU-to-GPU link. Each change moves a boundary and
-changes the cost of crossing it. Data still crosses the moved
-boundary, which becomes a new place to measure.
+Suppose a team serves a dense model of about 64 billion parameters, 80 layers
+of width 8,192 stored in BF16 at two bytes a value. Its 64 query heads share
+eight key-value heads, the grouped-query attention of @sec-serving-problem. It
+decodes 32 requests together, each with 4,096 tokens of context. Every decode
+step, which produces one token per request, reads all 129 GB of weights and
+the 43 GB of keys and values kept for earlier tokens, the KV cache. An H100
+holds 80 GB [@nvidia2026h100], so the team splits the model with tensor
+parallelism. Each GPU holds a slice of every layer's matrices, and twice per
+layer the GPUs sum their partial results in an all-reduce, a collective that
+leaves the sum on every GPU [@shoeybi2019megatron]. On four GPUs each holds 43
+GB, and the model fits.
 
-## The frontier is a vector of bounds
+The team's servers have eight H100s each. How short can a step be when the
+model spans one server, two, or a whole rack, and what sets that time?
 
-The original Roofline model compares a kernel's operational intensity with
-peak compute and memory bandwidth [@williams2009roofline]. A frontier system
-needs more than one roofline because bytes can cross several boundaries. One
-optimistic lower bound for a step is
+## A bound with one term per boundary
+
+The step's bytes cross up to three boundaries. Weights and cache move from
+high-bandwidth memory (HBM), the DRAM stacked beside each GPU, into its
+arithmetic units. The all-reduces cross the scale-up fabric, the fast links
+that join a small group of GPUs directly, here NVLink inside one server. Once
+a group spans servers, they also cross the scale-out network between servers.
+Each boundary puts a floor under the step's time: the bytes that cross it
+divided by its bandwidth. A fabric also adds a startup delay for each phase of
+a collective, and the arithmetic puts a floor of its own:
 
 $$
 T_{\text{step}}
@@ -32,46 +38,43 @@ T_{\text{step}}
 \max\left(
   \frac{F}{P_{\text{eff}}},
   \frac{Q_{\text{HBM}}}{B_{\text{HBM}}},
-  \frac{Q_{\text{up}}}{B_{\text{up}}},
-  \frac{Q_{\text{out}}}{B_{\text{out}}}
+    n\alpha_{\text{up}} + \frac{Q_{\text{up}}}{B_{\text{up}}},
+  n\alpha_{\text{out}} + \frac{Q_{\text{out}}}{B_{\text{out}}}
 \right).
 $$
 
-where:
+Here $F$ is the arithmetic one GPU performs in the step and $P_{\text{eff}}$
+the rate it sustains. Each $Q$ is the bytes one GPU moves across a boundary
+in the step, and each $B$ the bandwidth it sustains there. On a fabric, $n$
+is the number of collective phases in the step and $\alpha$ the startup delay
+of each, the latency of @sec-accelerators-networking. The largest term,
+the binding term, is the one worth attacking first, and the first two terms
+are the roofline [@williams2009roofline]. Taking the maximum assumes that every
+transfer overlaps every other and the arithmetic. Work that cannot overlap
+adds instead: an all-reduce has to wait for its layer, so a real step takes
+longer than the bound.
 
-- $F$ is the useful arithmetic work and $P_{\text{eff}}$ is the effective,
-  workload-specific arithmetic rate;
-- $Q_{\text{HBM}}$ is traffic volume between the processor and HBM, the
-  stacked high-bandwidth memory packaged beside it, while $B_{\text{HBM}}$ is
-  sustainable bandwidth at that boundary;
-- $Q_{\text{up}}$ and $B_{\text{up}}$ describe traffic and sustainable
-  bandwidth inside the scale-up domain, the group of accelerators joined by
-  the fastest device fabric; and
-- $Q_{\text{out}}$ and $B_{\text{out}}$ describe traffic and sustainable
-  bandwidth across the scale-out fabric, the network that connects those
-  groups.
-
-The largest term, called the binding term below, identifies the first
-optimization target. The equation is a lower bound rather than a latency
-prediction, because it assumes perfect overlap among independent transfers and
-computation. Dependencies, queuing, synchronization, protocol overhead, and
-contention can make observed time larger; phases that cannot overlap may need
-to be added rather than maximized. A datasheet peak does not substitute for
-$P_{\text{eff}}$ or for any sustainable bandwidth.
-
-The cell below evaluates the four terms for one decode step of a dense model with
-about 64 billion parameters as tensor parallelism spreads it over $t$ devices.
-Each device reads $1/t$ of the weights and of the KV cache, and every layer ends
-with two ring all-reduces of the activations, each costing a device $2(t-1)/t$ of
-the message, the ring term from @sec-accelerators-networking. Inside a node that
-traffic crosses the scale-up fabric. Once $t$ exceeds the node's eight devices,
-the ring also crosses the scale-out network, and its slowest link bounds it. The
-cell asserts that HBM traffic binds at $t=1$, that arithmetic never binds, and
-that past the node boundary the scale-out term binds and the bound stops
-falling. Datasheet peaks stand in for $P_{\text{eff}}$ and the sustainable
-bandwidths. Raise the batch `b` and the fabric terms grow while the weight
-traffic does not; set `g = 72`, a rack-scale scale-up domain, and the scale-out
-term leaves the range.
+The cell below evaluates the four terms on the team's servers as tensor
+parallelism spreads the model over $t$ GPUs, from four, the smallest power of
+two that holds it. It does so for decode and for prefill, the step that runs a
+request's whole prompt through the model before its first output token, here
+one prompt of 4,096 tokens. Datasheet peaks stand in for sustained rates. Each
+GPU does 989 trillion dense BF16 operations a second, half the datasheet's
+figure with sparsity, and reads 3.35 TB/s from HBM [@nvidia2026h100]. Its 900
+GB/s of NVLink counts both directions [@nvidia2026h100], and a ring uses one,
+450 GB/s. Each GPU also has its own 400 Gb/s network adapter
+[@nvidia2026dgxh100]. A ring all-reduce takes $2(t-1)$ phases and makes each
+GPU send about $2(t-1)/t$ times the message (@sec-accelerators-networking).
+Suppose $\alpha$ is $2\,\mu\text{s}$ on NVLink and $10\,\mu\text{s}$ across
+the network, the illustrative values of that chapter's transfer figure. Past
+eight GPUs the cell runs eight rings side by side, each carrying an eighth of
+the message and crossing between servers at a different GPU. Every adapter
+then carries an eighth of its GPU's bytes, and every phase waits on a network
+hop. Tensor parallelism gives each GPU whole attention heads, each with its
+own keys and values, so past eight GPUs the eight key-value heads are copied
+rather than split. The cell asserts that on four GPUs HBM binds decode and
+arithmetic binds prefill, and that one of the two fabrics binds both on the
+widest group.
 
 :::: {.runnable}
 ```python
@@ -80,224 +83,255 @@ import matplotlib.pyplot as plt
 
 L, d, s = 80, 8192, 2  # layers, width, bytes per BF16 value
 N = 12 * L * d * d  # about 64B parameters
-b, ctx, kv = 32, 4096, 2 * (d // 8) * s * L  # decode batch, context, KV bytes per token (GQA, 8 query heads per KV head)
-g = 8  # devices per scale-up domain (node)
-# Datasheet peaks stand in for P_eff and sustainable bandwidths (H100 SXM, NVLink, one 400 Gb/s NIC).
+h_kv, d_h = 8, 128  # key-value heads per layer and values per head (grouped-query attention)
+kv = 2 * h_kv * d_h * s * L  # bytes of keys and values cached per token
+g = 8  # GPUs per scale-up domain (one server), each with its own network adapter
+# Datasheet peaks stand in for P_eff and sustained bandwidths, one direction each (H100 SXM, NVLink, one 400 Gb/s adapter).
 P, B_hbm, B_up, B_out = 989e12, 3.35e12, 450e9, 50e9
+a_up, a_out = 2e-6, 10e-6  # suppose: seconds one ring phase waits to start on NVLink and across the network
+steps = {  # tokens computed, (token, earlier token) pairs attended, tokens of cache read or written
+    "decode: 32 requests, 4,096 tokens of context each": (32, 32 * 4096, 32 * 4096),
+    "prefill: one prompt of 4,096 tokens": (4096, 4096 * 4096 // 2, 4096),
+}
 
-def terms(t):
-    """The four terms of the step bound, per device, for one decode step at tensor-parallel degree t."""
-    F = (2 * N * b + 4 * b * ctx * d * L) / t  # weight matmuls plus attention over the context
-    Q_hbm = (s * N + b * ctx * kv) / t  # every weight and cached key/value read once
-    Q_ring = 2 * L * 2 * (t - 1) / t * b * d * s  # two ring all-reduces of activations per layer
-    return {"arithmetic": F / P, "HBM": Q_hbm / B_hbm,
-            "scale-up": Q_ring / B_up, "scale-out": Q_ring / B_out if t > g else 0.0}
+def terms(t, tokens, pairs, cached):
+    """The four terms of the step bound, per GPU, at tensor-parallel degree t."""
+    F = (2 * N * tokens + 4 * pairs * d * L) / t  # weight matmuls plus attention
+    Q_hbm = s * N / t + cached * kv / min(t, h_kv)  # weights split t ways, the cache at most h_kv ways
+    phases = 2 * L * 2 * (t - 1)  # two ring all-reduces per layer, 2(t - 1) phases each
+    Q_ring = phases / t * tokens * d * s  # each phase sends 1/t of the activations
+    Q_out = Q_ring / g if t > g else 0.0  # g rings side by side, each leaving the server through its own adapter
+    return {"arithmetic": F / P, "HBM": Q_hbm / B_hbm, "scale-up": phases * a_up + (Q_ring - Q_out) / B_up,
+            "scale-out": phases * a_out + Q_out / B_out if t > g else 0.0}
 
-ts = 2 ** np.arange(7)
-T = {k: np.array([terms(t)[k] for t in ts]) for k in terms(1)}
-bound = np.max(list(T.values()), axis=0)
-binding = [max(terms(t), key=terms(t).get) for t in ts]
-assert binding[0] == "HBM" and "arithmetic" not in binding  # bound by bytes, never by FLOPs, here
-if ts[-1] > g:  # once the ring leaves the node, its slowest link sets the step
-    assert binding[-1] == "scale-out" and ts[np.argmin(bound)] < ts[-1]
-
-fig, ax = plt.subplots(figsize=(6.2, 3.8))
-ax.plot(ts, bound * 1e3, color="0.8", lw=7, solid_capstyle="round", label="step bound (max)")
-for k, v in T.items():
-    ax.plot(ts[v > 0], v[v > 0] * 1e3, "o-", ms=4, label=k)
-ax.axvline(g + 0.5, color="0.5", ls=":", lw=1); ax.text(g * 1.1, bound.max() * 1e3, "node boundary", fontsize=8, va="top")
-ax.set_xscale("log", base=2); ax.set_yscale("log"); ax.set_xticks(ts, ts)
-ax.set_xlabel("tensor-parallel degree t"); ax.set_ylabel("time per decode step (ms)")
-ax.set_title(f"Best at t = {ts[np.argmin(bound)]}: {bound.min() * 1e3:.1f} ms, bound by {binding[np.argmin(bound)]}", fontsize=10)
-ax.legend(fontsize=8, loc="lower left"); plt.show()
+ts = 2 ** np.arange(2, 7)  # from four GPUs, the smallest power of two that holds the weights and the cache
+fig, axes = plt.subplots(2, 1, figsize=(6.2, 6.6), sharex=True)
+for ax, (name, step) in zip(axes, steps.items()):
+    T = {k: np.array([terms(t, *step)[k] for t in ts]) for k in terms(1, *step)}
+    bound = np.max(list(T.values()), axis=0)
+    binding = [max(terms(t, *step), key=terms(t, *step).get) for t in ts]
+    first = "HBM" if name.startswith("decode") else "arithmetic"  # what binds on the fewest GPUs
+    assert binding[0] == first and binding[-1] in ("scale-up", "scale-out") and np.argmin(bound) < len(ts) - 1
+    ax.plot(ts, bound * 1e3, color="0.8", lw=7, solid_capstyle="round", label="step bound (max)")
+    for k, v in T.items():
+        ax.plot(ts[v > 0], v[v > 0] * 1e3, "o-", ms=4, label=k)
+    ax.axvline(g + 0.5, color="0.5", ls=":", lw=1, label="domain edge")
+    ax.set_yscale("log"); ax.set_ylabel("time per step (ms)")
+    ax.set_title(f"{name}\nlowest bound at t = {ts[np.argmin(bound)]}: {bound.min() * 1e3:.1f} ms, set by {binding[np.argmin(bound)]}", fontsize=9)
+axes[1].set_xscale("log", base=2); axes[1].set_xticks(ts, ts); axes[1].set_xlabel("tensor-parallel degree t")
+axes[0].legend(fontsize=7, loc="lower left"); fig.tight_layout(); plt.show()
 ```
 ::::
 
-```{figure}
-//| figure: roofline
-//| label: fig-compute-frontier-bounds
-//| fig-cap: "The first two terms of the bound for one kernel at the HBM boundary, drawn as a roofline on log-log axes. Attainable throughput is min(P, I·B), so a kernel whose arithmetic intensity I lies left of the ridge I* = P / B is bound by bytes and one to its right by arithmetic; the bars read the same bound as time. The ceilings are dense BF16 datasheet peaks, not the sustainable rates the bound calls for. Example operations use BF16 operands and count each operand crossing HBM once, the best case for their shapes."
+In decode HBM binds on four and eight GPUs, and its term halves from 12.8 ms
+to 6.4 ms. NVLink's term on eight is already 4.8 ms, nearly all of it startup.
+Each all-reduce carries only 32 tokens' activations, about half a megabyte,
+through 14 phases. Past the server every phase waits on the network, and on 16
+GPUs the network term jumps to 48 ms. The lowest bound is on eight GPUs.
+
+Arithmetic never comes close. Each two-byte weight read serves two operations
+for each of the 32 requests, but each cached byte serves only its own request,
+so the step performs about 26 operations per byte it reads. The H100's ridge,
+the intensity at which arithmetic would begin to bind, is about 295. That gap
+is the sense of the chapter's title: a decode step's time goes to moving
+data, not to arithmetic.
+
+Prefill reuses each weight across all 4,096 prompt tokens, so arithmetic
+binds, at 139 ms on four GPUs and 69 ms on eight. Each all-reduce now carries
+4,096 tokens of 8,192 two-byte values, about 67 MB. NVLink's term on eight is
+then 46 ms. On 16 GPUs the network binds at 98 ms, half bytes and half
+startup. If a network phase started in under about $4\,\mu\text{s}$, 16 GPUs
+would beat eight.
+
+Storing only the weights in eight bits halves their bytes. On eight GPUs that
+cuts the HBM term from 6.4 ms to 4.0 ms, below the ring's 4.8 ms on NVLink,
+so the scale-up fabric's startup becomes the next term to attack
+(@sec-quantization-kernels).
+
+## A scale-up domain the size of a rack
+
+The team's server has the shape that NVIDIA's DGX-1 set in 2016: eight GPUs
+joined by NVLink at 160 GB/s per GPU counting both directions, about five
+times PCIe, with InfiniBand adapters to reach the next server
+[@nvidia2016dgx1; @nvidia2017dgx1wp].
+
+The NVL72 racks move the edge from the server to the rack. A GB300 NVL72 joins
+18 compute trays of four GPUs through nine NVLink switch trays over a copper
+backplane, which makes one NVLink domain of 72 GPUs [@nvidia2026gb300]. Each
+GPU has 8 TB/s of HBM and 1.8 TB/s of NVLink counting both directions
+[@nvidia2025blackwellultra], and one 800 Gb/s adapter for traffic that leaves
+the rack [@nvidia2026gb300]. The rack lists 360 PFLOPS of sparse BF16
+[@nvidia2026gb300nvl72], about 2.5 thousand trillion dense operations a second
+per GPU.
+
+Set `g = 72` in the cell, and every group up to 64 GPUs stays on NVLink. Then
+give it a GB300's rates, `2.5e15, 8e12, 900e9, 100e9`. The lowest bounds move
+as follows.
+
+| Machine in the cell | Decode | Prefill |
+|---|---|---|
+| H100 servers, `g = 8` | 6.4 ms on 8 GPUs, HBM | 69 ms on 8 GPUs, arithmetic |
+| H100 rates, `g = 72` | 6.4 ms on 8 GPUs, HBM | 54 ms on 16 GPUs, NVLink |
+| GB300 rates, `g = 72` | 4.6 ms on 8 GPUs, NVLink | 28 ms on 8 GPUs, arithmetic |
+
+At H100 rates the larger domain lets prefill use 16 GPUs, since no phase waits
+on the network. Decode on 16 falls from 48 ms to about 10 ms but still trails
+eight, because a ring's startup grows with every GPU. At a GB300's rates
+prefill also does best on eight, and decode on eight waits on the ring's
+startup rather than on HBM. A schedule with fewer phases sends more bytes but
+pays fewer startups (@sec-accelerators-networking). For this model the rack's
+72 GPUs hold nine tensor-parallel groups of eight, not one of 72.
+
+The rack pays for its domain with a larger unit of failure and of power. A
+fault in a switch tray or the backplane is a correlated failure shared by all
+72 GPUs (@sec-machine-breaks), and a full rack draws up to 142 kW through
+liquid cooling [@nvidia2026gb300].
+
+```{dot}
+//| label: fig-compute-frontier-domain
+//| fig-cap: "One scale-up domain and its edge. In the team's H100 server the domain is eight GPUs, each with its own 400 Gb/s network adapter at the edge. In a GB300 NVL72 the domain is 72 GPUs joined through nine NVLink switch trays, and each GPU has an 800 Gb/s adapter. A tensor-parallel group inside the domain runs its all-reduces on the fast fabric. A group that crosses the edge also sends part of every all-reduce over the scale-out network and waits on it. A failure inside the domain reaches every GPU that shares it."
+digraph domain {
+    bgcolor="transparent";
+    rankdir=TB;
+    nodesep=0.12;
+    ranksep=0.28;
+    node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#374151", fillcolor="#f1ece1", margin="0.07,0.045"];
+    edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
+
+    subgraph cluster_up {
+        label="scale-up domain";
+        fontname="Helvetica";
+        fontsize=9;
+        color="#3b82f6";
+        sw [label="NVLink\nswitches"];
+        g1 [label="GPU"];
+        g2 [label="GPU"];
+        sw -> g1 [dir=both, label="fast\ncollective"];
+        sw -> g2 [dir=both];
+    }
+    n1 [label="adapter"];
+    n2 [label="adapter"];
+    out [label="scale-out\nnetwork"];
+    peer [label="another\ndomain"];
+    g1 -> n1 [label="domain\nedge"];
+    g2 -> n2;
+    n1 -> out;
+    n2 -> out;
+    out -> peer;
+}
 ```
 
-This model also explains why lowering precision is not automatically a speedup.
-It helps when it reduces the binding traffic or increases the binding compute
-rate. Extra conversion, padding, metadata, or an unchanged KV-cache path can
-leave the largest term where it was.
+::: {.callout-tip}
+## Lower-layer constraint
 
-## The package moves the memory boundary
+The size of the scale-up domain has set the layout of model parallelism. In
+2021 the Megatron-LM authors advised tensor parallelism up to the number of
+GPUs in one server and pipeline parallelism across servers, because tensor
+parallelism's all-reduces over the slower links between servers can be
+impractical [@narayanan2021efficient]. The case's servers bear this out: both
+steps do best on eight GPUs. A rack-scale domain moves the edge, but the
+ring's startup still keeps this model's groups small. What it changes is which
+traffic between groups crosses the edge, and the placement of groups that
+@sec-training-at-scale works through decides that.
+:::
 
-A reticle field limits the area that lithography exposes in one image. A large
-monolithic die near that limit is expensive to grow and vulnerable to defects.
-Splitting logic into chiplets can improve yield and reuse, but it adds
-die-to-die links, packaging work, and new failure surfaces. The interposer
-provides dense wiring among compute dies and HBM stacks; the package substrate
-connects that assembly to power and board-level signals. The interposer and
-the substrate are two distinct physical layers.
+## Open fabrics and optics
 
-This is the @gls-cowos package: an advanced package that places compute
-chiplets and HBM on one silicon interposer. TSMC documents CoWoS as a family of
-integration technologies and describes interposers larger than a single
-reticle field [@tsmc2026cowos]. The documentation supports a claim about
-packaging direction; it gives no basis for extrapolating a vendor roadmap into
-exact future system capacity.
+NVLink belongs to one vendor. UALink is a family of open specifications for
+the same role. Its 200G 1.0 specification defines 200 Gb/s per lane and a
+switched domain of up to 1,024 accelerators [@ualink2025spec], and a 2.0 set
+published in April 2026 adds in-network compute, operations performed inside
+the switches [@ualink2026spec20]. A switch that sums the partial results of
+an all-reduce would replace a ring's $2(t-1)$ phases with a trip to the switch
+and back, which attacks the startup term that limits the case's decode.
 
-HBM adds several separate quantities to the design:
+Between racks the links are optical. Co-packaged optics moves the conversion
+between electrical signal and light from pluggable modules at the switch's
+front panel into the switch package. That shortens the lossy electrical path
+and saves energy per bit. It also ties the optics to a hot and costly package,
+which makes testing, repair, and reliability questions about the whole switch
+[@minkenberg2021cpo].
 
-- **Memory capacity** determines how much parameter, activation, optimizer, and
-  KV-cache state can reside near the processors.
-- **Sustainable bandwidth** is the rate a real access pattern reaches, after
-  accounting for controllers, locality, concurrency, and protocol effects.
-- **Traffic volume** is created by the algorithm, tensor layout, precision,
-  recomputation policy, and cache behavior.
-- **Energy per bit** makes unnecessary movement a power and cooling cost even
-  when latency is hidden.
+Optical circuit switching rewires the paths themselves. TPU v4 used it to wire
+chips into the groups that jobs request and to route around failed parts
+[@jouppi2023tpuv4]. Opus, a 2026 preprint, rewires links between a training
+job's phases as its traffic changes [@ding2026opus].
 
-HBM4 documentation gives a product-scoped example. SK hynix and Micron
-describe a 2,048-bit interface, twice the previous generation's width
-[@skhynix2025hbm4; @micron2026hbm4]. HBM4 also introduces a more capable base
-die beneath the stacked memory dies. Delivered bandwidth, capacity, yield,
-power, and application throughput depend on the complete package and workload,
-which the interface width alone does not determine.
+None of these removes a term. UALink and circuit switching change a bandwidth,
+a startup delay, or the domain's edge. Co-packaged optics changes only the
+energy each bit costs, which no term counts, though moving a byte costs power
+even when its time is hidden.
 
-That width is one reason HBM sits on a silicon interposer: 2,048 signals per
-stack need contacts packed more densely than an ordinary package substrate can
-route. The bandwidth of a memory link is the number of signals times the rate
-on each, so the same bandwidth can also come from fewer signals that each run
-faster. JEDEC's SPHBM4 standard, JESD330-4, published in July 2026, takes that
-route. It keeps the HBM4 DRAM dies, and with them the capacity per stack, and
-places a new base die beneath them with 512 data signals in place of HBM4's
-2,048. The base die uses 4:1 serialization, sending the bits of four signals
-in turn over one wire, to reach the same bandwidth [@jedec2026sphbm4].
+## The memory wall and the package
 
-Fewer signals allow the wider bump pitch, the spacing between the contacts
-that join a die to the layer beneath it, that a standard organic package
-substrate requires. The stack can then mount on the substrate itself, and the
-standard supports a longer channel between processor and memory, which can
-leave room for more stacks around the processor. The cost moves from
-interposer area to signaling: each remaining signal runs at four times the
-rate, the base die and the processor's memory interface must drive and receive
-it, and energy per bit and signal integrity at that rate become quantities to
-measure. In the terms of the evidence labels later in this chapter, SPHBM4 is
-an open specification. Which accelerators adopt it, and at what delivered
-bandwidth and power, only product evidence can show.
+On eight H100s, where decode's bound is lowest, HBM binds. The step there
+gets shorter with fewer bytes or faster memory until the ring's startup binds
+instead. Memory has long trailed arithmetic. Gholami and colleagues measured
+the gap for AI hardware in 2024, under the name memory wall, which they credit
+to William Wulf and Sally McKee in 1995. Over the previous 20 years, peak
+server arithmetic grew 3.0 times every two years, DRAM bandwidth 1.6 times,
+and interconnect bandwidth 1.4 times [@gholami2024memorywall]. As
+$P_{\text{eff}}$ outgrows $B_{\text{HBM}}$ the ridge rises, and decode was far
+below it to begin with.
+
+HBM gets its bandwidth from width, many signals at moderate rates, and so from
+many connections between memory and processor. AMD launched its Fiji GPU in
+June 2015 as the first with HBM, behind a 4,096-bit memory interface across
+its stacks [@amd2015fiji], and placed the stacks beside the GPU on what it
+called the first high-volume interposer [@amd2015hotchips]. An interposer is a
+silicon layer that carries the dense wiring between dies, while the package
+substrate beneath it carries power and the signals to the board. TSMC's
+@gls-cowos packages use the same arrangement and offer interposers larger than
+one reticle field, the largest area lithography patterns in one exposure
+[@tsmc2026cowos], a limit that @sec-making-silicon takes up.
+
+HBM4 doubled the previous generation's width per stack, to 2,048 signals
+[@skhynix2025hbm4; @micron2026hbm4]. Micron rates its stack above 11 Gb/s per
+signal, more than 2.8 TB/s [@micron2026hbm4]. More or faster stacks raise
+$B_{\text{HBM}}$ and shorten decode wherever HBM binds.
+
+Width also keeps the stacks on the interposer, because 2,048 signals need
+contacts packed more densely than an ordinary package substrate can route. A
+link's bandwidth is its signals times the rate on each, so fewer, faster
+signals can match it. JEDEC's SPHBM4 standard (JESD330-4, July 2026) takes
+that route. It keeps the HBM4 DRAM dies and their capacity. Its base die, the
+die beneath them, has 512 data signals in place of 2,048. Each sends the bits
+of four in turn [@jedec2026sphbm4]. Fewer signals allow the wider bump pitch,
+the spacing of the contacts that join a die to the layer below, that a
+standard organic substrate requires. The stack can then mount on the
+substrate, at the end of a longer channel that can leave room for more stacks.
+The cost moves from interposer area to signaling. Each wire runs four times as
+fast, the processor's memory interface must drive it, and the energy per bit
+at that rate is for products to show.
 
 ```{figure}
 //| figure: package-cross-section
 //| label: fig-compute-frontier-package
-//| fig-cap: "Schematic cross-section of one accelerator package, not to scale. Compute dies sit on micro-bumps on the silicon interposer, which carries the dense wiring; the package substrate carries power and the links that leave the package for the board. The memory choice moves the stacks: per-stack bandwidth is the number of signals times the rate on each, so SPHBM4's 512 signals at four times the rate on the substrate match HBM4's 2,048 on the interposer (HBM4 rate from Micron's datasheet [@micron2026hbm4]; SPHBM4 from JESD330-4 [@jedec2026sphbm4]). The bars give one Vera Rubin GPU's vendor-stated bandwidth at each numbered boundary [@nvidia2026verarubin], peaks rather than sustained rates; no product has published SPHBM4 figures, so the bars stay the same when the stacks move."
+//| fig-cap: "Schematic cross-section of one accelerator package, not to scale. Compute dies sit on micro-bumps on the silicon interposer, which carries the dense wiring; the package substrate carries power and the links that leave the package for the board. The memory choice moves the stacks: per-stack bandwidth is the number of signals times the rate on each, so SPHBM4's 512 signals at four times the rate on the substrate match HBM4's 2,048 on the interposer (HBM4 rate from Micron's datasheet [@micron2026hbm4]; SPHBM4 from JESD330-4 [@jedec2026sphbm4]). The bars give the vendor-stated bandwidth of one Vera Rubin GPU, a part with HBM4 stacks, at each numbered boundary [@nvidia2026verarubin], peaks rather than sustained rates; no product has published SPHBM4 figures, so the bars stay the same when the stacks move."
 ```
 
-In the terms of the four HBM quantities above, the memory wall is the case in
-which effective arithmetic rate grows faster than sustainable HBM bandwidth, so
-the arithmetic intensity required to become compute-bound rises. That rising arithmetic-intensity floor
-affects only work below it; kernels with sufficient reuse can remain
-compute-bound.
+A rack can also add capacity without bandwidth. A GB300 NVL72 holds 17 TB on
+its Grace CPUs, about 240 GB per GPU, read at 14 TB/s in all against 576 TB/s
+of HBM [@nvidia2026gb300nvl72]. At a fortieth of the HBM rate, that memory
+suits state read rarely, such as the cache of a conversation waiting for its
+user, not weights.
 
-## The scale-up boundary can span multiple nodes
+## Memory on the wafer
 
-A **scale-up domain** is the set of accelerators connected by the system's
-lowest-latency, highest-bandwidth device fabric. A **scale-out fabric**
-connects those domains. Whether traffic stays inside a domain or crosses the
-scale-out fabric changes collective latency, bisection bandwidth, routing,
-congestion, and the cost of a failure. The two terms name roles, and different
-systems implement each role with different topologies.
+Cerebras moves the boundary instead of widening it. Its wafer-scale engine
+spreads SRAM and compute across a whole wafer, keeps state beside the cores
+that use it, and joins wafers with dedicated links [@lie2023cerebras]. That
+removes the HBM term. The third generation, announced in 2024, holds 44 GB of
+SRAM [@cerebras2024wse3]. The case's 172 GB would therefore span at least four
+wafers or sit in external memory of up to 1.2 PB [@cerebras2024wse3], behind a
+boundary with a term of its own. SRAM capacity, defects across a whole wafer,
+and compilation are the costs [@lie2023cerebras].
 
-NVIDIA's DGX GB200 NVL72 is a current, product-scoped example. Its official
-documentation describes a 72-GPU NVLink domain in one rack, with 18 compute
-trays, nine NVLink switch trays, and a passive copper cable backplane
-[@nvidia2026dgxgb200]. The accompanying tuning guide describes the system as an
-expansion beyond earlier eight-GPU scale-up systems
-[@nvidia2026multinode]. The protocol boundary is the NVLink domain rather
-than the cabinet, since other reference layouts can distribute that domain
-differently. The dense wiring does not make 72 GPUs one device; software still
-manages separate memory, processes, address spaces, logical topology,
-synchronization, and a multi-node failure domain.
+## Which of these systems ship
 
-```{dot}
-//| label: fig-compute-frontier-domain
-//| fig-cap: "A multi-node scale-up fabric enlarges the fast locality domain, but software still maps process groups and collectives onto physical links. Crossing the scale-out edge changes both performance and failure behavior."
-digraph domain {
-  rankdir=TB;
-  bgcolor="transparent";
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9,
-        color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280"];
-
-  graph [compound=true, pad=0.06];
-  subgraph cluster_up {
-    label="scale-up\ndomain";
-    color="#3b82f6";
-    gpu1 [label="GPU-local\nmemory + work"];
-    sw [label="scale-up\nswitch fabric"];
-    gpu2 [label="peer GPU\nmemory + work"];
-    gpu1 -> sw [dir=both, label="fast\ncollective"];
-    sw -> gpu2 [dir=both];
-  }
-  out [label="scale-out fabric\nInfiniBand / Ethernet"];
-  peer [label="another domain"];
-  sw -> out [label="domain edge"];
-  out -> peer;
-}
-```
-
-Each form of parallelism produces its own traffic. Tensor parallel groups
-often run frequent all-reduces; expert parallel groups exchange routed token
-data; pipeline parallel stages send activations; data parallel replicas
-synchronize gradients or parameters. Message size, frequency, overlap,
-collective algorithm, model shape, and contention determine which group
-benefits most from the fast domain, so placement should follow measured
-traffic rather than a fixed rule per parallelism type. The sound procedure is
-to measure each edge, map the heaviest latency-sensitive communication onto
-the logical topology, and then verify end-to-end time.
-
-UALink is a family of open scale-up specifications. Its 200G 1.0
-specification defines a 200 Gb/s-per-lane interface and a switched domain of
-up to 1,024 accelerators [@ualink2025spec]. A second set, published in April
-2026, consists of a Common 2.0 specification that adds in-network compute
-(operations performed inside the switch fabric), 200G data-link and
-physical-layer 2.0 specifications split out from the common specification, and
-first manageability and chiplet specifications [@ualink2026spec20]. The
-versioned documents give builders a common target. A published specification
-does not establish that every switch, cable, software stack, or large
-deployment it describes is available, and a multi-vendor fabric also needs
-tests showing that separate implementations interoperate.
-
-At rack-to-rack distance, scale-out networks already use optics. Co-packaged
-optics changes where electrical-to-optical conversion happens: placing optical
-engines near switch silicon shortens the lossy electrical channel and can
-reduce faceplate-density pressure. It also couples optics to a hot, expensive
-package. Reliability, laser placement, test, repair, and serviceability then
-become architectural questions [@minkenberg2021cpo]. Moving the conversion
-point leaves the extent of the NVLink domain unchanged.
-
-Optical circuit switching reconfigures the physical paths themselves. TPU v4
-is a documented deployed example of optical circuit switches changing a large
-system's topology [@jouppi2023tpuv4]. A proposal such as Opus instead
-reconfigures optical rails at parallelism-phase boundaries and remains a
-research prototype [@ding2026opus]. Under either technology, communication
-remains a term in the lower bound.
-
-## Architecture choices move a term of the bound
-
-Accelerator designs can be compared by which term in the lower bound above
-they change and which cost they expose elsewhere.
-
-A conventional HBM accelerator keeps a large software surface and targets many
-tensor shapes. Its package offers high external-memory capacity and bandwidth,
-but weights and activations still cross the HBM boundary. A custom accelerator
-can co-design dataflow, compiler, memory, and network for a narrower workload;
-the gain depends on whether that workload resembles the design target.
-
-Wafer-scale integration puts the locality boundary in a different place.
-Cerebras' architecture distributes SRAM and compute across a wafer-scale
-device and uses dedicated on- and off-wafer interconnects [@lie2023cerebras].
-That can
-increase locality and on-device bandwidth, but SRAM capacity, defect
-management, compilation, system I/O, and multi-system scaling remain
-constraints. “No HBM” removes one named boundary; the state and its movement
-remain.
-
-Technology claims should therefore carry an evidence status. This chapter uses these labels:
+Before the team's company buys racks, it has to know which of these designs it
+can buy. Claims about hardware come in four kinds, and each establishes
+something different.
 
 | Status | What the label establishes | What it does not establish |
 |---|---|---|
@@ -306,12 +340,22 @@ Technology claims should therefore carry an evidence status. This chapter uses t
 | **Research prototype** | A paper or demonstration establishes an implemented idea under stated conditions. | Production readiness, fleet operability, or economic viability. |
 | **Open specification** | A versioned interface contract is published. | Interoperable products, software maturity, or deployment scale. |
 
-For example, the NVL72 rack above is an available system documented by its
-operator guide. Opus is a research prototype [@ding2026opus]. The UALink
-specifications, 1.0 and the 2.0 set, are open specifications. A vendor roadmap
-counts only as an announced product until dated production or deployment
-evidence supports a different label. These labels can change; the cited
-evidence should change with them.
+Opus is a research prototype [@ding2026opus], and the UALink documents and
+SPHBM4 are open specifications. A vendor roadmap counts as an announced product until
+dated production or deployment evidence supports a different label.
+
+Suppose the company settles on an available system and orders 1,000 GB300
+NVL72 racks, 72,000 GPUs in all. Each GPU is a package of two compute dies and
+their HBM [@nvidia2025blackwellultra], and the racks draw up to about 142 MW
+before the site's cooling and power conversion (@sec-powering-ai).
+
+A label says a system can be bought, not what it sustains. To learn which term
+binds, the team times each boundary at the step's own message sizes, for
+example a half-megabyte all-reduce on eight GPUs in place of the supposed
+$\alpha$. It profiles the step's kernels and collectives to estimate each
+term, then runs the step end to end and explains the gap to the bound. An
+improvement counts when the binding term falls, the end-to-end time follows,
+and the model's answers on an evaluation set stay as good.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -383,109 +427,26 @@ the consortium "plans to introduce interoperability and compliance programs"
 [@ualink2026spec20].
 :::
 
-## Prefill and decode are workload phases
-
-Prefill processes a prompt in parallel across its sequence length. Decode
-usually advances one or a few positions at a time while reading model state
-and the KV cache. This often gives prefill more reuse and decode lower
-arithmetic intensity, but the result is conditional. Batch size, sequence
-length, model architecture, quantization, tensor shape, kernel fusion, cache
-layout, and parallel placement can move either phase between bounds.
-
-Splitting the phases across different device pools can specialize capacity,
-bandwidth, and scheduling. Some accelerators are built for one phase: NVIDIA
-describes Rubin GPUs as handling large-scale context processing, its term for
-prefill, while its LPX accelerators handle latency-sensitive decode
-[@nvidia2026lpx], and Huawei designed its Ascend 950PR for prefill and
-recommendation and its 950DT for decode and training [@huawei2025atlas950].
-The split also creates a phase boundary: KV-cache state
-must be transferred or made remotely accessible, requests must be routed, and
-the two pools must be balanced under a changing workload. A design is better
-only if saved compute or memory time exceeds transfer, queueing, and
-under-utilization costs. @sec-memory-scheduling develops those serving
-tradeoffs; @sec-machine-breaks follows their operational failure modes.
-
-## Escape routes change a named term
-
-The mechanisms for escaping a bandwidth limit can be combined, and each
-trades one resource for another.
-
-| Lever | Term it tries to change | Typical cost or new check |
-|---|---|---|
-| **Reduce traffic** with lower precision, fusion, compression, or reuse | Lower $Q_{\text{HBM}}$, $Q_{\text{up}}$, or $Q_{\text{out}}$ | Numerical quality, metadata, conversion overhead, and kernel support |
-| **Increase locality** with larger caches, SRAM, tiling, or fusion | Keep repeated bytes inside a cheaper boundary | Capacity, compilation constraints, and lost flexibility |
-| **Increase sustainable bandwidth** with wider memory or a faster fabric | Raise one measured $B$ | Package area, power, signaling reach, yield, and cost |
-| **Distribute state** through sharding or phase specialization | Reduce per-device capacity and traffic pressure | More communication, coordination, imbalance, and failure behavior |
-| **Change the physical link** with optics or a reconfigurable topology | Raise reach or reduce network energy per bit | Serviceability, reconfiguration delay, reliability, and control complexity |
-
-@sec-quantization-kernels explains when FP8 and FP4 reduce bytes without
-unacceptable numerical loss. @sec-powering-ai follows the energy and cooling
-cost when the chosen escape route adds packages, links, or conversion.
-
-## How to compare frontier systems
-
-A hardware comparison should state the conditions under which each number
-was measured, rather than set two peak numbers side by side. Record at least:
-
-1. the model and operation being measured;
-2. tensor shape, batch size, and sequence length;
-3. precision for inputs, weights, accumulation, communication, and stored
-   state;
-4. software version, compiler flags, kernels, and communication libraries;
-5. device count, placement, physical and logical topology, and competing
-   traffic;
-6. traffic volume and sustained bandwidth at each relevant boundary;
-7. latency and throughput distributions after warm-up, not only a best run;
-8. the power boundary: chip, board, rack, cooling overhead, or facility;
-9. availability, failure behavior, repair assumptions, and recovery time; and
-10. cost scope, currency, utilization, and time horizon.
-
-Measure in three passes. First, microbenchmark each boundary with the same
-message sizes and access patterns the workload uses. Second, profile the
-important kernels and collectives to estimate the terms in
-the lower bound above. Third, run the end-to-end workload and explain
-the gap between the lower bound and observed time. A claimed improvement is
-credible when the named binding term falls, the end-to-end result follows,
-and quality and reliability remain inside the stated acceptance limits.
-
-::: {.callout-tip}
-## Constraint arrow
-
-When effective compute grows faster than memory and fabric bandwidth, the
-rising arithmetic-intensity floor pushes pressure upward. Packaging determines
-how much memory can sit near compute; topology determines which parallel groups
-share the fast domain; serving determines whether state is reused or moved.
-Those links hand off to @sec-making-silicon, @sec-memory-scheduling, and
-@sec-powering-ai. Each link can be tested by naming the boundary, measuring
-its traffic, changing one term, and measuring again.
-:::
-
 ::: {.callout-important}
 ## What's contested
 
-- **How large should the scale-up domain be?** A larger domain can keep more
-  collectives on a fast fabric, but it increases switch, cable, power, cooling,
-  and failure-domain costs. Which size pays off depends on the workload's
-  traffic pattern, which GPU count alone does not describe.
-- **Must scale-up use a proprietary fabric?** Proprietary systems are deployed;
-  UALink publishes an open contract; Ethernet-derived designs reuse a broad
-  component ecosystem. Comparing them requires implementations measured at
-  the same message sizes, topology, software maturity, and availability.
-- **When should optics enter the package?** Co-packaging can improve electrical
-  reach and energy, while pluggable optics preserves replacement boundaries.
-  Fleet reliability and serviceability evidence remains as important as link
-  rate.
-- **Will specialized or wafer-scale designs displace general accelerators?**
-  Specialization can increase locality for a target workload. General systems
-  retain value when models, shapes, numerics, or software change. The answer is
-  workload- and deployment-specific.
-:::
+How large a scale-up domain should be is unsettled, and vendors' designs range
+from one rack of 72 GPUs to pods of thousands of chips (dated block above). A
+larger domain keeps more collectives off the network. It also costs more
+switches, cables, and power, and a failure in it reaches more GPUs. Whether
+that pays depends on the traffic. In the case only prefill at H100 rates uses
+more than eight GPUs, and the rings send an eighth of each GPU's bytes off the
+server. Expert parallelism often moves tokens in an all-to-all across the
+expert group (@sec-moe-ssm-hybrids). Over two servers about half of each GPU's
+bytes would then leave, so a larger domain gains more.
 
-The compute frontier is therefore a set of boundaries whose traffic changes
-with the program, and one FLOPs figure set against one bandwidth figure does
-not locate the limit. Locating it means finding the active boundary,
-distinguishing sustainable rates from peaks, and following the cost of moving
-that boundary into the next layer.
+The second dispute is who owns the fabric. NVLink is deployed and
+proprietary, while UALink offers an open contract that several vendors can
+build to, with interoperability still to be shown. Optics divides the same
+way. Co-packaging saves energy per bit, pluggable modules stay replaceable at
+the front panel, and fleet evidence on the reliability and repair of each is
+what would settle the choice [@minkenberg2021cpo].
+:::
 
 ## Further reading
 
