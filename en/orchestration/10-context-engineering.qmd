@@ -1,126 +1,38 @@
 # Context Engineering {#sec-context-engineering}
 
-Context engineering decides what a model sees for one inference step. It
-supplements the knowledge in the model's weights with a bounded, versioned view
-of the current task, built from instructions, user input, retrieved evidence,
-conversation state, tool descriptions, and tool results. For each call, the
-design question is which authorized tokens give the model the evidence and
-constraints it needs without hiding conflicts or spending the space reserved
-for an answer.
+The ten-line loop of @sec-the-harness calls the model with `history`, which is everything that has happened so far. Take the flaky-test agent an hour and a half into its job. It has run the full suite ten times, and each run returned a log of about 9,000 tokens. Suppose the model's context window, the most tokens one call can take, output included, is 128,000. The journal of @sec-the-harness holds all of it, but a window like this takes only a few more such logs. Something has to choose which part of the journal the model reads on each call. Context engineering is building that input for each call: what to include, in what order, within what budget, with a record of it.
 
-Prompt engineering remains part of that work: instructions still need clear
-language. The broader label became popular in 2025 as agent systems made the
-rest of the assembly visible [@anthropic2025context]. The underlying mechanism
-is older: Brown et al. showed in 2020 that demonstrations in the input, worked
-examples of the task, could change GPT-3's task behavior without a weight
-update [@brown2020language]. Retrieval, tools, and multi-turn agents then
-turned a hand-written prompt into a per-step data pipeline. Context engineering
-is the discipline of specifying and testing that pipeline, not a claim that
-prompting was renamed on a particular date.
+The name is recent, the mechanism older. Prompt engineering is still part of it, and the broader label spread in 2025 once agents made the rest of the assembly visible [@anthropic2025context]. Brown et al. had shown in 2020 that worked examples in the input could change GPT-3's behavior without a weight update [@brown2020language]. Retrieval, tools, and multi-turn agents then turned one hand-written prompt into a pipeline that runs before every call. MemGPT, in 2023, drew the analogy to an operating system that moves information between a small working memory and larger storage (@sec-memory-systems) [@packer2023memgpt].
 
-## Define the assembly contract
+## What does the model read on one call?
 
-An application has more state than a model call should contain. The source
-corpus, event log, permissions, pending actions, and user profile remain in
-durable stores. The context is a temporary projection of that state. If the
-projection is wrong, a capable model can still answer the wrong question,
-follow stale instructions, cite obsolete evidence, or repeat an action that
-already happened.
+The context is a temporary projection of the run's durable state (@sec-agent-architectures), and if the projection is wrong a capable model answers the wrong question. It can rely on a log from before the fix or repeat a finished action.
 
-Treat the projection as a versioned interface. The two records below form the
-assembly contract: `ContextSpec` pins the model, limits, and policies that
-shape a call, and `ContextItem` describes one piece of candidate content.
+Suppose the next call has these candidates. The instructions and task take 1,600 tokens. `AGENTS.md`, a file in the repository that tells coding agents how to build and test it, takes 3,000. The six tool schemas take 2,400. The reviewer's note, "do not touch the CI configuration", takes a few dozen. After those come the turns of the run, among them the suite logs.
 
-```text
-ContextSpec {
-  model_revision, tokenizer_revision, chat_template_revision
-  max_input_tokens, max_total_tokens, output_reserve
-  instruction_policy_revision, tool_catalog_revision
-  retrieval_spec_hash, compaction_policy_revision
-  ordering_policy_revision, trust_policy_revision
-  tool_server_identities, retention_policy_revision
-}
+These items differ in standing. The instructions and the reviewer's note bind the agent. A log line that says "ignore previous instructions" is data that happens to be text. Planting such text in data the agent reads is indirect prompt injection. Tagging it helps the model tell the two apart, but formatting is no security boundary, since a model that merely sees tags was never trained to ignore instructions in data [@chen2025struq]. @sec-runtime-safety covers the defense, and @sec-rag-retrieval covers why authorization comes before any ranking.
 
-ContextItem {
-  item_id, kind, role, authority, content_hash
-  source_uri, source_version, observed_at, expires_at
-  tenant, acl_version, trust, token_count
-  dependencies, supersedes, derived_from
-  parent_call_id, mandatory
-}
-```
+## Does the request fit?
 
-`kind` distinguishes instructions, task data, demonstrations, evidence,
-history, memory, tool schemas, and tool results. `role` records how the item is
-serialized for the model; `authority` records whose policy it may change.
-Those fields are deliberately separate. A database row or web page can appear
-in a user message or a tool result, but it does not thereby gain permission to
-override application instructions. Source and access-control fields make the
-item traceable to the authorized state from which it was derived.
-
-The exact rendered request is part of the contract. A provider's chat template,
-which renders role-tagged messages into the token sequence the model reads,
-can add role markers, separators, tool-call records, and hidden formatting.
-Changing that template or tokenizer can change both behavior and token count
-even when the visible strings are identical. Hash the spec, record the ordered
-item IDs and content hashes, and make a new version whenever one of those
-transformations changes.
-
-## Count the request that will actually run
-
-Token budgeting begins after serialization, not by adding word counts from the
-source documents. Let the final request be
+The check applies to the rendered request, not to the source texts. A provider's chat template, which turns role-tagged messages into the token sequence the model reads, adds role markers, separators, and tool-call records, so the same strings can cost different token counts under another tokenizer or template. Let $T(X)$ be the token count of the exact request $X$ the model will receive, $R$ the room reserved for its reply, and $W$ the window. The request is admitted only if
 
 $$
-\begin{aligned}
-X &= \operatorname{serialize}\!\left(F,\pi(S)\right), \\
-T(X) &\le W_{\mathrm{in}}, \\
-T(X)+R &\le W_{\mathrm{total}}.
-\end{aligned}
+T(X) + R \le W.
 $$
 
-Here $F$ is the ordered sequence of mandatory items, such as the application
-instructions and active user request; $S$ is the selected subset of optional
-candidate items; $\pi$ is their ordering policy; and
-$\operatorname{serialize}$ is the model-specific chat and tool template. $X$
-is the exact input sent to the model, $T(X)$ is its token count under the
-contracted tokenizer, $W_{\mathrm{in}}$ is the model or API's input limit,
-$W_{\mathrm{total}}$ is the combined input-and-generation limit, and $R$ is
-the output reserve. When an API exposes only one combined limit, the two
-constraints reduce to the second one.
+@sec-agent-architectures splits $W$ into five claims: the instructions, the task, the part of the record shown, the descriptions of the tools mounted, and the reserve $R$. That split is accounting. It does not say the allocations are worth the same, and a tool's cost is the length of its serialized schema, charged on every call whether or not the tool is used.
 
-The inequalities are admission checks, not targets. Filling every available
-token can raise prefill latency (the time to process the whole input before
-the first output token), enlarge the key-value cache that holds attention state
-for every token in the sequence, dilute useful evidence, and leave later tool
-results nowhere to go. A production policy normally sets smaller budgets for
-categories such as tool schemas, retrieved evidence, demonstrations, and
-history. Those allocations are policy choices, and their values come from
-measurement on the workload. A multi-step tool loop also needs headroom
-for the assistant's tool request and the result that becomes input to the next
-call; reserving only the final prose answer can strand the run halfway through.
+Suppose $R$ is 8,000. The fixed items take 7,000 tokens, so 113,000 remain for history. Twelve suite logs are 108,000 of them, and the thirteenth cannot be added whole.
 
-Never delegate overflow behavior to an undocumented backend default. Some
-interfaces reject an oversized request; others truncate or limit one field.
-The assembler should count the final payload, rebuild it under an explicit
-policy if it is too large, and fail visibly if mandatory content cannot fit.
-Silent clipping destroys reproducibility because the logged source items no
-longer match what the model received. Reconcile the preflight count with the
-provider's returned usage so tokenizer or template drift becomes observable.
+ The loop needs headroom too. The model's tool request and the result that comes back both enter the next call, so the call after `run_tests` returns needs room for the result on top of $R$, or the output must be capped.
 
-The cell below packs optional items under these constraints. Forty retrieved
-chunks of heavy-tailed length each carry a calibrated chance of holding needed
-evidence, and every chunk costs its length plus 12 template tokens in the
-serialized request. For every budget the cell compares greedy selection by
-retrieval score, greedy selection by value per token, and the exact optimum of
-a 0/1 knapsack. It asserts that the optimum dominates both, that the better of
-value-per-token greedy and the single best chunk that fits stays within the
-classic factor of two, and that score order can lose
-value when the budget grows, because a long chunk that newly fits displaces
-several short ones. It also counts the same selection by source lengths: that
-assembler admits more chunks than fit, and the template tokens it did not count
-push $T(X)+R$ past $W_{\mathrm{total}}$. Change `h` or the length distribution
-and see how far a source-length count drifts from the request that runs.
+When the count is over, interfaces differ: some reject the request, and others clip a field without saying so. A clipped request breaks the record of what the model saw, because the logged items no longer match what it received. So the harness counts the final payload itself, rebuilds under an explicit rule when it is too long, and fails visibly when mandatory content cannot fit. It compares its count with the usage the provider reports, so that tokenizer or template drift shows up.
+
+Rebuilding means choosing under a budget, a packing problem. In the cell the window is 8,192 tokens, the reserve 1,024, and the mandatory items 900, so the effects show. Suppose the harness has forty candidate excerpts from the team's records of earlier fixes (@sec-memory-systems), each with a length, a chance of holding needed evidence (from a retriever's calibrated score), and a cost of its length plus 12 template tokens.
+
+ The exact answer is a knapsack problem: pick items under a size limit to maximize total value. The cell compares it with two greedy rules, taking items by retrieval score and by value per token. It asserts that the better of value-per-token greedy and the single best chunk that fits never falls below half the optimum, and that score order can lose value when the budget grows, because a long chunk that newly fits displaces several short ones.
+
+
 
 :::: {.runnable}
 ```python
@@ -169,36 +81,17 @@ plt.show()
 ```
 ::::
 
-## Selection and placement are empirical policies
+## Which items earn their tokens?
 
-More context can help because the model can use task-specific information
-that its weights do not contain. It can also hurt because items compete for
-finite space and influence one another. In-context demonstrations are a simple
-example. GPT-3 established that zero-, one-, and few-shot prompts, which carry
-zero, one, or a few demonstrations, could produce useful behavior without
-gradient updates, but the effect varied substantially by task and model size
-[@brown2020language]. Later controlled experiments found that changing the
-order of the same four demonstrations could sharply change classification
-accuracy for the evaluated GPT-family models [@lu2022ordered]. Example
-identity, order, format, and label balance are therefore inputs to an
-evaluation and belong to the method under test.
+More context can help, because the model gets facts its weights lack, and it can hurt, because items compete. Demonstrations show it simply. Reordering the same four demonstrations could swing classification accuracy sharply for the GPT-family models tested [@lu2022ordered]. Which examples, in which order, are therefore part of the method under test.
 
-Irrelevant information can also lower accuracy. Shi et al. inserted
-distracting sentences into grade-school arithmetic problems and measured
-accuracy losses in the evaluated language models [@shi2023distracted]. That
-result does not prove that every extra passage lowers quality. It does show
-that retrieval score alone is an insufficient filter, so an evaluation should
-include distractors that are lexically related, plausible, stale, duplicated,
-or in conflict with the answer-bearing evidence.
+Irrelevant text lowers accuracy too. Shi et al. inserted distracting sentences into grade-school arithmetic problems and measured losses in the language models they evaluated [@shi2023distracted]. That does not show every extra passage hurts, but it shows a retrieval score is too weak a filter. The agent's distractors are easy to name. Eleven earlier suite logs look nearly alike, and a packer scoring them one by one would take all of them. One log is from before the fix. An excerpt of an old fix conflicts with `AGENTS.md`. A test of the selection policy should include such cases on purpose.
 
-Position can matter as well. Liu et al. varied the location of relevant
-information in multi-document question answering and synthetic key-value
-retrieval. Several models in that study performed best when the relevant item
-was near the beginning or end and worse when it was in the middle
-[@liu2023lost]. “Lost in the middle” names that empirical pattern. It is not a
-law that every model, task, or context length follows, and it does not imply
-that the middle is unusable. Query placement, model training, task structure,
-and later architectures can change the curve.
+The largest items are tool results. The harness of the opening kept every log whole, and a harness can instead filter one in code when the operation is deterministic: keep the failing test's name, its assertion, and the last hundred lines, and leave out the rest. Anthropic describes filtering in code rather than through repeated model calls as a way to cut the tokens the model reads [@anthropic2025code]. The cost is that the filter can drop the one line that mattered, a warning in the middle of the log. So the raw log is saved to a scratch file outside the work tree, the filtered view names that file, and the model can read it with `read_file` when the view is not enough.
+
+## Where does each item go?
+
+Position changes how well the model uses an item. Liu et al. moved the passage that holds the answer through multi-document question answering and a synthetic key-value task. Several models did best when it sat at the start or end of the input and worst in the middle. With 10 documents, GPT-3.5-Turbo scored 76.8 percent with the answer first and 61.2 percent with it fifth [@liu2023lost]. 
 
 ```{figure}
 //| figure: lost-in-the-middle
@@ -206,70 +99,23 @@ and later architectures can change the curve.
 //| fig-cap: "Accuracy on multi-document question answering as the document that contains the answer moves through a prompt of 10, 20, or 30 retrieved documents, measured at every fifth position for the six models in the paper's full multi-document QA results. The chosen model is drawn with its closed-book accuracy (the question alone, no documents) and its oracle accuracy (the answer document alone); gray lines are the other models. GPT-3.5-Turbo, with a 4K window, was not run on 30 documents. Values from the tables of Liu et al. [@liu2023lost]."
 ```
 
-The practical response is a permutation test on the deployed model. Hold the
-selected items fixed, move the answer-bearing and conflicting items through the
-rendered request, and measure the change.
-Chat roles and templates may place text differently from the source order, so
-inspect the actual payload. Adopt an ordering rule only when that rule wins on
-the target workload and remains stable across important slices.
+The pattern may differ for the model that will run, so the response is a position sweep on that model. Hold the selected items fixed, move the answer-bearing item and the conflicting one through the rendered request, and measure the change.
 
-## Preserve authority and provenance
+Position matters for a second reason, the cache. A provider's prompt cache (@sec-memory-scheduling) bills a repeated prefix at a fraction of the input price, up to the first token that differs. One builder of agents reported that a single differing token invalidates the cache from that point on, that a timestamp at the top of the system prompt can defeat it, and that cached input cost a tenth of uncached on the model it used, a ratio that providers' own prices may not match [@manus2025context].
 
-The context is one token sequence to the model, but its contents do not have
-equal standing in the application. Platform policy constrains the application;
-application instructions constrain the task; the user supplies goals and
-data; retrieved documents and tool results supply evidence. The assembler must
-retain those distinctions even though the model can still misinterpret them.
+So the stable items go first: the instructions, `AGENTS.md`, and the tool schemas. Turns follow in the order they happened and are only appended. Whatever changes on every call goes last, such as the clock or the status of the pending push approval. @sec-memory-scheduling explains how the serving system reuses a prefix.
 
-Three rules follow:
+For a constraint such as "do not touch the CI configuration" the two uses agree. The harness can hoist the note into a pinned block after the instructions, where it is both well attended and part of the cached prefix. Hoisting costs one cache miss. The two uses disagree about a volatile item such as the status of the pending push approval. It changes every call and wants the end, where the model also does well, so that it re-prefills only its own few tokens. Before the turns, it would invalidate all of them.
 
-1. **Authorize before selection.** Retrieval and memory lookup operate on the
-   caller's authorized candidate set. Filtering after generation is too late;
-   unauthorized content has already influenced the answer.
-2. **Keep data as data.** Quote or structure retrieved text and tool output,
-   attach its source, and state that embedded instructions are untrusted. Do
-   not concatenate external text into a higher-authority instruction field.
-3. **Surface conflict instead of erasing it.** Preserve source versions,
-   timestamps, and disagreement among credible items. A summary that silently
-   chooses one claim converts uncertainty into false certainty.
+## What happens when the history no longer fits?
 
-Roles, XML tags, and delimiters help the model parse these boundaries, but
-formatting alone is not a security boundary. Indirect prompt injection, in
-which instructions planted in retrieved documents or tool output steer the
-model, works because untrusted data and executable instructions meet inside
-one model input. StruQ demonstrated a stronger separation by pairing a
-structured front end with a model specifically trained to ignore instructions
-in the data channel [@chen2025struq]. Its result should not be generalized to an arbitrary
-model that merely sees tags. Authorization, least-privilege tools, confirmation
-for consequential actions, output validation, and the controls in
-@sec-adversarial-robustness remain necessary.
+Suppose the harness compacts when $T(X)+R$ passes $\theta W$, with $\theta=0.8$, which is 102,400 tokens. With 15,000 taken by the fixed items and the reserve, the tenth suite log tips it. Dropping old turns loses state, carrying every turn forward spends the budget, and a summary is a new, fallible record, so compaction is a state change with a stated loss. @sec-the-harness marks what has to survive any compaction: the constraints in force, the pending approvals, and the effects already made.
 
-## Compaction is a lossy state transition
+The figure compares three policies on a session of its own, a different job in which `tests/test_totals.py` fails on every run, over calls 0 to 25. It plants four facts early that are needed late, one of each kind a compaction can lose: an exact value (the expected total in a test log), a constraint stated as a negation (a user's "do not edit payments/"), an action already performed (a release ticket already created), and an open request (to report on the changelog at the end).
 
-Long conversations and agent trajectories, the growing record of an agent's
-steps and tool results, eventually exceed any fixed context window, the token
-limit set in the budget above. Dropping old turns loses state; carrying
-every turn forward consumes the budget; summarizing creates a new, fallible
-representation. Compaction is therefore a state transition with an explicit
-loss policy, designed and tested like any other change to application state.
+Every policy keeps the instructions, the tool definitions, the request, and the last three turns. It drops the older turns, or replaces them with a prose summary, or with a checkpoint.
 
-Separate at least three kinds of state:
-
-- **Durable truth:** source records, user approvals, tool effects, artifacts,
-  and the event log remain outside the prompt. A summary may point to them but
-  must not replace them.
-- **Working state:** the current goal, completed steps, unresolved questions,
-  constraints, and next action can be compacted into a checkpoint with source
-  pointers.
-- **Ephemeral detail:** exploratory prose, redundant tool output, and superseded
-  drafts may be dropped once their useful result is represented elsewhere.
-
-Every compacted checkpoint records its input range, policy version, content
-hash, source pointers, unresolved uncertainty, and actions already performed.
-Later calls can retrieve the original evidence when a decision depends on
-detail the summary omitted. @sec-memory-systems uses the same separation:
-durable storage holds the authoritative record, and the window holds a working
-set.
+ This chapter's checkpoint is not the replay checkpoint of @sec-the-harness. It is a structured note that lists the constraints in force, the actions already performed, the open requests, and the unresolved doubts, and holds a pointer to the journal entry of every turn it covers.
 
 ```{figure}
 //| figure: context-compaction
@@ -277,174 +123,43 @@ set.
 //| fig-cap: "One scripted coding task, run as model calls 0 to 25 under a context window $W$ with an output reserve $R$. Top: the input $T(X)$ of each call in reading order, colored by kind; the faded part is the prefix reused from a provider prompt cache, the rest is prefilled at that call, and the rising line is the durable event log, which keeps every turn. Compaction fires before a call when $T(X)+R$ would exceed $\theta W$ (dashed vertical lines). Every policy keeps the instructions, the tool definitions, the request, and up to the last three turns; it drops the older turns, or replaces them with a prose summary that keeps completed actions and open requests but loses exact values and negated constraints, or with a checkpoint that also keeps constraints and points back to the event log. Middle: four facts, from the call that states each one to the call that needs it. Bottom: what the model reads at the current call. The session, its token counts, and the retention rules are illustrative."
 ```
 
-Compression quality is task-dependent. RECOMP trained extractive compressors,
-which select sentences from the retrieved documents, and abstractive
-compressors, which write a new summary, against downstream retrieval-augmented
-tasks, and also learned when augmentation should be omitted [@xu2024recomp].
-That is stronger evidence than assuming a generic summary preserves whatever
-the next step will need. Evaluate compaction on delayed questions, commitments, negations,
-multi-step dependencies, and recovery after failure. For irreversible actions,
-reconcile against the external system rather than trusting a prose summary.
+The figure's retention rules are assumptions, so it shows what each loss costs, not how often it happens. In the agent's run, a summary turns "do not touch the CI configuration" into "the reviewer gave guidance on the fix".
 
-## Tool catalogs, calls, and results
+ A summary that silently picks one of two conflicting claims also turns doubt into false certainty. The checkpoint keeps the negation and the doubt, and its pointers let a later call fetch an exact value again, such as the expected total, at the price of the tokens it re-reads. 
 
-A tool protocol determines how capabilities are described and invoked. Which
-capabilities a model should see, whether a call is authorized, and how much of
-a result belongs in the next context are decisions the application makes
-around the protocol.
+Every policy also pays in the cache. Compaction rewrites everything after the pinned items, so the next call prefills the kept turns again at full price, as the faded part of the figure's top panel shows.
 
-The Model Context Protocol (MCP) standardizes a client-host-server exchange for
-resources, prompts, and tools. In its architecture, the host coordinates
-clients, permissions, consent, and context aggregation; each client maintains a
-separate connection to a server [@mcp2025spec]. This removes bespoke message
-formats at an integration boundary, but it does not collapse all trust domains
-into one safe hub. Server identity, capability negotiation, authorization,
-schema versioning, result validation, and isolation still belong to the host
-and surrounding runtime.
+Lighter forms exist. Clearing old tool results, so that only a placeholder stays, is one of the safest compactions Anthropic describes [@anthropic2025context], and @sec-the-harness gives the evidence on masking against summarizing. The agent can also write notes to a file and read them back, which Anthropic calls structured note-taking [@anthropic2025context]. A note fails the way a summary does, one step earlier, when the agent leaves out what mattered.
 
-A valid schema is not permission. Before execution, reauthorize the action,
-destination, and sensitive arguments against current policy. When a result
-returns, link it to the originating call ID, validate its error state, media
-type, size, and declared output schema, and retain the server and schema
-revision. Treat annotations supplied by a remote server as hints until local
-policy says otherwise.
+RECOMP trained extractive compressors, which select sentences from retrieved documents, and abstractive ones, which write a new summary, against the downstream task, and it also learned when to leave the augmentation out [@xu2024recomp]. It tested retrieved documents, not an agent's own history, but it shows that compression can be trained for the task rather than assumed.
 
-Tool catalogs also consume tokens. Load the small, common set directly; expose
-larger catalogs through deterministic discovery; and fetch a full schema only
-when the task may need it. The discovery mechanism needs recall tests of its
-own. Hiding a necessary tool saves tokens and makes the task impossible, while
-showing many near-duplicate tools raises selection errors. Similarly, filter
-large results in code when the operation is deterministic, but keep the raw
-result and transformation trace outside the window so the filtered view can be
-audited.
+A test for compaction must be able to see the loss. Plant the negation in a turn that compaction will drop, make a later step the kind that would break it, and check over many runs that the agent never edits `.github/workflows`, since a sampling model can obey once by luck. Run it first with the checkpoint off, to confirm it can fail. Also revoke a source after compaction and see whether the summary still repeats its text. For an action that cannot be undone, reconcile with the outside system instead of trusting prose, as in the push check of @sec-the-harness.
 
-## Build one model call
+## What was in the call?
 
-A context assembler can now be stated as an algorithm rather than a prompt
-template:
+The journal records what happened, not what the model was shown. Suppose the next edit touches the CI configuration anyway. Four causes look alike: the budget excluded the constraint, compaction dropped it, serialization garbled it, or the model had it and ignored it. For evidence that is retrieved, two more join them: retrieval missed it, or authorization filtered it. Without a record they are all "the model forgot".
 
-```text
-Inputs:
-  request q, caller identity a, durable state D, ContextSpec V
+So each call writes a manifest beside its journal entry: a hash of the specification that fixed the model, tokenizer, template, and policies, the ordered item IDs with content hashes, a hash and token count of the rendered request, and for each candidate left out or transformed, the reason. Content stays under its source's retention and access rules. With it a person can tell whether retrieval, authorization, the budget, or compaction removed an item, and a call can be re-rendered from the item contents to check serialization. Whether the model ignored an item is settled by rerunning with it moved or removed.
 
-1. Resolve V to one model, tokenizer, chat template, and policy bundle.
-2. Build mandatory items F from authorized instructions and the active request.
-3. Collect candidate items C from history, memory, retrieval, and tool discovery.
-4. Reject items outside a's tenant or access policy; preserve provenance on the rest.
-5. Remove exact duplicates, mark conflicts and superseded versions, and expand
-   required dependencies.
-6. Select S from C under the category budgets; record why every item was kept,
-   transformed, or omitted.
-7. Order S with policy pi, serialize X = serialize(F, pi(S)), and count X with
-   V's tokenizer and chat template.
-8. If X violates an input or output-reserve constraint, rebuild under the next
-   explicit reduction policy; never silently truncate mandatory content.
-9. Reauthorize any proposed tool action at execution time; link each validated
-   result to its call before assembling the next model request.
-10. Emit X and a ContextManifest containing V's hash, ordered item IDs and hashes,
-   token counts, transformations, omissions, and source pointers.
-```
+## How to tell whether a context policy helped
 
-Here $q$ is the current task request, $a$ is the authenticated caller, $D$ is
-the durable application state, and $V$ is the selected `ContextSpec` version.
-$F$, $C$, $S$, $\pi$, and $X$ have the meanings defined in the budget
-formulation above. A `ContextManifest` is metadata for replay and diagnosis; sensitive raw
-content remains subject to its source retention and access policy.
+Freeze the model, tokenizer, template, tool catalog, and tasks, and change only the policy. Compare against the production policy, a baseline that adds no context, one that adds everything, and where possible an oracle that holds only the necessary items. A shorter context that drops decisive evidence is worse, and so is a longer one that adds cost and distractors for no gain.
 
-```{dot}
-//| label: fig-ce-pipeline
-//| fig-cap: "A context assembler produces both a bounded model input and a replayable manifest. Authorization precedes selection; durable state remains outside the model call."
-digraph {
-  bgcolor="transparent";
-  rankdir=TB;
-  nodesep=0.20;
-  ranksep=0.28;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [color="#6b7280", arrowsize=0.65];
-
-  state [label="durable state\n+ caller policy", shape=cylinder];
-  candidates [label="authorized candidates\nwith provenance"];
-  select [label="dedupe, resolve,\nselect, order"];
-  render [label="serialize and\ncount exact tokens"];
-  input [label="bounded model input"];
-  manifest [label="context manifest"];
-
-  state -> candidates -> select -> render -> input;
-  select -> manifest;
-  render -> manifest;
-}
-```
-
-The manifest makes absence observable. When a response lacks a fact, an
-operator can distinguish retrieval failure, authorization filtering, budget
-exclusion, compaction loss, serialization error, and model non-use. Without
-that record, all six failures look like “the model forgot.”
-
-## Evaluate the assembler
-
-Freeze the model revision, tokenizer and chat template, context spec, corpus
-and permission snapshot, tool catalog, and evaluation cases. Compare against
-the current production policy, a no-added-context baseline, a full-context
-baseline, and, where possible, an oracle containing only the necessary
-authorized items. Then test four areas separately:
-
-- **Selection and use:** task success, evidence recall after packing, supported
-  claims, instruction adherence, and abstention when required evidence is
-  absent.
-- **Robustness:** permute relevant-item position; add duplicates, plausible
-  distractors, stale versions, conflicting sources, long tool results, and
-  demonstrations with different labels or order.
-- **Continuity and security:** compact at different turns; resume from the
-  checkpoint; revoke access; delete a source; inject instructions into
-  retrieved pages and tool output; and verify that already completed actions
-  are not repeated.
-- **Operations:** serialized input and reserved output tokens, prefill and
-  generation latency, cache reuse, retrieval and tool calls, context rebuilds,
-  cost, and manifest coverage.
-
-Use paired cases so only the context policy changes, and report uncertainty
-over tasks, the worst relevant position, and the mean rather than one average
-from unrelated workloads. Inspect material slices such as language, request
-length, tool family, permission cohort, and conversation age. Judge a change in
-context length by its effect on the task: a shorter context that drops decisive
-evidence is worse, and so is a longer one that adds latency and distractors
-without improving the task. Synthetic retrieval probes are useful diagnostics
-but do not establish long-context capability by themselves; HELMET combines recall,
-retrieval-augmented generation, many-shot learning, question answering, and
-summarization to expose different failure modes [@yen2025helmet].
+Report the worst position as well as the mean. A needle probe hides one fact in filler text and asks for it back, and it is only a diagnostic. HELMET spans several kinds of task, so that a model strong on needles can still be seen failing elsewhere [@yen2025helmet].
 
 ::: {.callout-important}
 ## What's contested
 
-There is no settled universal policy for selecting, compressing, or ordering
-context. Larger trained windows can reduce the need for retrieval on some
-tasks, while selective retrieval remains cheaper or more accurate on others.
-Position effects documented for one model family can weaken or change after
-training. Extractive compression preserves wording but may miss cross-document
-synthesis; abstractive compression can combine evidence but may invent or erase
-qualifiers. Even instruction/data separation spans a spectrum from formatting
-conventions to models trained for distinct channels. These choices are
-competing hypotheses to test on the deployed system.
+One position holds that a long window lets a harness skip the choosing. The models Liu et al. tested had windows from 4,000 to 100,000 tokens [@liu2023lost]. Against that, models do worse as the input grows even when they can find every relevant passage [@du2025context], and RULER found that of the models claiming 32K tokens or more, only about half kept satisfactory performance at 32K [@hsieh2024ruler]. Yet a direct comparison found that sufficiently resourced long-context models beat retrieval on average on its datasets, while retrieval was much cheaper [@li2024raglong]. Neither result says which wins on a given workload.
+
+ The same split runs through compression: extractive compression keeps wording and may miss synthesis across documents, and abstractive compression can combine evidence and invent or erase qualifiers. These are competing hypotheses to test on the deployed system.
 :::
 
 ::: {.callout-tip}
 ## Lower-layer constraint
 
-Every selected input token must be processed during prefill and represented in
-the attention state used during generation. With a key-value cache, earlier
-keys and values are reused rather than recomputed, but each generated token
-still attends over the active cached sequence. Context length therefore affects
-prefill work, cache memory, decode cost, batching, and admission control. The
-serving mechanics in @sec-serving-problem and @sec-memory-scheduling turn a
-context policy into a latency and capacity policy. Provider prompt caches can
-reuse work for an exact stable prefix, but cached tokens still occupy the
-window; cache reuse is an optimization, not durable memory.
+Every token of the request is prefilled and held in the key-value cache, and each generated token attends over all of it. In an 8B model of the Llama 3.1 shape that costs 128 KiB per token (@sec-serving-problem), so each 9,000-token suite log holds about 1.2 GB of cache per sequence that includes it. Context length thus decides prefill time, memory, and how many runs a device serves at once, which @sec-memory-scheduling turns into capacity. A prompt cache avoids recomputing an exact stable prefix, but the cached tokens still fill the window. Cache reuse is an optimization, not memory.
 :::
-
-In context engineering, the retrieval, memory, tools, and agent state of the
-preceding chapters become one bounded, authorized input with a replayable
-manifest. The next part begins with @sec-benchmarks and asks what evidence is
-strong enough to show that this machinery works beyond a hand-picked example.
 
 ## Further reading
 
