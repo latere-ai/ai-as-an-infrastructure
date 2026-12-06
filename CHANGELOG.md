@@ -23,6 +23,11 @@ committed: the commit log already holds that.
 - **The reader changelog's entry for this week is a third of its length.**
   It lists the rewritten chapters by the case they share and gives each
   correction in a few sentences, where it had retold every chapter.
+- **Thirty-six rewritten chapters are tightened.** Long paragraphs are
+  split: paragraphs over 150 words went from 57 to 1. Sentences that
+  repeated a figure caption, a table, or an earlier section are cut, and in
+  some places where two chapters explained the same thing, one now points
+  to the other.
 
 ### Fixed
 
@@ -34,6 +39,8 @@ committed: the commit log already holds that.
   also said the Transformers documentation advises reviewing custom code
   and pinning a full commit hash. The page advises care and loading from a
   specific revision.
+- **The agent in *Agent Architectures* has six tools throughout.** One
+  sentence still said five.
 - **One number in Eliciting Reasoning is recomputed.** Sixty-five
   independent chains that are each right 55 percent of the time vote the
   right answer in 79 percent of the time. The chapter said 80.
