@@ -10,6 +10,51 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Ten more chapters are rewritten** in English and Chinese, each around
+  one running case. For the help desk: *Wiring the Application Stack*,
+  *The Tooling Ecosystem*, and *Model Judges and Preference Rankings*. For
+  the agent that fixes a flaky test: *Multi-Agent Systems*. For Llama 3:
+  *Orchestration and Data Infrastructure*. Two continue an earlier
+  chapter's case: *Reasoning Data and Distillation* keeps the team that
+  trains a 7B model in *Training Models to Reason*, and *Inference-Time
+  Scaling* the quoting assistant of *Eliciting Reasoning*. With a case of
+  their own: *The Capability Horizon and Its Measurement*, *Beyond Text*,
+  and *Confidential Inference*.
+- **The ten were tightened and cut for repeats before release.** Where one
+  of them explained what another chapter explains, it gives the idea in
+  one clause and points there. Six chapters released earlier now point to
+  the new ones: *The Machine That Breaks at Scale*, *Verifiers and Process
+  Supervision*, *Training Models to Reason*, *Where Learning Hits Limits*,
+  *Serving, Gateways, and Compute*, and *The Model as an Artifact*.
+- **Dated notes were checked again on 6 December 2026** in *The Capability
+  Horizon and Its Measurement* and *Inference-Time Scaling*. ARC Prize
+  2026 has finished, and the chapter names the entry that won its Kaggle
+  competition. Z.ai's documentation now gives a Model API for GLM-5.4. On
+  the References page, five links that had moved point to the current
+  pages, and the entry for Google's Private AI Compute brief gives the
+  title and summary of its September 2026 version.
+
+### Fixed
+
+- ***The Capability Horizon and Its Measurement* had five statements
+  wrong or out of date.** On the ARC-AGI-3 leaderboard, GPT-6.2 Astra's run cost USD
+  29.5K, not 24.2K, and GPT-6.2 Sol's USD 6.6K, not 5.5K. On ARC-AGI-2,
+  GPT-6 Astra's 95.0 percent ranks above the Gemini 4 Carbon score the
+  chapter put second. METR's TH2 suite has several score thresholds on
+  many of its tasks, not on each. And METR revised its note on OpenAI's
+  pretraining loss on 30 November 2026: the loss has fallen several times
+  as fast since early 2026, roughly 4 to 10 depending on the fit, where
+  the chapter had about seven.
+- ***Inference-Time Scaling* misstated three sources.** It said OverThink
+  reported slowdowns of up to 18 times on FreshQA. The current version of
+  the paper reports 13 times the reasoning tokens on FreshQA and 46 times
+  on SQuAD. It said OpenAI's effort values run from `none` to `max`, where
+  the values offered depend on the model. And it gave GPT-6 Astra's cost
+  per task as about 40 percent of Claude Fable 5.1's, where the two prices
+  it cites, USD 3.26 and USD 7.63, give 43 percent.
+
 ## v0.11.8 - 2026-12-06
 
 ### Changed
