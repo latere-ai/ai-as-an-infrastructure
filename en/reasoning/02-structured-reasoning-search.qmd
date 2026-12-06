@@ -1,19 +1,8 @@
 # Structured Reasoning as Search {#sec-structured-reasoning-search}
 
-A language model still generates one token after another. Search adds an outer
-controller that decides which model call to make next, which partial result to retain,
-and when to stop. A chain retains one continuation. A beam retains several at the same
-depth. A tree can revisit alternatives, while a graph can also reuse or combine earlier
-work. The model still generates tokens in every case; the search procedure allocates
-model calls around those generations.
+@sec-eliciting-reasoning ended with a quoting assistant whose chains shared one slip. The order is 2,010 bolts, three fifths shipping now, in boxes of 40, and the model's working has four steps: the bolts shipping now (1,206), the boxes they fill (30.15), the whole boxes to send (31, because a partly full box still ships), and the price. Voting over complete chains kept the slip at step three, because every chain is finished before anything looks at it. A different program around the same model could look earlier. It could ask for a few candidates for the next step only, judge them, keep the promising ones, and extend those. That program is a search, and this chapter is about how it spends its model calls.
 
-This chapter isolates inference-time control. The proposal model, the language model
-that generates candidate steps, keeps its weights fixed during a request. Other parts of
-the system may still have been trained separately: a partial-state scorer, a value model
-that predicts the eventual outcome from an unfinished state, or an outcome model that
-scores finished answers. Keeping the boundary between inference-time control and
-components trained for the search explicit prevents a prompted tree and a trained
-AlphaZero-like system from being treated as the same method.
+The weights stay fixed during the request. What the search adds is an outer controller that decides which call to make next, which partial result to keep, and when to stop. The model that proposes candidate steps is the proposal model. Other parts may have been trained separately, such as a value model that predicts how an unfinished state will turn out. Whether they exist decides whether a design prompts a frozen model or is closer to AlphaZero, which trains networks to score game positions and uses them to steer tree search, so the chapter says which it means each time.
 
 ![Four structures for allocating generation. A chain retains one continuation, tree
 search keeps alternative descendants, a thought graph can combine prior units, and
@@ -21,107 +10,35 @@ value guidance changes which state is expanded next. In the value-guided row, ba
 state, and the low-scored last state is not expanded. These are controller
 choices, not a progression in model capability.](/figures/structured-reasoning-search-1.svg){#fig-structured-reasoning-search-1}
 
-## A search problem needs an interface
+## What a search over a quote needs
 
-Treating intermediate text as “thoughts” to search over requires a task-specific
-interface that fixes each of the following decisions for the controller:
+A controller needs four things defined for the quote. A **state** is whatever must be known to continue: after step two it is "1,206 bolts, 30.15 boxes", and the wording that produced those numbers does not matter. An expansion function proposes the successors of a state, here by asking the model for three candidates for the next step. Step three might yield "30 boxes", "31 boxes", and "charge for 30.15 boxes". A partial-state evaluator ranks unfinished states, and a terminal test says a state is finished, here that it holds a price. A **search node** is the controller's bookkeeping for a state: a parent pointer, a score, a visit count. Two nodes can hold one state.
 
-| Component | Required decision | Example |
-|---|---|---|
-| State representation | What information must be sufficient for future decisions? | Full prompt and trace, symbolic board, program plus test results |
-| Expansion function | How are legal or plausible successors proposed? | Sample $k$ thought units, enumerate tool actions, apply a rewrite rule |
-| Frontier policy | Which unexpanded node receives work next? | Breadth-first, depth-first, beam, best-first, Monte Carlo tree search |
-| Partial-state evaluator | How are unfinished states compared? | Prompted confidence, learned value, admissible heuristic, partial checker |
-| Terminal test | What makes a state finished? | Answer delimiter, completed proof, exhausted action plan |
-| Final selector | Which finished candidate is returned? | Exact checker then utility, learned score, human review, abstention |
-| Stopping rule | When must expansion end? | Verified success, node cap, token cap, wall-clock deadline |
-
-A **state** is the task information used to predict valid continuations and outcomes. A
-**search node** is bookkeeping: it can also hold a parent pointer, incoming action,
-depth, path cost, score, and visit count. Different nodes may represent the same state.
-Merging duplicate work, discussed with graphs below, depends on this distinction.
-
-Let $x$ be the request, $s_0$ its initial state, $a$ a thought-sized action, and
-$T(s,a)$ the successor state. The proposal distribution
-$\pi_\theta(a\mid s)$ supplies possible actions from model parameters $\theta$; it does
-not choose which search node to expand. The frontier policy makes that choice.
-
-Suppose $\mathcal{T}_B(x)$ is the collection of terminal states evaluated before budget
-$B$ is exhausted. An oracle objective would be
-
-$$
-s^\star \in \arg\max_{s\in\mathcal{T}_B(x)} q(s),
-$$
-
-where $q(s)$ is the unknown task quality of terminal state $s$, and $s^\star$ is a
-best evaluated state under that quality. Writing the objective does not make the oracle
-objective executable. A deployed controller instead has whatever evidence the task
-exposes. With an observable terminal checker $G(s)\in\{0,1\}$ and an optional utility
-$U(s)$, it can select
-
-$$
-\widehat s \in
-\arg\max_{s\in\mathcal{T}_B(x):G(s)=1} U(s).
-$$
-
-Here $G(s)=1$ means that $s$ satisfies the checker's encoded acceptance condition,
-$U(s)$ ranks accepted states, and $\widehat s$ is the returned state. If no exact
-checker exists, the final selector may use a learned or prompted estimate, a vote, or
-human review. Those are weaker observations of quality, not replacements for $q$.
-Answer voting is also a property of the candidate collection, not a verifier applied to
-one terminal state.
+The fifth choice is the frontier policy, which picks the unexpanded node that gets the next model call. The algorithms below differ mainly in that rule.
 
 ## Branching consumes the budget quickly
 
-If every nonterminal state produces $b$ children and search reaches maximum depth $D$,
-a full tree contains
+Suppose each nonterminal state has $b$ children and the search reaches depth $D$. The full tree then has
 
 $$
-N_{\text{full}}
-= \sum_{d=0}^{D} b^d
-=
-\begin{cases}
-D+1, & b=1,\\
-\dfrac{b^{D+1}-1}{b-1}, & b\ne 1.
-\end{cases}
+N_{\text{full}} = \sum_{d=0}^{D} b^d = \frac{b^{D+1}-1}{b-1} \quad (b \ne 1)
 $$
 
-Here $b$ is the effective branching factor after proposal filtering, $D$ is the maximum
-depth, $d$ indexes a depth, and $N_{\text{full}}$ counts the root and all generated
-nodes. At $b=4$ and $D=8$, the total is 87,381 nodes. The relevant $b$ is the number of
-thought units or actions the expansion function admits at each node, not the model's
-vocabulary size.
+nodes, counting the root, where $d$ indexes a depth. The relevant $b$ is the number of candidates the expansion function admits at a node, not the model's vocabulary. For the four-step quote with three candidates per step, the tree has 121 nodes, which is cheap. Now suppose a longer quote, a mixed order with eight dependent steps and four candidates at each. The full tree has 87,381 nodes.
 
-A beam of width $w$ limits retained states, not necessarily proposals. Under the
-simplifying assumptions that every retained state produces exactly $b$ distinct
-children and no state terminates early, the generated-node count for $D\ge 1$ is at
-most
+A beam of width $w$ keeps only the $w$ best states at each depth. If every kept state has exactly $b$ children and none finishes early, the generated nodes for $D \ge 1$ number at most
 
 $$
-N_{\text{beam}} \le 1+b+(D-1)wb.
+N_{\text{beam}} \le 1 + b + (D-1)\,w\,b.
 $$
 
-The first expansion produces $b$ nodes; each later layer expands at most the beam width
-$w$. This linear bound is the reason beam search is practical. It does not guarantee
-that a valid path remains in the beam. A small $w$ controls work by making pruning
-irreversible.
+Nodes count generated candidates, so one expansion call produces $b$ of them, and scorer and checker calls come on top.
 
-Token counts alone also omit scoring and checking costs. A fuller total-work account is
+The first layer makes $b$ nodes and each later layer expands at most $w$ states. For $b=4$, $D=8$, and $w=5$ the bound is 145 nodes, against 87,381. That linear growth is why beam search is the practical choice.
 
-$$
-W_B
-= \sum_{(s,a)\in E_B} c_{\text{gen}}(s,a)
-+ \sum_{s\in Q_B} c_{\text{score}}(s)
-+ \sum_{s\in C_B} c_{\text{check}}(s).
-$$
+The price is that a state which leaves the beam is never generated again, so a small $w$ saves work by making every pruning decision final.
 
-In this expression, $E_B$ is the set of generated state-action expansions, $Q_B$ is
-the set of scored states, and $C_B$ is the set of checked terminal states within budget
-$B$. The three $c$ terms are their measured costs. Generation cost depends on prefix
-length, output length, cache reuse, and batching. A prompted evaluator can cost another
-model generation, while an executable check may be cheap per call but expensive to
-engineer. Parallel calls can reduce wall time when capacity exists; they do not reduce
-$W_B$.
+The figure counts exactly and gets 141, because the beam holds only 4 states at depth 1.
 
 ```{figure}
 //| figure: search-budget
@@ -133,11 +50,11 @@ width: 5
 budget: 1000
 ```
 
+Counting nodes also overstates the cost of a tree whose branches share a beginning. All three candidates for step three sit under the same first two steps, so they begin with the same tokens. A server with prefix caching (@sec-memory-scheduling) computes the shared beginning once, and a new branch pays for its own tokens. SGLang's RadixAttention stores cached prefixes in a radix tree, a shape that matches a search tree [@zheng2024sglang]. The saving holds only while prompts really share a prefix, so an evaluator prompt that restates the state in a new format starts from nothing.
+
 ## Frontier policies make different sacrifices
 
-“Tree search” names a data structure that many algorithms share. The frontier rule
-distinguishes one algorithm from another and determines what gets explored and what can
-be lost.
+"Tree search" names a data structure that many algorithms share.
 
 | Policy | Next node | Main advantage | Important limitation |
 |---|---|---|---|
@@ -148,13 +65,9 @@ be lost.
 | Best-first | Highest-priority node across depths | Can focus work wherever a comparable heuristic points | Scores across depths must mean the same thing; a bad heuristic can starve alternatives |
 | Monte Carlo tree search | A node selected from visit counts and estimated returns | Balances repeated exploration and exploitation | Needs meaningful rollouts or leaf values and repeated backup |
 
-Breadth-first and depth-first search order the frontier by depth alone. Beam and
-best-first search need a partial-state score, whether a learned value, a prompted
-confidence, or a hand-written heuristic. Monte Carlo tree search (MCTS) repeats
-selection, expansion, leaf evaluation or simulation, and backup. A simulation, or
-rollout, continues from a leaf to a terminal state to estimate its return; backup
-propagates that estimate to every node on the path. A common selection form from UCT
-(upper confidence bounds applied to trees) is [@kocsis2006uct]
+Breadth-first and depth-first search order the frontier by depth alone. Beam and best-first search need a partial-state score, whether a learned value, a prompted confidence, or a hand-written heuristic. Monte Carlo tree search (MCTS) repeats four steps: select a path from the root, expand a node, evaluate a leaf, and back the result up the path. A simulation, or rollout, continues from the leaf to a terminal state to estimate its return, and backup adds that estimate to every node on the path.
+
+The selection rule most often used comes from UCT, upper confidence bounds applied to trees, which Kocsis and Szepesvári introduced in 2006 for planning with sampled outcomes [@kocsis2006uct]:
 
 $$
 a_{\text{UCT}}
@@ -165,34 +78,17 @@ Q(s,a)
 \right].
 $$
 
-Here $\mathcal{A}(s)$ is the set of currently available actions, $Q(s,a)$ is the
-backed-up mean return for action $a$, $N(s)$ is the visit count of state $s$,
-$N(s,a)$ is the action visit count, and $c>0$ controls the exploration bonus, the
-square-root term that grows for rarely visited actions. An implementation must also
-force or otherwise handle unvisited actions. AlphaZero-style PUCT adds a proposal-policy
-prior; it is not best-first search under another name.
+Here $\mathcal{A}(s)$ is the set of available actions at state $s$, $Q(s,a)$ is the mean return backed up for action $a$, $N(s)$ counts visits to $s$, $N(s,a)$ counts visits to that action, and $c>0$ sets the exploration bonus, the square-root term that grows for actions rarely tried. An implementation must also handle actions never tried. AlphaZero-style PUCT is UCT with a prior for each action taken from a trained policy network. For the quote, a rollout lets the model finish the working from "31 boxes", and backup raises the score of every step on that path if a code check accepts the finished price.
 
-Classical guarantees depend on assumptions that language-model controllers often
-break. Breadth-first completeness assumes finite branching and a solution at finite
-depth. Optimal graph search needs correct transitions, a correct goal test, and
-appropriate cost or heuristic conditions. Sampled actions, finite budgets, learned
-scores, and beam pruning remove those guarantees. The algorithmic name alone does not
-restore them.
+The classical guarantees need correct transitions, a correct goal test, and a heuristic that never overestimates. Sampled candidates, finite budgets, learned scores, and beam pruning remove those conditions, and the name does not restore them.
 
 ## A pruned branch cannot recover later
 
-The runnable cell below runs both kinds of controller on one seeded tree with
-branching 3 and depth 4 and a misleading partial-state heuristic. Every state under
-root child 1 scores 0.5 above its true value, the share of solution leaves beneath it,
-and the three verified solutions sit under root child 3, which the heuristic ranks last
-at the root. Beam search follows the heuristic: widths 1 and 3 both return a leaf under
-child 1. The cell then runs 300 iterations of UCT with the selection rule above, using
-the heuristic only as a prior worth two visits in $Q(s,a)$ and backing up random
-rollouts to a leaf, and asserts that the most visited path ends at a solution. The
-animation shows the root's visits leaving the trap as its rollouts keep returning zero.
-Set `c = 0` and root child 2 receives no visits at all: the search still escapes this
-trap because child 3's prior outranks child 2's, but a solution under child 2 would
-never be found.
+The cell below runs both kinds of controller on one seeded tree with branching 3 and depth 4, the shape of the four-step quote with three candidates per step. It gives the controllers a misleading partial-state heuristic. The branches are generic, but the trap has the quote's shape: a branch that a scorer sharing the model's slip rates highly and that holds no solution. Every state under it scores 0.5 above its true value, the share of solution leaves beneath it. The three verified solutions sit under root child 3, which the heuristic ranks below child 1.
+
+Beam search follows the heuristic, and widths 1 and 3 both return a leaf under child 1. The cell then runs 300 iterations of UCT with the rule above, using the heuristic only as a prior worth two visits in $Q(s,a)$ and backing up random rollouts, and asserts that the most visited path ends at a solution. The animation shows the root's visits leaving the trap as its rollouts keep returning zero.
+
+Set `c = 0` and root child 2 receives no visits at all, so a solution hidden under it would never be found, because only the exploration term sends visits there. Here the search still escapes the trap because child 3's prior outranks child 2's.
 
 :::: {.runnable}
 ```python
@@ -275,171 +171,65 @@ print(f"beam width 1 returns leaf {beam(1)} (no solution); width 3 returns {beam
 ```
 ::::
 
-Beam pruning is irreversible: once a state leaves the beam, no later step of the
-search generates it again. UCT keeps every expanded state eligible and lets returns
-overrule the heuristic, at a price: each of its 300 iterations descends to a leaf, up
-to 1,200 generated states against the 12 of width 1. A wider beam raises candidate
-coverage, but it also raises work. It helps only if the expansion
-function proposes the useful branch and the partial-state evaluator keeps it in the
-beam.
+UCT keeps every expanded state eligible and lets returns overrule the heuristic. The price is work, since each of its 300 iterations descends to a leaf, up to 1,200 generated states against the 12 of width 1. A wider beam raises coverage and work together, and it helps only if the expansion function proposes the useful branch and the evaluator keeps it inside the beam.
 
-## Graphs mean two different things here
+## Two meanings of a graph
 
-A state-space graph and a thought workflow solve different problems.
+Two paths can reach the same state. Suppose one path multiplies 2,010 by three fifths and then divides by 40, and another divides 2,010 by 40 first and then takes three fifths. Both arrive at 30.15 boxes. In graph search this is a **transposition**, and a table of states already generated, a reached table, lets the controller expand that state once. It needs a canonical state key that keeps everything relevant to what happens next, here the number of boxes and not the sentence that produced it.
 
-In graph search, a **transposition** occurs when different paths reach the same task
-state. A reached table, which records every state already generated, can then avoid
-expanding that state twice. This requires a canonical state key that preserves
-everything relevant to future actions and outcomes.
-The same text can refer to a different hidden state when tool versions, files, database
-contents, permissions, or prior side effects differ. Conversely, two differently worded
-traces may encode the same symbolic state. Merging by surface text alone is therefore
-unsafe. Cyclic state spaces also require cycle detection, a closed set of states already
-expanded, or explicit reopening rules.
+Merging by surface text is unsafe in both directions. The same text can stand for a different hidden state when tool versions, files, database contents, permissions, or earlier side effects differ. Two differently worded traces can encode the same state. A space with cycles also needs a closed set of states already expanded.
 
-Graph of Thoughts (GoT) uses “graph” in a broader dataflow sense. Its vertices are
-thought units, while edges can encode generation, aggregation, refinement, or feedback
-[@besta2023graph]. A later operation may consume two earlier results without claiming
-that they are equivalent states. The published system used human-designed operation
-graphs, task-specific prompts, parsers, and scorers. On four tasks chosen to support
-these transformations, including a sorting benchmark, set intersection, keyword
-counting, and document merging, tailored GoT schedules outperformed the adapted
-baselines reported in the paper. That evidence supports programmable composition on
-those tasks. It does not demonstrate automatic semantic merging or a general-purpose
-graph-search algorithm.
+Graph of Thoughts (GoT) uses "graph" in a broader dataflow sense. Its vertices are thoughts, each one step-sized piece of text, and its edges can encode generation, aggregation, refinement, or feedback [@besta2023graph]. For the quote, a final operation could combine a bolt count and a box count into a price, without claiming the two inputs are the same state. The system used human-designed operation graphs, task-specific prompts, and scorers, and on four tasks chosen to suit them, including sorting and document merging, tailored schedules beat the paper's adapted baselines. That supports programmable composition on those tasks. It does not show automatic semantic merging or a general graph-search algorithm.
 
 ## Value guidance depends on partial evidence
 
-For a rollout policy $\rho$, the rule used to continue from a state until it terminates,
-the ideal state value is
+Pruning and ranking rely on a score for unfinished states. The ideal score is the expected final return from that state. A prompted confidence, a score of one intermediate step, and an estimate of the remaining cost are not automatically estimates of that quantity, and their scales can drift with depth. Suppose the controller sees
 
 $$
-v^\rho(s)=\mathbb{E}[R(s_T)\mid s,\rho],
+\widehat v(s) = v^*(s) + \varepsilon(s),
 $$
 
-where $s$ is the current state, $s_T$ is the terminal state reached by continuing under
-$\rho$, $R(s_T)$ is its terminal return, and the expectation averages over stochastic
-proposals or environment outcomes. A prompted confidence score, a local process score
-that judges one intermediate step, and an estimate of remaining path cost are not
-automatically estimates of this same quantity. Their scales can also drift with depth.
+where $v^*(s)$ is the true value of state $s$, $\widehat v(s)$ is the score the evaluator reports, and $\varepsilon(s)$ is its error. Search takes the states with the highest reported score, so it also takes the unusually positive errors, and more of them the more states it compares, the effect @sec-rlhf explains for reward models [@gao2023overoptimization]. A scorer calibrated on ordinary traces also meets inputs unlike its calibration data, prefixes that only deep search produces. The opposite error is false pruning, where one underestimated state is removed before its delayed payoff shows.
 
-Let a controller observe
+For the quote, suppose the same model scores its own step three. If it shares the slip, it rates "30 boxes" as sound. A few lines of code that round up and compare would score step three exactly, and they let bad branches die at step three instead of after every chain is finished.
 
-$$
-\widehat v(s)=v^*(s)+\varepsilon(s),
-$$
+```{figure}
+//| figure: tree-search
+//| label: fig-eliciting-reasoning-tree-of-thoughts
+//| fig-cap: "Beam and best-first search on one seeded tree, guided by a noisy value estimate $\hat v = v^* + \varepsilon$ with error $\varepsilon = \sigma z$. Green paths lead to the solution leaves, which the search cannot see; filled nodes were expanded or, in the bottom row, generated and scored, and dashed ones were pruned. Below the tree, the latest decision ranks its candidates by $\hat v$ against their true value $v^*$. The chart repeats the search on 400 seeded trees at every budget; the gap between its curves is the share of trees where a solution was generated but a higher-scored mistake was returned. The tree, values, and errors are illustrative."
+policy: beam
+budget: 19
+noise: 0.4
+choice: score
+```
 
-where $v^*(s)$ is the true continuation value for the controller's objective,
-$\widehat v(s)$ is its observed score, and $\varepsilon(s)$ is evaluator error. Search
-selects states with the highest observed score, so it also selects unusually positive
-errors. This selection bias grows as the controller compares more states or optimizes
-the same scorer more aggressively [@gao2023overoptimization]. A scorer calibrated on
-ordinary traces may also face out-of-distribution inputs, prefixes unlike those it was
-calibrated on, once deeper search creates them. False pruning is the opposite error: one
-underestimated state is removed before its delayed payoff becomes visible.
+Self-evaluation-guided stochastic beam search used one model under two prompts, one for generating and one for scoring each step, and combined step confidence with the model's own likelihood [@xie2023selfeval]. It improved the reported arithmetic settings, but matched-budget results were not uniformly better on commonsense tasks.
 
-Prompted self-evaluation illustrates the dependency. Self-evaluation-guided stochastic
-beam search used the same language model under different generation and evaluation
-prompts, combining step confidence with model likelihood [@xie2023selfeval]. It improved
-the reported arithmetic settings, but matched-budget results were not uniformly better
-on commonsense tasks. The method is useful evidence that partial scoring can guide a beam, not evidence that the model
-supplies an exact verifier of its own work.
+## Where the idea came from and where it went
 
-## The published systems are not interchangeable
+GPT-f, in 2020, used a transformer to propose steps in a Metamath proof search [@polu2020generative]. A proof gives the search what the quote has to borrow, a checker that accepts or rejects each step.
 
-Several influential systems share a generator-evaluator loop, but their controllers and
-training assumptions differ.
+Tree of Thoughts, in 2023, brought the idea to prompted models. It used task-designed thought units, prompted proposals and self-evaluation, and breadth-first or depth-first traversal, and raised GPT-4's reported success on Game of 24 from 4 percent to 74 percent [@yao2023tree]. Game of 24 asks for 24 from four numbers using arithmetic, and its partial states are short equations that can be judged before the puzzle is complete.
 
-| System | What it adds | Scope of the evidence |
-|---|---|---|
-| Tree of Thoughts | Task-designed thought units, proposal prompts, state evaluation, and breadth-first or depth-first traversal | Reported gains on Game of 24, Creative Writing, and Mini Crosswords; prompts and evaluator calls were part of the method [@yao2023tree] |
-| Reasoning via Planning | An LM used for proposals and simulated transitions inside MCTS with task-specific rewards | Evaluated on selected planning, arithmetic, and logical-reasoning tasks; the LM “world model” can still predict a wrong transition [@hao2023rap] |
-| TS-LLM | AlphaZero-like search with trained policy, value, and outcome-reward components; an iterative variant also updates the policy | A boundary case between inference control and additional task-specific training, not frozen-model prompting alone [@feng2023alphazero] |
-| ReAct | One trajectory interleaving reasoning, actions, and observations | Grounds later steps in external observations, but ReAct is not itself a search algorithm unless another controller retains alternatives and revisits them [@yao2022react] |
+Reasoning via Planning ran MCTS with the model proposing actions and predicting transitions, so its "world model" can predict a wrong transition [@hao2023rap]. TS-LLM trained a policy, a value model, and an outcome-reward model in the AlphaZero style, which puts it across the boundary of the opening, because its guidance came from training [@feng2023alphazero].
 
-Tree of Thoughts does not establish that trees dominate repeated sampling on arbitrary
-tasks. Its Game of 24 gain is large, but the task exposes compact intermediate
-equations that can be judged before completion. GoT likewise selected tasks where
-aggregation and refinement were meaningful. TS-LLM shows what trained critics, its
-learned value and outcome-reward models, can add, but those critics cross the training
-boundary established at the start of this chapter.
+Trained reasoning models then moved much of the backtracking into one trace. OpenAI described o1 as learning to recognize mistakes and try another approach (a vendor claim) [@openai2024learning], and Stream of Search taught a model to write out its own search, backtracking included, as one flat text stream on the game Countdown [@gandhi2024stream]. DeepSeek reported Monte Carlo tree search among the attempts that did not work out in the R1 pipeline [@guo2025deepseek], which @sec-training-to-reason covers.
 
-AlphaEvolve offers a related, broader example. It performs evaluator-guided evolutionary
-search over programs, not beam search or MCTS over natural-language thoughts. Its white
-paper reports a rank-48 procedure for multiplying $4\times4$ complex matrices and a Borg
-scheduling heuristic that Google reports recovers an average 0.7 percent of fleet-wide
-compute [@novikov2025alphaevolve]. Automated evaluation made those searches feasible.
-The result is not evidence that language tree search is generally superior.
-
-## Operating a search controller
-
-A production implementation needs the following decisions and controls in addition to
-the search algorithm.
-
-1. Define the state schema, legal action schema, canonicalization rule, terminal test,
-   and final output contract. Reject unparsable states before they enter the frontier.
-2. Calibrate the evaluator on states generated by the controller that will use it. A
-   held-out set of direct answers does not measure behavior on deep, selected prefixes.
-3. Compare direct generation, repeated sampling, best-of-$n$, and structured search in a
-   matched-budget evaluation. Match total generated tokens, scorer calls, checker calls,
-   model versions, and wall-clock capacity; report latency separately.
-4. Put hard limits on nodes, depth, generated tokens, tool calls, dollars, memory, and
-   the wall-clock deadline. Stop early on verified success only when the task contract
-   permits it.
-5. Define a fallback for an empty frontier, parser failure, evaluator timeout, no
-   accepted terminal, and conflicting checkers. A service may return a direct answer,
-   abstain, or escalate, and the implementation should state which one it does.
-
-Tool-using search needs one more boundary: speculative branches should not commit
-irreversible external effects. Run checks in sandboxes or transactions, separate
-read-only exploration from approved writes, and deduplicate idempotent calls.
-
-Per-request telemetry should record the prompt and model version, controller and
-evaluator version, expansion count, generated-token count, frontier size by depth,
-deduplication rate, evaluator scores, checker outcomes, selected path, stopping reason,
-fallback path, total work, and latency. Offline analysis should separate candidate
-coverage, selected-answer accuracy, false pruning, selector regret, cost per accepted
-answer, and tail latency.
+Explicit search still pays where a cheap, trustworthy check judges partial or finished work. AlphaEvolve searches over programs with automatic evaluators, which @sec-verification-frontier describes [@novikov2025alphaevolve]. Katz et al. had a model write the successor and goal-test code and then ran conventional search, which was more efficient than calling the model at every node [@katz2024thoughtsearch].
 
 ::: {.callout-important}
-## Contested: when structure beats more samples
+## What's contested: when structure beats more samples
 
-There is no task-independent winner. Repeated sampling is difficult to beat when full
-solutions are cheap, diverse, and exactly checkable. Brown et al. found that oracle
-candidate coverage could keep rising while learned-score or majority selection
-flattened, making selection rather than generation the bottleneck
-[@brown2024monkeys]. Structured search becomes attractive when partial states expose
-informative feedback and early pruning saves substantial downstream work.
+No method wins on every task. Repeated sampling is hard to beat when whole solutions are cheap, varied, and exactly checkable (@sec-inference-time-scaling). Structured search becomes attractive when early pruning saves large downstream work, as in a proof or a program with tests.
 
-Matching compute can change which method ranks first. Snell et al. found that
-best-of-$n$ and process-reward-guided search occupied different favorable regimes across
-problem difficulty and budget [@snell2024scaling]. Katz et al. found that on classical
-planning tasks, using an LM to construct symbolic successor and goal-test code, then
-running conventional search, could be both more efficient and easier to reason about
-than calling the LM at every node [@katz2024thoughtsearch]. Claims that search is
-sound, complete, or optimal must therefore be traced to the implemented transition,
-goal test, heuristic, and pruning rule. Borrowing the name of a classical algorithm is
-not sufficient.
+A fair comparison gives direct generation, best-of-$n$, and search one budget (@sec-inference-time-scaling), and counts scorer and checker calls as spend.
 :::
 
 ::: {.callout-tip}
 ## Constraint Arrow
 
-Search consumes generated tokens, scorer calls, checker calls, memory, and wall-clock
-latency. The serving limits in @sec-serving-problem determine how many branches can run
-in parallel without damaging batching or tail latency. Evidence quality imposes a second
-constraint. If the verifiers of @sec-verifiers-process-supervision cannot supply
-reliable intermediate evidence, wider search creates more opportunities for evaluator
-error. In that regime, a simpler candidate sampler and a strong terminal checker may be
-the better system.
+Search spends generated tokens, scorer calls, checker calls, memory, and wall-clock time. The serving limits in @sec-serving-problem decide how many branches can run in parallel without hurting batching or tail latency. Evidence quality sets a second limit. If the verifiers of @sec-verifiers-process-supervision cannot supply reliable evidence about partial work, wider search gives errors more chances to win, and a simpler sampler with a strong check on the finished answer is the better system.
 :::
-
-Structured reasoning search is a layer that allocates model calls. The proposal model
-generates candidate actions. The controller spends the budget, choosing which nodes to
-expand, pruning branches by their evaluator scores, and stopping when a checker accepts
-a result or a limit is reached.
-The next chapter changes the state representation itself by moving some work from
-natural-language traces into programs, solvers, and proof checkers.
 
 ## Further reading
 
