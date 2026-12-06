@@ -1,74 +1,16 @@
 # Training Models to Reason {#sec-training-to-reason}
 
-A reasoning model does not need a worked solution for every training problem.
-If a program can check the result, the model can generate its own attempts and
-learn from the attempts that pass. This is @gls-rlvr, reinforcement learning
-with verifiable rewards: sample responses, score them with an independently
-computed rule, and update the model toward responses that earn more reward.
+A checker is a reward the team already trusts. @sec-verifiable-rewards ended with a program that takes a task and a response and returns pass or fail. This chapter asks what a training run can do with that one bit.
 
-That description is simple, but three details determine whether it works. The
-checker must represent the task users care about. The base model that training
-starts from must already solve enough training problems to produce a useful
-contrast between passing and failing samples. In reinforcement learning the
-model being trained is called the policy, and the policy update must preserve
-exploration, the continued sampling of varied responses, while it concentrates
-probability on successful behavior. This chapter develops those three
-requirements in that order.
+Suppose a team has an open-weight 7B base model and 20,000 math problems whose answers are single numbers. A short program compares the last number in a response with the key and returns 1 or 0. No worked solutions exist and no reward model has been trained. The team samples responses, scores them, and updates the model toward the ones that passed. This is @gls-rlvr, reinforcement learning with verifiable rewards, the name Tülu 3 gave the recipe [@lambert2024tulu]. The model being updated is the policy, its probability distribution over responses.
 
-## The reward contract
+The first run raises two questions that PPO, as @sec-rlhf describes it, does not answer for this setting. PPO takes its baseline from a critic, a second network trained alongside the policy, and the team would rather not train one. And some prompts look as if they teach nothing: ones the model always fails, and ones it always passes.
 
-For one training item, write $x$ for the prompt, $y$ for a sampled response,
-and $V(x,y)$ for the verifier, the program that checks the response. The
-verifier returns a scalar reward $r$. In the simplest case, $r=1$ means that
-the final answer passed and $r=0$ means that it did not. A training example is
-therefore a prompt paired with an executable acceptance rule.
+## What does a pass or fail tell the update?
 
-The data pipeline changes accordingly. Supervised fine-tuning (SFT) needs a
-target response to imitate. RLVR needs prompts, a sampler, and a reward
-contract that states what evidence earns credit. Unit tests can provide
-that contract for code. A numeric or symbolic equivalence check can provide it
-for some mathematics. A proof kernel can provide it for a formal proof. The
-training loop is the same in each case.
+A score of 1 says little by itself. If the model passes this prompt nine times in ten, a pass is ordinary and a fail is the news, which is why the reward is compared with a baseline (@sec-rlhf). PPO's critic predicts that baseline [@schulman2017proximal]. @gls-grpo, Group Relative Policy Optimization, takes it from the prompt's own samples instead [@shao2024deepseekmath].
 
-"Verifiable" means that the score can be recomputed from specified evidence
-without asking the policy being trained to grade itself. It does not mean that
-the score is identical to user value, and three gaps can remain between the
-two:
-
-- A **specification gap** appears when the rule omits something users care
-  about. Public unit tests may accept a brittle program; final-answer grading
-  may accept a correct answer reached through an invalid argument.
-- An **implementation gap** appears when the checker parses an answer
-  incorrectly, executes untrusted code unsafely, or handles edge cases badly.
-- A **coverage gap** appears when training prompts or tests miss regions that
-  matter after deployment.
-
-A mechanical checker removes the error of a learned reward model, the network
-that RLHF trains on human preference comparisons to score responses, but only
-for the criterion it actually implements [@gao2022scaling]. The
-policy can still optimize a faulty or incomplete contract. @sec-verifiers-process-supervision
-develops the verifier itself; here the verifier is fixed so that we can study
-the learning loop around it.
-
-::: {.callout-tip}
-## Constraint arrow
-The reward contract determines the training domain. If correctness can be
-checked cheaply and at scale, the model can generate fresh labeled experience
-through sampling. If correctness requires an expert judgment, the loop inherits
-the cost and ambiguity of that judgment. The availability of a sound checker,
-not the choice between GRPO and PPO (the policy optimizers introduced in the
-next section), is the first constraint.
-:::
-
-## How group-relative learning gets a signal
-
-Formally, the policy is the model's probability distribution over responses.
-For a prompt $x$, sample a group of $G$ responses from the policy before the
-update, $y_i \sim \pi_{\mathrm{old}}(\cdot\mid x)$, and score each response
-with $r_i=V(x,y_i)$. @gls-grpo, Group Relative Policy Optimization, assigns
-each response an advantage, the signed weight that the update applies to it,
-by comparing its reward with the rewards of the other responses for that
-prompt [@shao2024deepseekmath]:
+For each prompt the team samples a group of $G=8$ responses from the current policy and scores each one, giving rewards $r_1,\dots,r_G$. Each response gets an advantage, the signed weight the update applies to it: how much its reward beats the group's.
 
 $$
 \bar r = \frac{1}{G}\sum_{j=1}^{G} r_j,
@@ -78,76 +20,43 @@ s_r = \sqrt{\frac{1}{G}\sum_{j=1}^{G}(r_j-\bar r)^2},
 A_i = \frac{r_i-\bar r}{s_r+\varepsilon}.
 $$
 
-Here $\bar r$ is the group mean reward, $s_r$ is its standard deviation,
-and the small constant $\varepsilon$ prevents division by zero. A positive
-$A_i$ tells the optimizer to make response $y_i$ more likely; a negative value
-tells it to make that response less likely. All tokens in an outcome-scored
-response share this one advantage.
+Here $\bar r$ is the group's mean reward, $s_r$ its standard deviation, and the small constant $\varepsilon$ keeps the division defined. Suppose three of the eight responses pass. The mean is 0.375, the standard deviation 0.48, and each passing response gets an advantage of about $+1.29$ and each failing one about $-0.77$. A positive $A_i$ makes response $i$ more likely and a negative one makes it less likely. Every token of a response shares its one advantage, because an outcome reward cannot say which step was right (@sec-verifiers-process-supervision covers feedback on steps).
 
-GRPO then compares the updated policy with the policy that generated the
-response. At token position $t$, the importance ratio is
+The rest of the update is PPO's. @sec-rlhf explains the clipped probability ratio that limits one update and the KL term that limits drift from a reference policy, and GRPO keeps both.  GRPO averages each response's token losses, then averages across the group. Only the source of the advantage changes.
 
-$$
-\rho_{i,t}(\theta)=
-\frac{\pi_\theta(y_{i,t}\mid x,y_{i,<t})}
-     {\pi_{\mathrm{old}}(y_{i,t}\mid x,y_{i,<t})}.
-$$
+The advantage is relative, and that has a price. A prompt solved once in eight turns the lone pass into an advantage of about 2.6, because it beat its group, while a pass in a group where seven of eight pass earns about 0.4. The checker's reward stays absolute, but the weight the update gives it does not.
 
-The numerator is the new probability of that sampled token and the denominator
-is its probability during rollout, the sampling pass that produced the
-response. The original objective, the quantity that training maximizes, averages
-a clipped term over the tokens in each response:
+@gls-rloo, REINFORCE Leave-One-Out, makes a different choice. It treats the whole response as one action and subtracts the mean reward of the other $G-1$ responses [@ahmadian2024back]. It is the plain policy gradient of @sec-rlhf, with no clipped ratios. The critic-free ones save the memory and synchronization of a value model, at the price of a baseline estimated from eight samples.
 
-$$
-J_{\mathrm{GRPO}}(\theta)=
-\mathbb{E}\!\left[
-\frac{1}{G}\sum_{i=1}^{G}\frac{1}{|y_i|}\sum_{t=1}^{|y_i|}
-\min\!\left(
-\rho_{i,t}A_i,
-\operatorname{clip}(\rho_{i,t},1-\epsilon,1+\epsilon)A_i
-\right)
--\beta D_{\mathrm{KL}}(\pi_\theta\Vert\pi_{\mathrm{ref}})
-\right].
-$$
+## Which prompts give a signal?
 
-Here $|y_i|$ is the response length, $\epsilon$ is the clipping range,
-$\pi_{\mathrm{ref}}$ is a fixed reference policy, $D_{\mathrm{KL}}$ measures
-divergence from it, and $\beta$ controls that penalty. The clipping term limits
-one update relative to $\pi_{\mathrm{old}}$; the KL term limits accumulated
-drift from $\pi_{\mathrm{ref}}$. Implementations differ in how they estimate
-and aggregate the KL term, so the equation shows the structure rather than one
-library's exact tensor reduction.
+A group in which every response gets the same reward has $s_r=0$, so every advantage is zero and the prompt adds nothing to the update. In the team's pool this matters at once. Suppose that before training about a third of the 20,000 prompts are ones the base model fails in all eight samples, and about a sixth are ones it passes in all eight. Half the pool costs generation time, since its rollouts, the responses sampled for training, carry no gradient.
 
-The group provides no relative signal when every response receives the same
-reward. With a binary verifier, suppose one sample passes with probability $p$.
-Under independent sampling, the probability that a group contains both a pass
-and a failure is
+For a prompt that the policy passes with probability $p$, and independent samples, the chance that a group holds both a pass and a failure is
 
 $$
 P(\text{mixed group}) = 1-p^G-(1-p)^G.
 $$
 
-The formula sets a constraint on training data. Problems that are almost
-always solved or almost never solved waste most group-relative rollouts.
-Larger groups make mixed outcomes more likely, but generation cost grows with $G$.
-The useful training set sits near the current policy's capability boundary,
-where some attempts pass and others fail, and it moves as the policy improves.
+A problem the model solves once in fifty ($p=0.02$) gives a mixed group in about 15 percent of draws at $G=8$ and 28 percent at $G=16$. Doubling the group doubles the generation, so larger groups buy signal on hard prompts at a linear price.
 
-The runnable cell below computes what each advantage does to the policy
-gradient for one prompt whose policy passes with probability $p=\sigma(\theta)$.
-It implements GRPO's advantage, the leave-one-out advantage of RLOO (introduced
-below), which compares each response with the mean of the others, and the raw
-reward with no baseline. The update depends on a group only through its pass
-count $k$, so the cell sums it exactly over $k\sim\mathrm{Binomial}(G,p)$. It
-asserts that RLOO and the baseline-free update equal the true gradient
-$p(1-p)$, and it checks every estimator and the mixed-group probability above
-against 20,000 sampled groups. Dividing by the group's standard deviation gives
-hard and easy prompts more weight than the true gradient does: with $G=8$, a
-prompt at $p=0.05$ receives 1.33 times the relative weight of a prompt at
-$p=0.5$. The lower panel shows why the effect depends on the group size. A
-group without both a pass and a failure contributes nothing, so with $G=4$ the
-reweighting nearly vanishes, while with $G=64$ it approaches
-$1/(2\sqrt{p(1-p)})$. Set `G = 64` and the upper panel follows it.
+The mixed-group condition is a requirement on the data: the base model must already pass some problems some of the time. Reinforcement cannot reward a solution that the model never produces. The useful prompts sit at the edge of the policy's current ability, and the edge moves. A prompt the model passes half the time at the start may be passed every time by step 300, and from then on its rollouts are wasted. DAPO observed the number of prompts with every sample correct growing steadily as training went on [@yu2025dapo].
+
+A falling share of mixed groups is the first sign that the pool is used up. Training reward alone will not show it, since DAPO found that final training reward often correlated little with validation accuracy [@yu2025dapo].
+
+The same holds when the response is a trajectory of tool calls (@sec-training-agents).
+
+DAPO's remedy is dynamic sampling. The trainer draws more prompts than a batch needs, discards the all-pass and all-fail groups, and keeps drawing until the batch is full of mixed ones [@yu2025dapo]. It pays for extra generation, which the authors argue costs less than it seems, since a synchronous batch waits for its longest responses anyway.
+
+@fig-training-to-reason-grpo-advantage follows six synthetic prompts through one update. Its Dr. GRPO setting is a variant of the objective discussed below.
+
+```{figure}
+//| figure: group-relative-rl
+//| label: fig-training-to-reason-grpo-advantage
+//| fig-cap: "Six synthetic prompts trained with GRPO, one row per prompt at the current iteration. Each cell is one of the prompt's $G$ rollouts, filled if the verifier passed it ($r=1$) and open if it failed ($r=0$). The bar on each rollout is its advantage $A_i=(r_i-\bar r)/(s_r+\varepsilon)$, drawn up when the update makes that response more likely and down when it makes it less likely. A group whose rollouts all score the same has $s_r=0$, so every $A_i$ is 0 and the prompt adds nothing to the update. The plot is $P(\text{no signal})=p^G+(1-p)^G$, the complement of the mixed-group probability, with each prompt at its current pass rate. Each prompt's policy is reduced to one pass rate $p$, moved by one gradient step per iteration. The Dr. GRPO option drops the division by $s_r$ and uses a step size that moves a half-passing group as far as GRPO does."
+```
+
+Does a group-relative update point where the true gradient does? The cell below asks that for one prompt with pass probability $p$. Let the policy have one parameter $\theta$ with pass probability $p=\sigma(\theta)$. The true gradient of the pass rate with respect to $\theta$ is $p(1-p)$, which is also zero at both ends. The cell computes the exact expected update of GRPO, RLOO, and the raw reward with no baseline, by summing over the number of passes in a group, and checks the sums against 20,000 sampled groups.
 
 :::: {.runnable}
 ```python
@@ -212,78 +121,19 @@ for p in (0.05, 0.5):
 ```
 ::::
 
-```{figure}
-//| figure: group-relative-rl
-//| label: fig-training-to-reason-grpo-advantage
-//| fig-cap: "Six synthetic prompts trained with GRPO, one row per prompt at the current iteration. Each cell is one of the prompt's $G$ rollouts, filled if the verifier passed it ($r=1$) and open if it failed ($r=0$). The bar on each rollout is its advantage $A_i=(r_i-\bar r)/(s_r+\varepsilon)$, drawn up when the update makes that response more likely and down when it makes it less likely. A group whose rollouts all score the same has $s_r=0$, so every $A_i$ is 0 and the prompt adds nothing to the update. The plot is $P(\text{no signal})=p^G+(1-p)^G$, the complement of the mixed-group probability, with each prompt at its current pass rate. Each prompt's policy is reduced to one pass rate $p$, moved by one gradient step per iteration. The Dr. GRPO option drops the division by $s_r$ and uses a step size that moves a half-passing group as far as GRPO does."
-```
+RLOO and the baseline-free update average to exactly $p(1-p)$, which the cell asserts. The baseline changes the noise and leaves the average alone. In this model GRPO does not match, because dividing by the group's standard deviation gives extra weight to prompts whose groups rarely vary. At $G=8$ a prompt at $p=0.05$ gets 1.33 times the relative weight of a prompt at $p=0.5$.
 
-GRPO is one way to avoid a learned value model, usually called a critic. Common
-implementations of @gls-ppo, Proximal Policy Optimization, use a critic to
-estimate expected future reward and subtract that estimate as a baseline, a
-reference value that reduces the variance of the update
-[@schulman2017proximal]. GRPO uses the prompt's sampled group instead.
-@gls-rloo, REINFORCE Leave-One-Out, treats each whole response as one sampled
-action and subtracts the mean reward of the other $G-1$ responses
-[@ahmadian2024back]. It is a REINFORCE estimator, the basic policy-gradient
-form that raises or lowers the probability of a sampled response in proportion
-to its advantage. It is not PPO with a different group normalization, and it
-does not use PPO's clipped token ratios. RLVR describes where the reward comes
-from; PPO, GRPO, and RLOO describe how the policy update is estimated and
-constrained.
+The lower panel shows how this depends on the group size. At $G=4$ the reweighting nearly vanishes, since an extreme prompt's groups are mostly uniform and contribute nothing, and at $G=64$ it approaches $1/(2\sqrt{p(1-p)})$. Set `G = 64` and the upper panel follows.
 
-The critic-free methods save the memory and synchronization required by a
-separate value model, but the group estimate can have high variance. It is also
-relative: a mediocre response can receive positive advantage if its peers are
-worse. The verifier reward remains absolute; the advantage used for the update
-does not.
+## What did o1 and R1 show?
 
-## What the first reasoning models established
+OpenAI announced o1 in September 2024 and reported that it improved as both RL compute and test-time thinking, the reasoning the model generates before it answers (@sec-inference-time-scaling), increased. The announcement did not publish enough of the recipe to isolate the cause [@openai2024learning]. DeepSeek-R1 supplied the clearer experiment, with two related models and released weights [@guo2025deepseek]. Kimi k1.5, posted to arXiv the same day in January 2025, reported long-context RL that worked without tree search, value functions, or process reward models [@kimi2025k15].
 
-OpenAI reported that o1 improved as both reinforcement-learning compute and
-test-time thinking (the reasoning the model generates at inference before it
-answers) increased, but did not publish enough of the training recipe to
-isolate the cause [@openai2024learning]. DeepSeek-R1 supplied the clearer
-experiment because it described two related models and released their weights
-[@guo2025deepseek].
+DeepSeek-R1-Zero started from DeepSeek-V3 Base and applied GRPO with no supervised fine-tuning first. Its rule-based reward combined answer accuracy with a check of the output format. During training, benchmark accuracy and response length rose, and sampled traces showed more reflection and backtracking. So final-answer and format rewards, with no step-level labels, can change how often long-form reasoning appears and what shape it takes. They did not show that every displayed step was correct or necessary. If the team's run looks like R1-Zero, it will show the same two curves, pass@1 up and responses longer, and the optimizer section asks when the second means anything.
 
-DeepSeek-R1-Zero started from DeepSeek-V3 Base and applied GRPO without a
-supervised fine-tuning stage first. Its rule-based reward combined answer
-accuracy with an output-format check. During training, benchmark accuracy and
-response length increased, and sampled traces showed more reflection and
-backtracking. This demonstrated that final-answer and format rewards, without
-step-level labels, can change the frequency and shape of long-form
-reasoning behavior. It did not demonstrate that every displayed reasoning step
-was correct or causally necessary.
+The released DeepSeek-R1 added stages around the RL. A few thousand cold-start examples taught a readable reasoning style before RL began. A first RL stage improved reasoning and language consistency. Rejection sampling, which generates many responses and keeps those that pass a filter, then produced new reasoning data, checked by rules where possible and by model judgments for some items that no rule can check. That data was mixed with general data for another round of supervised fine-tuning. A second RL stage combined rule-based reasoning rewards with learned preference rewards for helpfulness and harmlessness [@guo2025deepseek].
 
-The released DeepSeek-R1 used a larger pipeline:
-
-1. Thousands of cold-start examples established a readable, conversational,
-   human-aligned reasoning pattern before RL.
-2. A first RL stage improved reasoning and language consistency.
-3. Rejection sampling, which generates many responses and keeps only those
-   that pass a filter, produced new reasoning data, using rule checks where
-   possible and model judgments for some non-verifiable items. The filtered
-   data was mixed with general data for another supervised fine-tuning stage.
-4. A second RL stage combined rule-based reasoning rewards with learned
-   preference rewards for helpfulness and harmlessness.
-
-The cold start was therefore more than cosmetic, and the final model was not
-the result of pure RLVR. It combined supervised data, verified outcomes,
-rejection sampling, and preference alignment. R1-Zero is the cleaner evidence
-that RL can work without a preceding SFT stage or step-level labels; R1 is the
-stronger product recipe.
-
-DeepSeek also reported that process reward models, which score each
-intermediate reasoning step, and Monte Carlo tree search did not justify their
-complexity in this pipeline [@guo2025deepseek]. That result concerns one
-training system; it does not show that process feedback or search is useless
-in general. Process feedback changes credit assignment, the attribution of
-reward to individual steps, and requires step labels or a learned process
-reward model [@uesato2022solving;
-@lightman2023lets]. @sec-verifiers-process-supervision covers that trade-off in
-detail. The narrower R1 result is that final-answer and format rewards produced
-large benchmark and behavioral changes without step-level labels.
+The final model was therefore not pure RLVR. R1-Zero is the cleaner evidence that RL can work without a preceding SFT stage or step-level labels, and R1 is the stronger product recipe. DeepSeek also reported that process reward models and Monte Carlo tree search did not justify their complexity in this pipeline [@guo2025deepseek]. That is one training system's result. @sec-verifiers-process-supervision covers what process feedback buys.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -291,7 +141,7 @@ large benchmark and behavioral changes without step-level labels.
 Three recent statements from developers of closed reasoning models say that the
 models are trained with reinforcement learning. OpenAI's GPT-6.2 system card of 17 November 2026 says "OpenAI reasoning models
 are trained to reason through reinforcement learning" [@openai2026gpt62card].
-Its post of 8 September 2026 on the Navier–Stokes problem says the internal model
+Its post of 8 September 2026 on the Navier-Stokes problem says the internal model
 used "was developed through large-scale reinforcement learning on top of a
 previously pretrained model" [@openai2026navierstokes]. Google's Gemini 4 Argon
 model card, published in October 2026, says the model "was trained using
@@ -300,81 +150,40 @@ problem-solving and theorem-proving data" [@google2026gemini4argoncard]. None of
 these statements names the reward, the data mix, or the amount of RL compute.
 :::
 
-## What remains contested
+What a smaller model learns from samples curated with R1 belongs to @sec-reasoning-data-distillation. That chapter is also where to look before paying for online RL, since supervised fine-tuning on verified samples may reach the same pass rate at a matched number of generated tokens.
 
-::: {.callout-important}
-## Did RL teach new reasoning or make existing reasoning easier to sample?
+## Did RL add reasoning or sharpen it?
 
-There are two useful meanings of "new capability": a policy has better
-single-sample performance when it assigns more probability to successful paths.
-It has broader empirical coverage when it solves more distinct problems under
-a fixed sampling protocol. RLVR improves the first in many reported runs
-[@guo2025deepseek; @yue2025rlvr; @prorl2025]. Evidence for the second is
-mixed. Neither finite sampling nor a benchmark can establish a model's
-mathematical support, the set of outputs to which it assigns nonzero
-probability.
+Suppose the team's run ends with held-out pass@1 up and responses twice as long. RLVR improves single-sample performance in many reported runs [@guo2025deepseek; @yue2025rlvr; @prorl2025]. That shows the policy puts more probability on successful paths. It does not show that the model solves problems it could not solve before, and the two readings predict different things at large sample counts.
 
-For an idealized task with independent per-sample success probability $p$,
-$\operatorname{pass@}k=1-(1-p)^k$, the probability that at least one of $k$
-samples succeeds. Yue et al. compared models at large $k$ and found cases
-where the base model matched or exceeded its RL-trained descendant,
-supporting the view that RL concentrated probability on paths already in the
-base distribution [@yue2025rlvr]. ProRL reported the opposing result under
-longer training, diverse tasks, KL control, and periodic reference resets: its
-trained models solved some problems that the base model did not solve under the
-tested sampling budget [@prorl2025]. Neither finite experiment proves what has
-zero probability under a model.
+The measure is pass@$k$, the probability that at least one of $k$ samples succeeds, which is $1-(1-p)^k$ for independent samples with success rate $p$ (@sec-inference-time-scaling). A problem at $p=0.01$ is solved by one sample 1 percent of the time and by 256 samples about 92 percent of the time. If RL only sharpens the model, it moves probability toward paths the base model already samples. It would raise $p$ on problems that are already moderately likely and could push rare-success problems toward zero, so the trained model wins at small $k$ and the base model catches up or passes it at large $k$.
 
-Spurious-reward experiments show how much the outcome depends on the base
-checkpoint, the saved weights that RL starts from. On Qwen2.5-Math-7B, random,
-format-only, and even incorrect-label rewards recovered large parts of the gain
-from correct rewards, while the same recipes often failed on Llama and OLMo
-models [@shao2025spurious]. The result shows that a strong pretrained prior
-(what pretraining already made likely) and the behavior of a finite
-optimization run can produce benchmark gains even when the reward does not
-encode correctness. It does not show that correct rewards are unnecessary.
+The team's probe is therefore pass@1 and pass@256 for both checkpoints on held-out problems, with one prompt template, temperature, token limit, and answer extractor. The settings must not change between the two checkpoints, or a change in answer parsing can look like learning.
 
-Later work narrows the question from whether RLVR expands coverage to the
-conditions under which it does [@zhang2025interplay; @yuan2026diversity;
-@cai2026curriculum; @zhou2026inversion; @shen2026pretraining]. The first
-condition is which prompts receive updates. With a few rollouts per prompt, a
-single observed success already puts a prompt near its ceiling for pass@$k$ at
-large $k$, so further updates on it concentrate probability on paths the
-sampler already finds and add no coverage. In the reported studies, coverage
-grew when updates were restricted to prompts with no observed success, or aimed
-at the edge of the model's competence, where prompts are hard but not out of
-reach. The second condition is outside guidance. A teacher's solution
-supplied on prompts beyond the base model's reach introduces paths that
-sampling alone would not find, and RL then makes them reliable; that evidence
-concerns RL combined with supervision, not RLVR alone. The third is the
-starting checkpoint. In controlled settings, RL raised large-$k$ pass rates only
-when pretraining had left headroom on the task, and pretraining loss predicted
-the return on RL compute.
-
-The same accounting explains the shrinkage side. On a boundary prompt, one
-where the base model's correct trajectories exist but are rare, a finite
-rollout group seldom contains one. Those trajectories receive little
-reinforcement while updates elsewhere concentrate probability on the paths the
-sampler already favors, so they can disappear, and pass@$k$ at large $k$ falls
-while pass@1 rises [@yuan2026diversity; @zhou2026inversion]. None of this
-settles whether RLVR expands coverage at frontier scale, but it adds to what a
-claim has to specify.
-
-Measurement choices can also reverse the conclusion. Large-$k$ results depend
-on the prompt template, temperature, token budget, answer extractor, and base
-checkpoint. Ordinary pass@$k$ checks only the final answer. CoT-pass@$k$,
-named for the chain of thought, also requires the sampled reasoning path to be
-judged correct, although that adds a
-second verifier whose own errors must be measured [@wen2025cotpass]. Claims
-that RLVR "creates" or "only elicits" reasoning should therefore name the model
-family, training recipe, prompts that received updates, benchmark, sampling
-policy, and definition of success.
+@fig-rlvr-boundary draws the sharpening prediction on a synthetic benchmark.
 
 ```{figure}
 //| figure: pass-at-k-boundary
 //| label: fig-rlvr-boundary
 //| fig-cap: "A synthetic benchmark of 100 problems, each with a per-sample success rate $p_i$ under the base model; ten are never solved. The histogram counts problems by $p_i$ before RL (up) and after it (down), and each curve is computed from those rates as the mean of $1-(1-p_i)^k$. In this illustrative model, RL raises a problem's log-odds in proportion to how often its training group of $G$ rollouts is mixed, and lowers it in proportion to how often the group holds no success, standing in for updates elsewhere that pull probability away from paths the sampler rarely finds. The shaded region marks rates below $p=1/k$, where $k$ samples are expected to hold fewer than one success. The first option lets RL solve half of the never-solved problems. Path grading counts a success only when its reasoning is valid, with an assumed share of lucky correct answers that is larger on problems the base model rarely solves."
 ```
+
+::: {.callout-important}
+## What's contested
+
+Does RLVR teach new reasoning, or does it make existing reasoning easier to sample? Neither a finite sample nor a benchmark can establish a model's support, the set of outputs to which it gives nonzero probability, so every answer below is about what a protocol observed.
+
+Yue et al. compared models at large $k$ and found cases where the base model matched or exceeded its RL-trained descendant, which supports the sharpening reading [@yue2025rlvr]. ProRL reported the opposite under longer training, diverse tasks, KL control, and periodic resets of the reference policy: its trained models solved some problems that the base model did not solve in the tested budget [@prorl2025]. Neither experiment proves what has zero probability.
+
+Spurious-reward experiments show how much the answer depends on the base checkpoint, the saved weights that RL starts from. On Qwen2.5-Math-7B, random, format-only, and even incorrect-label rewards recovered large parts of the gain of correct rewards, while the same recipes often failed on Llama and OLMo models [@shao2025spurious]. A strong pretrained prior plus a finite optimization run can produce benchmark gains on some base models even when the reward encodes little about correctness. It does not follow that correct rewards are unnecessary. A controlled study found that the effect of such rewards depends on the prompt distribution used for post-training [@clay2026demystifying].
+
+Later work asks when RLVR expands coverage, and three conditions recur. The first is which prompts receive updates. Large-$k$ pass@$k$ already counts a problem as solved once $p$ is not tiny, so raising $p$ further adds no coverage. Coverage grew in the reported studies when updates went to prompts that had shown no success, where a first lone pass carries a large advantage, or to the edge of the model's competence [@yuan2026diversity; @cai2026curriculum].
+
+The second condition is outside guidance. A teacher's solution on a prompt beyond the base model's reach adds a path that sampling would not find. That is RL combined with supervision, not RLVR alone. The third is the starting checkpoint. In controlled settings RL raised large-$k$ pass rates only when pretraining had left headroom on the task [@zhang2025interplay; @shen2026pretraining].
+
+The same accounting explains the shrinking side. On a boundary prompt, where the base model's correct paths exist but are rare, a group of eight seldom contains one. All prompts share one set of weights, so updates elsewhere that concentrate probability on paths the sampler already favors can pull probability away from a rare path here. The rare correct paths can then disappear, and pass@$k$ at large $k$ falls while pass@1 rises [@yuan2026diversity; @zhou2026inversion].
+
+Measurement choices can reverse the conclusion. Ordinary pass@$k$ checks only the final answer, so it can credit a lucky answer after invalid reasoning. CoT-pass@$k$, named for the chain of thought, also requires the sampled reasoning to be judged correct, at the cost of a second verifier whose own errors must be measured [@wen2025cotpass]. A claim that RLVR "creates" or "only elicits" reasoning should name the model family, recipe, prompts that received updates, benchmark, sampling policy, and definition of success. None of this settles whether RLVR expands coverage at frontier scale. It lengthens what a claim has to specify.
 :::
 
 ::: {.callout-note .dated}
@@ -410,81 +219,31 @@ August 2026:
   on the desired behavior [@clay2026demystifying].
 :::
 
-## Optimization details that change the result
+## What do the optimizer's details reweight?
 
-The simple advantage equation leaves out consequential choices about
-normalization, clipping, aggregation, and reference control. These choices
-affect which responses receive the largest update, not merely how fast the
-same objective is optimized.
+The advantage formula leaves open how losses are averaged, how far one update may move a token, and what holds the policy near its start. These choices decide which responses the update favors, and not only how fast training runs.
 
-The original GRPO loss, the negated objective that training minimizes,
-averaged token losses within each response and divided advantages by the
-group's reward standard deviation. Dr. GRPO argued that the
-first choice creates a length bias and the second changes the relative weight
-of prompts with different reward spreads. Its proposed objective removes the
-reward-standard-deviation term and replaces response-dependent length averaging
-with a fixed normalization shared across the batch. In its experiments, this
-stopped incorrect responses from growing longer while preserving benchmark
-performance [@liu2025drgrpo]. Any such objective should therefore be checked
-for the effective weight it gives each token, response, and prompt. "Longer
-reasoning" can be an optimization artifact rather than a capability gain.
+Return to the group of eight, and suppose two of its failing responses run 200 and 2,000 tokens. The original GRPO loss averages token losses within each response before averaging across responses. Each token of the long response then carries a tenth of the weight of a token in the short one, so a long, rambling failure is punished lightly per token. DAPO's authors report that this averaging lets entropy and response length grow unhealthily in long-response training, and they average over all tokens in the batch instead [@yu2025dapo]. Entropy here is a measure of how spread out the policy's choices are.
 
-DAPO addressed a different set of failures in long-response training
-[@yu2025dapo]. It raised the upper clipping range separately so low-probability
-tokens had more room to grow, resampled until batches contained prompts with
-mixed outcomes, aggregated the policy-gradient loss across tokens rather than
-giving every response equal weight, and softened penalties near the maximum
-response length. Together these changes improved sample use and training
-stability in its reported Qwen2.5-32B run. GSPO later replaced token ratios with
-a length-normalized sequence ratio, the geometric mean of a response's token
-ratios, then clipped and optimized the response as one unit. It reported more
-stable training for mixture-of-experts models, in which a learned router sends
-each token to a few of many expert sub-networks [@zheng2025gspo]. Two further
-objectives change the clip itself. CISPO clips the importance weight instead of
-the token update, so every token keeps a gradient contribution
-[@minimax2025m1]. SAPO replaces the hard clipping band with a smooth,
-temperature-controlled gate that down-weights only the tokens far from the
-sampling policy [@gao2025sapo]. These are empirical recipes with different
-objectives and systems costs, not a settled progression toward one universal
-optimizer.
+Dr. GRPO traced the same length growth to that averaging and named a second bias, the division by the group's standard deviation that the cell above showed reweights prompts by difficulty. Its objective drops the division and uses a normalization shared across the batch. In its experiments incorrect responses stopped growing longer while benchmark performance held [@liu2025drgrpo]. A rising length is therefore a candidate artifact. "Longer reasoning" is a capability gain only if held-out accuracy rises with it.
 
-Reference control also differs between recipes. DeepSeekMath's GRPO includes
-a KL penalty against a reference policy. DAPO omits that penalty in its
-reported setup, controls each update with clipping, and separately monitors
-entropy, a measure of how spread out the policy's output distribution is.
-Those mechanisms do different jobs. A verifiable reward removes the need for a
-learned preference proxy on the checkable criterion. Unconstrained optimization
-still carries risk: the policy can overfit training prompts, exploit checker
-gaps, lose useful general behavior, or collapse to a narrow set of outputs.
-Whether to use a reference penalty is therefore a design choice to settle by
-measurement.
+The clip is a second choice. PPO's clip lets a token's probability rise by at most a factor $1+\epsilon$ in one update. With $\epsilon=0.2$, a token at probability 0.01 can reach 0.012, while one at 0.9 can in principle reach 1.08, and since a probability cannot exceed 1 that is no limit at all. The clip favors tokens the policy already likes.
 
-A measurement taken at one training budget can mislead, because a recipe has
-two properties that change separately as compute grows: how fast held-out
-reward rises, and the level at which it stops rising. Reweighting tokens and
-prompts changes the path of a run; whether it also changes where the run levels
-off is a separate question. Fitting held-out pass rate $R_C$ against RL compute
-$C$ with a saturating curve separates the two [@khatri2025scalerl]:
+DAPO's authors saw entropy fall quickly in early runs, with the sampled responses of some groups nearly identical [@yu2025dapo]. Identical groups carry no signal, so this entropy collapse starves the update of mixed groups. Their Clip-Higher setting raises the upper bound alone, and entropy stayed up. Together with its other changes it improved sample use and stability in a Qwen2.5-32B run.
+
+Other recipes change the clip itself. GSPO replaced token ratios with a length-normalized sequence ratio, the geometric mean of a response's token ratios, and clipped and optimized each response as one unit. It reported more stable training for mixture-of-experts models, in which a learned router sends each token to a few of many expert sub-networks [@zheng2025gspo]. CISPO clips the importance weight and not the token update, so every token keeps a gradient [@minimax2025m1], and SAPO swaps the hard clipping band for a smooth gate [@gao2025sapo]. These are empirical recipes with different objectives and systems costs, not a settled progression toward one optimizer.
+
+Reference control also differs. DeepSeekMath's GRPO includes a KL penalty against a reference policy. DAPO omits the penalty in its reported setup, limits each update by clipping, and watches entropy. A verifiable reward removes the learned proxy on the checkable criterion, but an unconstrained policy can still overfit its prompts, exploit gaps in the checker, lose general behavior, or collapse to a narrow set of outputs. Too little constraint shows as outputs narrowing and held-out scores falling while training reward rises. Too much shows as reward that stops rising. Whether to keep a reference penalty is a design choice to settle by measurement.
+
+A measurement at one training budget can mislead, because a recipe has two properties that change separately as compute grows: how fast held-out reward rises, and the level where it stops rising. Reweighting tokens and prompts changes the path of a run, and whether it also changes the plateau is a separate question. Fitting held-out pass rate $R_C$ against RL compute $C$ with a saturating curve separates the two [@khatri2025scalerl]:
 
 $$
 R_C - R_0 = \frac{A - R_0}{1 + (C_{\mathrm{mid}}/C)^{B}}.
 $$
 
-Here $R_0$ is the pass rate before RL, $A$ is the asymptote that the curve
-approaches as compute grows without bound, $C_{\mathrm{mid}}$ is the compute at
-which half of the gain $A-R_0$ has been reached, and the exponent $B>0$ sets
-how steeply the curve climbs. Together, $B$ and $C_{\mathrm{mid}}$ describe
-compute efficiency. Because the two properties move separately, a recipe that
-leads at a small budget can trail at a large one. In that study's ablations,
-loss aggregation and advantage normalization (the two choices Dr. GRPO and DAPO
-revise), the curriculum, and the scheme that lets rollouts lag behind the
-current weights mainly changed efficiency and left the asymptote nearly
-unchanged. The loss type and the numerical precision of the output layer, the
-final projection from hidden states to vocabulary scores, changed the
-asymptote. A claim that one objective beats another should therefore say which
-parameter moved and over what compute range the curve was fitted. Only recipes
-that train stably can be extrapolated this way, since an unstable run produces
-no curve to extend.
+Here $R_0$ is the pass rate before RL, $A$ is the asymptote the curve approaches as compute grows without bound, $C_{\mathrm{mid}}$ is the compute at which half of the gain $A-R_0$ has been reached, and the exponent $B>0$ sets how steeply the curve climbs. Together $B$ and $C_{\mathrm{mid}}$ describe compute efficiency. A recipe that leads at a small budget can trail at a large one.
+
+In that study's ablations, loss aggregation, advantage normalization, the curriculum, and the scheme that lets rollouts lag behind the current weights mainly changed efficiency and left the asymptote nearly unchanged. The loss type and the numerical precision of the output layer, the final projection from hidden states to vocabulary scores, changed the asymptote. A claim that one objective beats another should therefore say which parameter moved and over what compute range the curve was fitted. Only a run that trains stably yields a curve to extend.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -500,81 +259,26 @@ no curve to extend.
   [@khatri2025scalerl].
 :::
 
-## Building a defensible training run
+## When the rollout engine and the trainer disagree
 
-A reliable run begins by fixing how it will be evaluated. Record the prompt
-source, verifier version, parser, execution environment, model checkpoint,
-chat template, tokenizer, sampling parameters, and maximum response length. Otherwise a change in formatting or checking can look like a learning
-gain.
+The importance ratio of the clipped objective is, at token position $t$ of response $i$,
 
-Then separate three datasets. The training prompt pool drives rollouts. A
-held-out task set, kept out of training, is used to choose checkpoints and
-stopping time. An adversarial verifier set targets malformed answers, test
-leakage, hard-coded outputs, parser exploits, and correct but unusual
-solutions. Hidden tests matter for code because a model
-can overfit visible examples without learning the requested behavior.
+$$
+\rho_{i,t}(\theta)=
+\frac{\pi_\theta(y_{i,t}\mid x,y_{i,<t})}
+     {\pi_{\mathrm{old}}(y_{i,t}\mid x,y_{i,<t})}.
+$$
 
-Track the complete distribution, not just mean training reward:
+Here $\pi_\theta$ is the policy being updated and $\pi_{\mathrm{old}}$ the policy that sampled the group. The denominator is meant to be the probability the policy gave the sampled token during rollout, the pass that generated the response. The team runs verl, an open RL framework that generates with a separate inference engine, and the trainer recomputes that probability with its own kernels, numerical precision, and batch layout [@verl2026rolloutcorr]. Both hold the same weights, yet they assign slightly different probabilities to the same tokens. The denominator then describes a policy that did not produce the samples, and the run is off-policy even when every rollout used the latest weights. A widening gap between the two sets of log-probabilities is a reason to stop and investigate.
 
-- the fraction of all-pass, all-fail, and mixed groups;
-- held-out accuracy, pass@$k$, and response length by difficulty and domain;
-- policy entropy, KL from the starting policy, clipping fraction, and token
-  likelihood ratios;
-- the gap between the log-probabilities the rollout engine assigned to sampled
-  tokens and the ones the trainer recomputes for the same tokens, and, for
-  mixture-of-experts models, whether the rollout's expert routing was replayed
-  in training;
-- verifier false accepts and false rejects on audited samples;
-- rollout tokens, verifier latency, discarded samples, and useful updates per
-  accelerator-hour;
-- regressions in instruction following, safety, writing, and non-reasoning
-  tasks.
+::: {.callout-tip}
+## Lower-layer constraint
+The rollout engine is a separate program with its own kernels, number formats and, for mixture-of-experts models, its own routing. The objective above it assumes that the engine samples from the policy the trainer is updating. Number format shows how a lower-layer choice breaks that. BF16, a 16-bit floating-point format with a wide exponent range but few mantissa bits, rounds coarsely enough to break the agreement, and one study largely removed the mismatch by training and sampling in FP16, which keeps more mantissa bits [@qi2025fp16]. Another lab found its mismatch concentrated in the output layer and computed that layer in FP32 on both sides [@minimax2025m1]. The scaling study above found the same FP32 change raised the fitted asymptote [@khatri2025scalerl], so a number format in the rollout engine can set the level a run reaches.
+:::
 
-Stop and investigate when training reward rises without held-out improvement,
-when response length grows without accuracy, when mixed groups disappear, when
-entropy collapses, or when the rollout-trainer log-probability gap widens.
-DAPO reports that training reward can correlate poorly with validation
-accuracy, which makes training reward unsuitable as the sole stopping signal
-[@yu2025dapo].
+Routing is a second source. In a mixture-of-experts model the router can pick different experts when the trainer reruns a sequence than it picked during rollout, and repeated forward passes can disagree even under identical conditions, so the sampled routing is part of the behavior policy. Recording the inference engine's routing and replaying it in the training pass reduced the divergence and prevented training collapse in reported runs [@ma2025r3].
 
-The log-probability gap has its own line because it breaks an assumption
-inside the importance ratio $\rho_{i,t}$. The ratio's denominator is meant to
-be each sampled token's probability under the behavior policy, the
-distribution that actually generated the sample during rollout. When a separate inference
-engine generates the rollouts, as it does in common open RL frameworks, the
-trainer recomputes that probability with its own kernels, numerical precision,
-and batch layout [@verl2026rolloutcorr]. Both sides hold the same weights, yet
-they assign slightly different probabilities to the same tokens, so the
-denominator describes a policy that did not produce the samples. The run is
-then off-policy, updated from samples of a policy other than the one the
-objective assumes, even when every rollout used the latest weights.
-
-Numerical precision is one source of the gap. BF16, a 16-bit floating-point
-format with a wide exponent range but few mantissa bits, rounds coarsely
-enough to break the agreement; one study largely removed the mismatch by
-training and sampling in FP16, which keeps more mantissa bits
-[@qi2025fp16]. Another lab found its mismatch concentrated in the output
-layer and computed that layer in FP32 on both sides [@minimax2025m1], the
-change that raised the fitted asymptote in the scaling study above
-[@khatri2025scalerl].
-Routing is a second source. In a mixture-of-experts model, the router can pick
-different experts when the trainer reruns a sequence than it picked during
-rollout, and repeated forward passes can disagree even under identical
-conditions, so the sampled routing is part of the behavior policy. Recording
-the inference engine's routing and replaying it in the training pass reduced
-the training-inference divergence and prevented training collapse in reported
-runs [@ma2025r3].
-
-The corrections take two forms. One makes the two computations agree, through
-matched precision or routing replay. The other reweights each token by the ratio
-of its trainer probability to its rollout probability, capped at a threshold so
-that extreme weights cannot dominate the update; this capped form is called
-truncated importance sampling [@verl2026rolloutcorr]. Neither form removes the
-need to log the gap, because each only reduces or compensates for it.
-@sec-training-stack shows where these corrections sit in a running system: the
-rollout engines return the token IDs and log-probabilities they sampled, a
-staleness bound drops old trajectories, and a simulation measures how the spread
-of rollout lengths sets the cost of synchronous updates.
+The corrections take two forms. One makes the two computations agree, through matched precision or routing replay. The other reweights each token by the ratio of its trainer probability to its rollout probability, capped at a threshold so that extreme weights cannot dominate the update. The capped form is called truncated importance sampling [@verl2026rolloutcorr]. Neither form removes the need to log the gap, because each only reduces or compensates for it. @sec-training-stack shows where these corrections sit in a running system.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -588,41 +292,6 @@ for vLLM rollouts, together with the CISPO and SAPO objectives, in v0.7.0
 v0.8.0 (June 2026). Versions v0.9.0 (August 2026) and v0.9.1 (September 2026)
 followed; v0.9.1 made R2 router replay model-scoped and opt-in.
 :::
-
-Finally, compare against cheaper uses of the same compute. Supervised
-fine-tuning on verified traces, rejection-sampling fine-tuning, and best-of-$N$
-at inference (drawing $N$ responses and keeping the one that scores highest)
-may deliver the desired pass rate without online RL, the setting in which the
-policy generates fresh samples during training. Tülu 3 is one example of a
-broader post-training pipeline that combines supervised training,
-preference optimization, and RLVR rather than treating them as substitutes
-[@lambert2024tulu]. The comparison should match total generated tokens,
-verification cost, and inference budget.
-
-## Payoff and boundary
-
-RLVR turns a checker into a source of fresh training data. Its capability
-payoff is strongest on tasks with many hard prompts and reliable acceptance
-rules. Its efficiency payoff comes from learning without a hand-written target
-response for every prompt; critic-free variants can also avoid a separate value
-model. Its trust payoff is conditional: an independently executable rule is
-auditable, but only within the specification, implementation, and coverage
-boundaries of that rule.
-
-Open-ended tasks do not become verifiable because a detailed rubric exists.
-Rubric rewards can extend online RL beyond exact-answer domains, but they
-replace a mechanical acceptance rule with a structured judgment and
-reintroduce judge error and proxy optimization, in which the policy learns to
-satisfy the judge instead of the task [@gunjal2025rubrics]. A practical
-post-training system therefore mixes signals: exact checks where they are
-sound, process or preference feedback where they are not, and held-out human
-evaluation for the behavior that neither captures.
-
-Once a verifier is trustworthy, the same loop can bootstrap data: sample
-solutions, keep verified successes, train again, and repeat. @sec-reasoning-data-distillation
-continues with the data produced by that loop. @sec-inference-time-scaling
-spends extra samples after training instead, and @sec-training-agents extends
-the reward from one response to a trajectory of actions.
 
 ## Further reading
 
