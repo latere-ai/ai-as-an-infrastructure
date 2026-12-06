@@ -1,84 +1,52 @@
 # Non-Autoregressive and Diffusion Language Models {#sec-nar-lm}
 
-@sec-diffusion described paths through continuous states. Text has categorical
-states, and its length is usually not known in advance. Left-to-right decoding
-makes each token wait for the one before it. @gls-non-autoregressive generation
-shortens that serial dependency by predicting several positions together.
-@gls-diffusion adds a forward process that progressively corrupts the data and a
-learned reverse process that removes the corruption.
-The two ideas overlap, but they are not synonyms. A one-pass translation model
-can be non-autoregressive without being a diffusion model, while a block
-diffusion model can remain autoregressive across blocks.
+A language model from Part I writes its reply one token at a time, and each
+token waits for the one before it. Suppose a team serves code completion this
+way, and one decode step takes 10 ms. A completion of 256 tokens is 256 steps
+in a row, about 2.6 seconds, however much arithmetic capacity the GPU has to
+spare. Now the team is offered a sibling model with the same architecture that
+writes the 256 tokens as one block, revising all of them together over a few
+dozen rounds at most. Should it switch? This chapter follows that question through what
+parallel generation breaks, what repaired it, and what it costs.
 
-The attraction is shorter dependency depth, the number of model evaluations that
-must run one after another. For an $L$-token output, @gls-autoregression has $L$
-causally ordered decode steps; a masked model, which starts from placeholder
-mask tokens and fills them in, may revise all $L$ positions in $K$ rounds. That
-does not make its work $L/K$ times cheaper. Each round can score a full
-sequence. Every position also attends to positions on both sides, so hidden
-states change from round to round. As a result, the usual causal key-value
-cache, which stores the attention keys and values already computed for earlier
-tokens, cannot be reused unchanged. A useful comparison therefore covers
-dependency depth, total model work, output-length handling, and quality under
-the same serving setup, in place of a single serial-versus-parallel label.
+Two terms need separating. @gls-non-autoregressive generation predicts several
+positions in one step. @gls-diffusion adds a forward process that corrupts data
+gradually and a learned reverse process that removes the corruption. A one-pass
+translation model can be non-autoregressive without being diffusion, and a block
+diffusion model can stay autoregressive across blocks. In both, the serial axis
+is the same one @sec-diffusion found for images: the sampler step, not the
+output position.
 
-![Dependency depth under a simple decoding model, on linear axes. Autoregression needs one dependent round per output token, so its line rises with slope one, while an eight-round iterative decoder keeps its round count fixed as length grows. This is algorithmic depth, not measured latency or total compute.](/figures/nar-diffusion-lms-1.svg){#fig-nar-diffusion-lms-1}
+## Three ways to factor an output
 
-## Separate the factorization from the execution plan
-
-Here, $c$ is a source or prompt and $y=(y_1,\ldots,y_L)$ is its output. A
-factorization writes the probability of a whole output as a product of simpler
-conditional probabilities. An autoregressive model writes
+Take a source or prompt $c$ and an output $y=(y_1,\ldots,y_L)$. A factorization
+writes the probability of the whole output as a product of simpler conditional
+probabilities. @gls-autoregression writes
 
 $$
 p_\theta(y\mid c)
-=\prod_{i=1}^{L}p_\theta(y_i\mid y_{<i},c).
+=\prod_{i=1}^{L}p_\theta(y_i\mid y_{<i},c),
 $$
 
-Here, $\theta$ denotes model parameters; $L$ is output length; $y_i$ is token
-$i$; and $y_{<i}$ contains the earlier output tokens. The factorization gives a
-natural stopping rule because the model can emit an end-of-sequence token. With
-a causal @gls-kv-cache, each decode invocation processes one new query position
-while reusing keys and values from the prefix.
+where $\theta$ is the model's parameters and $y_{<i}$ the tokens before position
+$i$. This gives a stop rule for free, because the model can emit an
+end-of-sequence token, and with a causal @gls-kv-cache (the stored attention keys
+and values of earlier tokens) each step computes only one new position. Its
+cost is the chain: $L$ steps that cannot overlap.
 
-The original one-shot non-autoregressive translation model instead used
+The first non-autoregressive translation model dropped the chain. Given the
+source and a chosen length, every position is predicted at once, with no
+position conditioning on another's sampled token. That is one model evaluation.
+Gu et al. reported lower latency, and the smallest reported gap to the
+autoregressive teacher whose outputs they trained on was 2 BLEU, a measure of
+n-gram overlap with reference translations, while higher-quality decoding gave
+back part of the speed [@gu2017nar]. A BLEU gap is tied to its dataset and decoding setup.
 
-$$
-\begin{gathered}
-p_\theta(y\mid c,L,z)
-=\\[-0.4em]
-\prod_{i=1}^{L}p_\theta(y_i\mid c,L,z).
-\end{gathered}
-$$
-
-where $z$ is an optional latent (unobserved) variable, such as an alignment or
-the fertility counts described in the next section. Output
-positions share the encoded source and latent variables, but their sampled
-tokens do not condition on one another. All positions can therefore be scored
-in one model evaluation once $L$ and $z$ are chosen. Across operating points,
-Gu et al. reported substantial latency reductions; the smallest reported gap to
-the autoregressive teacher whose outputs they trained on was 2 BLEU, while
-higher-quality decoding reduced the speed advantage [@gu2017nar]. BLEU
-measures n-gram overlap with reference translations. A BLEU difference is
-specific to the dataset, tokenization, and decoding setup, so it does not
-transfer as a general quality unit.
-
-Iterative models introduce states $y^{(K)},\ldots,y^{(0)}$ and factorize one
-refinement step across positions:
-
-$$
-\begin{gathered}
-p_\theta\!\left(y^{(k-1)}\mid y^{(k)},c\right)
-=\\[-0.4em]
-\prod_{i=1}^{L}
-p_\theta\!\left(y_i^{(k-1)}\mid y^{(k)},c\right).
-\end{gathered}
-$$
-
-Here, $k$ is the current refinement round, $y^{(k)}$ is the whole current
-sequence, and $y^{(0)}$ is the final output. Positions are parallel within a
-round, but round $k-1$ waits for round $k$. The model may revise masks, tokens,
-or sequence length depending on the algorithm.
+Iterative models sit between the two. They hold a whole draft, predict all
+positions in parallel within a round, and repeat for $K$ rounds, so each round
+waits for the one before it. Block diffusion, which appears later, generates
+blocks of $B$ positions one after another and refines each in parallel. The
+dependency count for each design is:
 
 | Design | Dependent decode rounds | Work inside one round | Length mechanism |
 |---|---:|---|---|
@@ -87,42 +55,56 @@ or sequence length depending on the algorithm.
 | iterative refinement | $K$ | usually many or all positions | fixed, predicted, inserted, or collapsed |
 | block diffusion | $K\lceil L/B\rceil$ | one block of at most $B$ positions | append blocks until stopping |
 
-In the last row, $B$ is block size and $K$ is the number of denoising rounds per
-block. This table counts dependency, not FLOPs or wall-clock time.
+The table counts dependency, not work. Fewer rounds do not make the job
+$L/K$ times cheaper: each round scores a whole sequence, and because every
+position attends to both sides, hidden states change from round to round, so the
+causal cache cannot be reused as it is. For the team, suppose the sibling needs
+32 rounds for a 256-token block, eight times fewer than 256 steps. Each round
+scores all 256 positions, so the switch wins only if one round costs less than
+eight of today's 10 ms steps, 80 ms. That price is set by the hardware and the
+cache, which the rest of the chapter takes up.
 
-## Why an independent draft can mix valid translations
+## Why independent positions mix valid translations
 
-Translation is multimodal: one source sentence can have several valid targets.
-If one mode says “I do not know” and another says “I don't know,” independent
-position predictions can combine pieces of both. The resulting per-position
-distributions, the token marginals, may each look plausible while the joint
-sentence does not. Repetition and omission are the visible symptoms. Their cause
-is the conditional independence assumption, so models that restore some
-dependence between positions can reduce them.
+The cost of dropping the chain shows up in a small case, which the chapter keeps
+as its toy. One source sentence has three valid English translations: "i do not
+know the answer", "i don't know the answer .", and "i have no idea at all".
+Suppose they occur with probabilities 0.45, 0.35, and 0.2. Written as one
+sequence, each is fine. But a model that predicts every position independently
+gives position two "do" 45 percent of the time, "don't" 35 percent, and "have"
+20 percent, and it does the same at every other position without knowing which
+choice another position made. Pieces of different translations combine. The
+per-position probabilities, the token marginals, each look plausible while the
+sentence does not. Repetition and omission are how this appears in output.
+The cause is the conditional independence assumption, so methods that restore
+some dependence between positions reduce the damage.
 
-Early systems reduced this uncertainty in two ways. Gu et al. used a fertility
-latent, an integer count describing how many target positions each source token
-produces. It supplies an alignment and helps determine output length. They also
-trained on decoded outputs from an autoregressive teacher. Sequence-level
-knowledge distillation, which trains a student model on a teacher model's
-outputs, replaces each set of human references with a narrower
-teacher-generated target [@kim2016seqkd]. Zhou et al. measured this effect as
-lower alignment-based word-translation entropy on WMT14 English-German. In
-their experiments, stronger non-autoregressive students tended to benefit from
-more complex distilled data [@zhou2020understandingkd]. This is an empirical
-proxy and capacity trend, not a general theorem about the true sequence entropy.
+Early systems attacked it from two sides. Gu et al. predicted a fertility for
+each source token, an integer count of how many target positions it produces,
+which fixes an alignment and the output length before any token is chosen. They
+also trained on the autoregressive teacher's decoded outputs instead of human
+references. This is sequence-level knowledge distillation, training a student
+on a teacher's outputs [@kim2016seqkd]. A teacher's output is more regular than
+human translation, so for one source it offers fewer plausible targets, and the
+modes the student has to avoid mixing are fewer. Zhou et al. measured this as
+lower alignment-based word-translation entropy in their translation data, and
+found that stronger non-autoregressive students tended to benefit from more
+complex distilled data [@zhou2020understandingkd]. That is an empirical proxy, not a theorem.
 
-Distillation was central to classic non-autoregressive translation, but it is
-not a mathematical requirement for all parallel generation. It changes the
-training distribution, transfers the teacher's errors and preferences, and can
-make a student's apparent speed-quality result depend on an unreported teacher.
-A fair record names the teacher, decoding method, and whether evaluation uses
-human references or teacher outputs.
+Distillation has a price. It moves the training distribution toward the
+teacher's, passes on the teacher's errors and preferences, and lets a student's
+speed-quality result depend on a teacher the report may not name. A fair record
+says which teacher, which decoding method, and whether quality is scored against
+human references or teacher outputs. Distillation was central to classic
+translation of this kind, but parallel generation does not require it. The
+general method belongs to
+@sec-synthetic-data.
 
-## Refinement predates diffusion language models
+## Refinement before diffusion
 
-Several pre-diffusion systems added structure without returning to strict
-left-to-right decoding:
+Between 2018 and 2022 several systems recovered some dependence without
+returning to left-to-right order: by repeating the prediction, by summing over
+alignments, or by showing the model part of the answer during training.
 
 | Method | Training or decoding move | How it handles length | What remains serial |
 |---|---|---|---|
@@ -132,54 +114,43 @@ left-to-right decoding:
 | Glancing Transformer | reveal selected reference tokens during training | predict length at inference | no iterative inference in its one-pass form |
 | SUNDAE | train on unrolled denoising steps and repeatedly repair token sequences | usually fix a canvas | denoising iterations |
 
-Mask-Predict improved over one-shot decoding by spending a predetermined number
-of confidence-based refinement rounds [@ghazvininejad2019maskpredict]. The
-partially autoregressive Levenshtein Transformer made insertion and deletion
-explicit [@gu2019levenshtein]. Connectionist temporal classification (CTC)
-systems marginalized, that is, summed probability over, monotonic alignments
-containing blanks and repeats [@libovicky2018ctcnat;
-@chan2020imputer]. Glancing training exposed a decreasing number of target
-tokens as training progressed [@qian2021glat], while SUNDAE trained a denoiser
-through more than one of its own predicted states [@savinov2022sundae].
+Mask-Predict kept a predetermined number of rounds, each re-masking the least
+confident positions, and improved on one-shot decoding. The confident positions
+are fixed first and condition the rest, which is the move the toy below makes
+[@ghazvininejad2019maskpredict].
+The Levenshtein Transformer made insertion and deletion explicit [@gu2019levenshtein].
+Connectionist temporal classification (CTC) sums probability over monotonic
+alignments that contain blanks and repeats, which @sec-speech uses for speech
+[@libovicky2018ctcnat; @chan2020imputer]. Glancing training shows the model a
+shrinking number of target tokens as training goes on [@qian2021glat], and
+SUNDAE trained a denoiser on its own predicted states [@savinov2022sundae].
 
-These methods established useful operations: draft, mask, insert, delete,
-collapse, and refine. At the algorithmic level, Mask-Predict resembles
-absorbing-state diffusion, the mask-based corruption process defined in the next
-section, but it was not derived as the reverse chain of D3PM and does
-not inherit a diffusion likelihood bound merely because it uses masks.
-Comparisons of training objectives should keep the two apart.
+Mask-Predict resembles absorbing-state diffusion,
+defined next, but was not derived as the reverse chain of a diffusion model and
+carries no diffusion likelihood bound merely because it uses masks.
 
-## Put diffusion on categorical states
+## Diffusion on categorical states
 
-D3PM replaces Gaussian corruption with a Markov chain over a finite vocabulary
-[@austin2021d3pm]. Represent one token as a one-hot vector $x_t\in\{0,1\}^{V}$,
-where $V$ is vocabulary size. With a column-stochastic transition matrix
-$Q_t\in[0,1]^{V\times V}$, whose columns are each a probability distribution
-over the next state, one forward step is
-
-$$
-\begin{aligned}
-q(x_t\mid x_{t-1})
-&=\operatorname{Cat}(x_t;Q_t x_{t-1}),\\
-\bar Q_t&=Q_tQ_{t-1}\cdots Q_1.
-\end{aligned}
-$$
-
-and the direct marginal is
+Image diffusion adds Gaussian noise, which has no meaning for a token. D3PM
+replaces it with a Markov chain over a finite vocabulary [@austin2021d3pm].
+Write one token as a one-hot vector $x_t\in\{0,1\}^{V}$, where $V$ is the
+vocabulary size. A column-stochastic matrix $Q_t$, each column a probability
+distribution over the next state, moves it one step, and the product
+$\bar Q_t=Q_tQ_{t-1}\cdots Q_1$ jumps straight to step $t$:
 
 $$
 q(x_t\mid x_0)
 =\operatorname{Cat}(x_t;\bar Q_t x_0).
 $$
 
-Here, $q$ is the fixed forward process; $t$ is a corruption step;
-$\operatorname{Cat}(x;\pi)$ is a categorical distribution with probability
-vector $\pi$; and $\bar Q_t$ is the cumulative transition. For a sequence, the
-usual construction corrupts token positions independently even though the
-reverse model reads the whole corrupted sequence.
+Here $q$ is the fixed forward process and $\operatorname{Cat}(x;\pi)$ a
+categorical distribution with probability vector $\pi$. For a sequence the usual
+construction corrupts positions independently, even though the reverse model
+reads the whole corrupted sequence.
 
-An absorbing process adds a special mask state $m$ that a token can enter but
-never leave. In continuous time, the single-position marginal can be written
+The choice of $Q_t$ matters most for text. The absorbing choice adds a mask
+state $m$ that a token can enter and never leave. Its single-position marginal
+in continuous time is
 
 $$
 \begin{gathered}
@@ -189,29 +160,25 @@ t\in[0,1].
 \end{gathered}
 $$
 
-Here, $x$ is the clean one-hot token, $z_t$ is its corrupted state,
-$m$ is the one-hot mask token, $\pi_t(x)$ is the displayed categorical
-probability vector, and $\alpha_t$ is a decreasing keep probability with ideal
-endpoints $\alpha_0=1$ and $\alpha_1=0$. Because a masked token stays masked
-for the rest of the forward process, the network receives sequences made from
-clean vocabulary items and a known mask symbol, rather than arbitrary Gaussian
-vectors that later need rounding.
+Here $x$ is the clean one-hot token, $z_t$ its corrupted state, $m$ the one-hot
+mask token, and $\alpha_t$ a decreasing keep probability with ideal endpoints
+$\alpha_0=1$ and $\alpha_1=0$. At $t=0$ nothing is masked, and at $t=1$
+everything is. The network therefore sees real vocabulary items and a known mask
+symbol, not Gaussian vectors that later need rounding back to tokens.
 
-Continuous embedding diffusion is a different branch. Diffusion-LM corrupts
-word embeddings and uses gradients through the continuous state for controllable
-generation [@li2022diffusionlm]. Plaid develops a likelihood-based continuous
-language model at larger scale [@gulrajani2023plaid]. Those models must connect
-continuous outputs back to discrete tokens; absorbing diffusion stays categorical
-throughout. Results from the two branches should not be merged into one quality
-claim.
+A different branch keeps the continuous state. Diffusion-LM corrupts word
+embeddings and uses gradients through the continuous state for controllable
+generation [@li2022diffusionlm], and Plaid develops a likelihood-based
+continuous language model at larger scale [@gulrajani2023plaid]. Both must map
+continuous outputs back to tokens, which absorbing diffusion avoids.
 
-## Derive the masked-diffusion training loss
+## The training loss is a weighted masked cross-entropy
 
-For the absorbing process, a substitution-based reverse parameterization copies
-unmasked tokens and predicts a clean-token distribution only at masked positions.
-Under that parameterization, the continuous-time negative evidence lower bound,
-a tractable upper bound on the negative log-likelihood of the data, reduces to
-[@sahoo2024mdlm; @shi2024md4]
+Training needs a loss. For the absorbing process, a substitution-based reverse
+parameterization copies unmasked tokens and predicts a clean-token distribution
+only at masked positions. Under it the continuous-time negative evidence lower
+bound, a tractable upper bound on the negative log-likelihood of the data,
+reduces to [@sahoo2024mdlm; @shi2024md4]
 
 $$
 \begin{gathered}
@@ -226,99 +193,94 @@ $$
 \end{gathered}
 $$
 
-Here, $x=(x^{(1)},\ldots,x^{(L)})$ is a clean sequence; $z_t$ is produced by
-independently masking its positions with keep probability $\alpha_t$;
-$\alpha_t'=d\alpha_t/dt$; $i$ indexes positions currently equal to mask $m$;
-and $\ell_\theta$ sums negative log-probabilities over those positions, using
-$p_\theta(x^{(i)}\mid z_t,t)$ as the model's clean-token probability at position
-$i$. Because $\alpha_t$ decreases, the weight
-$-\alpha_t'/(1-\alpha_t)$ is nonnegative. In practice, training samples times
-and masking patterns rather than evaluating the integral exactly. The apparent
-singularity at the clean endpoint is interpreted as a limit; the probability of
-observing a masked position vanishes there, and implementations use numerically
-stable finite sampling.
+Here $x=(x^{(1)},\ldots,x^{(L)})$ is a clean sequence, $z_t$ comes from masking
+its positions independently with keep probability $\alpha_t$, $\alpha_t'$ is the
+derivative $d\alpha_t/dt$, and $\ell_\theta$ sums the negative log-probability
+of the true token over the positions that are currently masked. The weight
+$-\alpha_t'/(1-\alpha_t)$ is nonnegative because $\alpha_t$ decreases. Training
+samples a time and a masking pattern instead of evaluating the integral.
 
-The inner term is masked-token cross-entropy. The diffusion objective is
-therefore a weighted family of masked-language-model losses over many corruption
-levels. It differs from ordinary BERT training, which teaches a bidirectional
-encoder to fill in masked tokens: BERT uses a particular masking recipe and was
-not defined with this reverse process, carry-over rule, time weighting, or
-likelihood bound. An existing masked language model does not become a complete
-generator until its training and sampling procedures supply those missing
-pieces.
+Take the toy sentence "i do not know the answer" and suppose three of its six
+tokens are masked. The model predicts those three from the other three, and the
+loss is the sum of their cross-entropies, scaled by the weight. The weight is
+large when few tokens are masked and small when most are, so each corruption
+level counts as the bound requires. The inner term is ordinary masked-token
+cross-entropy, so the objective is a
+weighted family of masked-language-model losses over every corruption level,
+from one masked token to all of them. BERT, the bidirectional encoder trained
+to fill in masked tokens, uses one masking recipe and has no reverse process,
+carry-over rule, time weighting, or likelihood bound. An existing masked model
+therefore does not become a generator until training and sampling supply them.
 
-Generation starts from an output canvas, a fixed-length sequence of $L$ masks.
-At each reverse step, the model predicts clean tokens from the entire current
-state, the sampler reveals a schedule-dependent subset, and the absorbing
-reverse parameterization carries already revealed tokens forward. This
-procedure, which draws each state from the learned reverse chain in order, is
-called ancestral sampling. Unlike confidence-based Mask-Predict variants, the
-ancestral sampler need not re-mask a revealed token. The final step must remove
-every remaining mask. Length $L$ still has to be chosen, predicted, or handled
-by a blockwise extension.
+Generation starts from a canvas of $L$ masks. At each step the model predicts
+clean tokens for the whole current state, a schedule decides which positions to
+reveal, and revealed tokens are carried forward. Drawing each state from the
+learned reverse chain in order is ancestral sampling, where the schedule sets
+how many positions unmask at each step and which ones is left to chance.
+Choosing the most confident positions is a separate heuristic, the one the
+toy below compares. Unlike Mask-Predict, ancestral sampling never re-masks a
+revealed token, and the last step removes every remaining mask. The length $L$ is still chosen, predicted, or left to a
+blockwise extension.
 
-## Distinguish concrete-score caching from a KV cache
+## Reusing work when every position sees every other
 
-SEDD describes a continuous-time discrete diffusion through ratios of noisy
-marginal probabilities. For neighboring sequences $x$ and $y$ that differ at
-one token position, its concrete score is
+In autoregression a cache stores what a
+finished token computed, because no later token can change it. With
+bidirectional attention a reveal changes every position's hidden state, so
+there is nothing safe to store.
 
-$$
-s_t(x)_y=\frac{p_t(y)}{p_t(x)}.
-$$
+Caching a diffusion model takes more than one idea, and the first rests on SEDD. SEDD describes
+discrete diffusion through ratios of noisy marginal probabilities between
+sequences that differ at one token, called the concrete score. A network
+approximates only the ratios the sparse token graph needs, not a transition
+matrix over every possible sequence. Its score-entropy objective improved
+perplexity, a likelihood measure on which lower is better, over earlier
+diffusion language models. It was competitive with GPT-2-scale autoregressive
+baselines in its experiments [@lou2023sedd]. One full-sequence diffusion
+evaluation is not cost-equivalent to one cached autoregressive step, so the
+network-evaluation tradeoff it reports holds only for the samplers it tested.
 
-Here, $p_t$ is the noisy sequence distribution at time $t$, and $s_t(x)_y$ is
-the ratio associated with the transition from $x$ to $y$. A neural network
-approximates the ratios required by the sparse token transition graph rather
-than representing an exponentially large sequence transition matrix. SEDD's
-score-entropy objective improved perplexity, a likelihood-based measure on
-which lower is better, over earlier diffusion language models and was
-competitive with GPT-2-scale autoregressive baselines in its experiments
-[@lou2023sedd]. Its reported network-evaluation tradeoff is internal
-to those tested samplers; one full-sequence diffusion evaluation is not cost
-equivalent to one cached autoregressive token step.
-
-RADD specializes the score for absorbing diffusion. It factorizes the required
-ratio into a clean-data conditional distribution and a known time-dependent
-scalar [@ou2024radd]. If $x_t^{i\leftarrow y}$ replaces mask position $i$ in
-$x_t$ with clean token $y$, then the relation for the true (population)
-distribution is
+RADD specializes this to the absorbing process, where the required ratio
+factorizes into a clean-data conditional and a known time-dependent scalar
+[@ou2024radd]. If $x_t^{i\leftarrow y}$ puts clean token $y$ in masked position
+$i$ of $x_t$, then
 
 $$
 \begin{gathered}
 \frac{p_t\!\left(x_t^{i\leftarrow y}\right)}{p_t(x_t)}
 =\frac{\alpha_t}{1-\alpha_t}\\[-0.2em]
 \quad\times
-p_0\!\left(X_i=y\mid X_U=x_{t,U}\right).
+p_0\!\left(X_i=y\mid X_U=x_{t,U}\right),
 \end{gathered}
 $$
 
-Here, $U$ is the set of unmasked positions; $X_U=x_{t,U}$ means that the clean
-random sequence $X$ agrees with the visible tokens in $x_t$; $p_0$ is the clean
-data distribution; and $\alpha_t/(1-\alpha_t)$ is the known schedule factor.
-The learned conditional on the right need not take $t$ as input even though the
-analytic scalar remains time-dependent. If a reverse transition leaves the
-corrupted sequence unchanged, that denoiser's
-output can be reused at the next time point. This is model-output caching across
-an unchanged state. It is different from a causal KV cache, which reuses prefix
-keys and values while appending a new token.
+where $U$ is the set of unmasked positions, $p_0$ the clean data distribution,
+and $\alpha_t/(1-\alpha_t)$ the known schedule factor. The learned conditional
+need not take $t$ as input. Hence if a reverse step leaves the sequence
+unchanged, the denoiser's output can be reused at the next time. That happens
+often when the time steps are small, since with 1,000 steps for 128 tokens most
+steps unmask nothing. That caches a
+model output across an unchanged state, which differs from a KV cache that
+reuses prefix keys and values while a token is appended. RADD also connects
+absorbing diffusion to any-order autoregressive factorizations, where variables
+are revealed in many orders. That is a statement about the probability model. A
+bidirectional denoiser can still rescore a whole canvas each round.
 
-RADD also connects absorbing diffusion to any-order autoregressive
-factorizations. The probability model may reveal variables in many orders rather
-than one fixed left-to-right order. That representational equivalence does not
-make the execution plans equivalent: a bidirectional denoiser can still score a
-whole canvas repeatedly.
+Later work added a cache that is approximate. Fast-dLLM stores keys and values
+block by block for bidirectional diffusion models even though they are no longer
+exact, reports minimal accuracy loss, and with a confidence-thresholded
+parallel decoding rule reports up to 27.6 times higher throughput on LLaDA and
+Dream, two open diffusion models described below, all as author-reported
+figures [@wu2025fastdllm]. The price is that outputs are no longer exactly those
+of the uncached model.
 
-## Recover length and prefix caching with blocks
+## Blocks recover length and prefix caching
 
-Full-sequence masked diffusion normally begins with a fixed canvas. Full
-bidirectional attention also changes hidden states throughout that canvas after
-each reveal, so the standard causal prefix KV cache cannot simply be carried
-between rounds. Block diffusion changes the factorization: it generates blocks
-autoregressively, then denoises positions within the current block in parallel
-[@arriola2025blockdiffusion]. Completed blocks form a stable prefix, so their KV
-state can be cached, and generation can continue for an arbitrary number of
-blocks.
+Block diffusion changes the factorization instead. It generates blocks
+autoregressively and denoises positions within the current block in parallel
+[@arriola2025blockdiffusion]. Finished blocks form a prefix that no later round
+changes, so their keys and values can be cached, and generation can go on for as
+many blocks as needed, which answers the length problem as well.
 
 ```{figure}
 //| figure: block-diffusion-decode
@@ -328,32 +290,27 @@ block: 16
 rounds: 8
 ```
 
-Under these assumptions, full masked diffusion has the shortest dependency chain
-but predicts eight times as many token positions as cached autoregression. Block
-diffusion lies between them in dependency depth while doing the same illustrative
-number of within-block position predictions as full masked diffusion. Actual
-latency depends on attention shape, kernels, batch, memory traffic, and how much
-parallel hardware each evaluation can use.
+In the figure's 128 positions with blocks of 16 and 8 rounds per block,
+autoregression needs 128 rounds, block diffusion 64, and one full canvas 8. Both
+diffusion variants score 1,024 positions, eight times the 128 of cached
+autoregression, so the full canvas has the shortest chain and the same work as
+the blocks. Real latency depends on kernels, batch, and memory traffic, which only a
+measurement settles.
 
-Fewer rounds are cheaper only if the parallel reveals stay coherent. The
-runnable below measures that on the translation example from
-earlier in this chapter, reduced to six positions: the clean
-distribution $p_0$ puts weight on three valid translations, "i do not know the
-answer", "i don't know the answer .", and "i have no idea at all", each with 2
-percent noise per position. Because $p_0$ is known, the denoiser is exact: each
-round computes $p_0(X_i=y\mid X_U=x_U)$ from the posterior over the three
-translations given the visible tokens, then samples every position it reveals
-independently from that conditional, as a masked-diffusion round does. The
-cell decodes 4,000 outputs for every round count $K$ from 1 to 6, revealing
-positions in random order or most-confident first, and counts the outputs that
-are exactly one translation. It asserts the two closed forms at the ends: with
-one position per round the output follows $p_0$ by the chain rule, and with a
-single round it follows the product of the token marginals, which almost never
-forms a translation. Revealing the most confident positions first commits to
-one translation early and reaches the one-per-round rate at three rounds;
-random order needs five. The printed mixtures show the repetition and omission
-symptoms described above. Change `w` to make one translation dominant, and
-the single-round output forms a translation far more often.
+Fewer rounds pay only if the parallel reveals stay coherent, and the translation
+toy can measure that. Reduce it to six positions with 2 percent noise per
+position around each translation. Because the distribution $p_0$ is known, the
+denoiser is exact: each round computes $p_0(X_i=y\mid X_U=x_U)$ from the
+posterior over the three translations given the visible tokens, then samples
+every position it reveals independently. The cell decodes 4,000 outputs for
+each round count $K$ from 1 to 6, revealing positions in random order or most
+confident first, and counts outputs that are exactly one translation. It asserts
+the two closed forms at the ends: one position per round follows $p_0$ by the
+chain rule, and one round follows the product of the token marginals, which
+forms a valid translation about 2 percent of the time. With one position per round, about 89 percent do. Most-confident
+first commits to one translation early and reaches that rate at three rounds,
+random order at five. The printed mixtures show the repetition and omission. Set `w` so one
+translation dominates and one round succeeds far more often.
 
 :::: {.runnable}
 ```python
@@ -409,11 +366,11 @@ print("most frequent mixed outputs at K = 1:", *[f"  {s!r}" for s, _ in mixed.mo
 ```
 ::::
 
-## Read scale demonstrations as scoped evidence
+## What the large models show
 
-Large diffusion language models established that models with this objective
-can be trained or adapted beyond the earlier GPT-2-scale experiments. They did
-not create one controlled comparison in which only the factorization changed.
+Large diffusion language models showed that this objective can be trained or
+adapted beyond GPT-2 scale. They did not give one controlled comparison in which
+only the factorization changed.
 
 | System | What its construction demonstrates | What it does not establish by itself |
 |---|---|---|
@@ -422,47 +379,44 @@ not create one controlled comparison in which only the factorization changed.
 | LLaDA-MoE | a 7B-total, 1.4B-active sparse diffusion model can train on roughly 20T tokens | equal cost or quality to a matched sparse autoregressive run |
 | LLaDA 2.0 | converted autoregressive MoE weights can produce diffusion models up to 100B total parameters | a 100B diffusion model trained from scratch |
 
-LLaDA's paper reports strong results against its own autoregressive baselines and
-selected external models, including an 8B model trained from scratch
-[@nie2025llada]. Dream instead initializes from Qwen2.5 autoregressive weights
-[@ye2025dream]. LLaDA-MoE reports 7B total parameters, 1.4B active parameters
-(the weights used for each token), and approximately 20T training tokens
-[@zhu2025lladamoe]. LLaDA 2.0 converts
-pretrained autoregressive models through staged block and full-sequence diffusion
-training, reaching 100B total parameters in its sparse variant [@bie2025llada2].
-These are distinct claims about training route, active compute, and total model
-capacity.
-
-Mercury and Seed Diffusion also report high code-generation throughput
-[@khanna2025mercury; @song2025seeddiffusion]. Those results show that engineered
-diffusion systems can occupy useful speed-quality operating points. Because the
-reports use different models, tokenizers, accelerators, output lengths, batches,
-and quality suites, their speedups do not transfer as one multiplier for the
-model class.
+LLaDA reports strong results against its own autoregressive baselines and some
+external models, including an 8B model trained from scratch [@nie2025llada].
+Dream initializes from Qwen2.5 autoregressive weights [@ye2025dream]. LLaDA-MoE
+reports 7B total and 1.4B active parameters (the weights used for each token)
+and about 20T training tokens [@zhu2025lladamoe]. LLaDA 2.0 converts pretrained
+autoregressive models through staged block and full-sequence diffusion training,
+reaching 100B total parameters in its sparse variant [@bie2025llada2]. Mercury
+and Seed Diffusion report high code-generation throughput
+[@khanna2025mercury; @song2025seeddiffusion], but with different models,
+tokenizers, accelerators, output lengths, batches, and quality suites, so the
+speedups do not combine into one multiplier for the model class. Across models with different tokenizers,
+perplexity per token and tokens per second also do not compare, because a
+larger vocabulary makes fewer, harder tokens. Per-character or per-byte measures
+can supplement them.
 
 A release that pairs a diffusion model with an autoregressive model of the same
-family removes several of those differences at once. When one lab builds the
-diffusion model on the architecture and parameter budget of its own
-autoregressive model and reports both on one evaluation suite, model size,
-active compute, and benchmarks match. The pairing is still not controlled in
-the strict sense. The diffusion model may add components such as a separate
-encoder or a new output head, it runs its own sampler, and the lab may not say
-whether training started from the autoregressive weights or how much training
-each model received. Such a pairing can show two things: the quality cost of
-the diffusion design at matched size, task by task, and the serving regime in
-which its speed claim holds.
+family removes several of those differences, and it is the closest thing to the
+team's offer. One lab builds the diffusion model on the architecture and
+parameter budget of its own autoregressive model and reports both on one suite.
+The pairing is still not controlled. The diffusion model may add an encoder or
+an output head, it runs its own sampler, and the lab may not say whether training
+started from the autoregressive weights. It can show two things: what the
+diffusion design costs in quality at matched size, task by task, and the serving
+regime in which its speed claim holds.
 
-Per-user speed, the tokens per second one request receives, and cost at high
-concurrency are separate measurements. At small batch sizes an autoregressive
-decode step reads the active weights to produce one token per request, so it
-is limited by memory bandwidth and most of the accelerator's arithmetic
-capacity sits idle (@sec-serving-problem). A diffusion round applies the
-weights it loads to every position of a block, which raises the arithmetic
-done per byte read and turns that idle capacity into more tokens for the same
-request. At high concurrency, batching many autoregressive requests already
-keeps the arithmetic units busy, and the extra positions a diffusion round
-scores, which @fig-nar-spectrum counts, become paid work. The per-user gain
-can then shrink, and the cost per generated token can exceed autoregression's.
+That regime is the second question for the team. At small batch sizes an
+autoregressive decode step reads the active weights to make one token per
+request. It is limited by memory bandwidth, and most arithmetic capacity sits
+idle (@sec-serving-problem). A diffusion round applies the weights it loaded to
+every position of a block, so the idle capacity becomes more tokens for the same
+request. At high concurrency batching many autoregressive requests already keeps
+the arithmetic units busy, and the extra positions a diffusion round scores,
+which @fig-nar-spectrum counts, become paid work. The per-user gain shrinks and
+the cost per token can exceed autoregression's. A mixture-of-experts model loads
+only some experts per token, but a block of positions
+reaches more of them, so the weights read per round grow and the gain is smaller
+than for a dense model. A fast finish also matters less if the output exposes no
+stable prefix to stream in the editor.
 
 ::: {.callout-note .dated}
 ## As of November 2026
@@ -510,70 +464,35 @@ can then shrink, and the cost per generated token can exceed autoregression's.
   completed 50% [@inception2026mercury3].
 :::
 
-## Benchmark the deployed generator
-
-A reproducible comparison fixes the task and reports every decoding setting
-that affects the result:
-
-| Dimension | Report |
-|---|---|
-| quality | likelihood bound or perplexity with identical tokenization, task metrics, and human evaluation where needed |
-| dependency | output length, denoising rounds, block size, and network-function evaluations |
-| work | positions scored per evaluation, attention pattern, active parameters, and any skipped or cached states |
-| latency | time to first visible output, time to complete, and per-request latency at declared batch |
-| throughput | requests and tokens per second, including tokenizer and post-processing policy |
-| hardware | accelerator, count, precision, compiler, kernels, and memory limits |
-| output policy | fixed or predicted length, stop rule, mask schedule, confidence rule, and sampling randomness |
-
-Perplexity is not directly comparable when tokenizers differ because a “token”
-then represents different amounts of text. Tokens per second has the same
-problem. Character or byte throughput can supplement it, but quality and latency
-must still be measured on the same requests. For interactive use, a system that
-finishes quickly but exposes no stable prefix may also feel different from a
-streaming autoregressive system with a low time to first token.
-
-Method choice follows the workload:
-
-| Workload | Useful starting point | Main risk to test |
-|---|---|---|
-| open-ended streaming chat | autoregressive or blockwise generation | end-to-end latency and stop behavior |
-| fixed-length infilling or constrained editing | masked diffusion or iterative refinement | mask schedule and global consistency |
-| translation with strict latency target | one-shot or iterative NAR | mode mixing, length, and teacher dependence |
-| batch code completion | benchmark AR, block, and full diffusion under one harness | tokenizer-adjusted throughput and correctness |
-| arbitrary-order completion | masked or any-order model | calibration under unusual reveal orders |
-
 ::: {.callout-important}
 ## What's contested
 
 It remains unsettled where diffusion language models beat autoregression after
 quality, hardware, output length, and serving software are controlled. Parallel
-position updates and bidirectional context are advantages for fixed-canvas
-editing and arbitrary-order completion. Autoregression retains a simple stop
-rule, stable streaming prefix, and mature causal caching. Scale demonstrations
-remove “these models cannot be made large” as a blanket objection, but parameter
-count and author-reported throughput do not prove frontier-quality or
-cost-matched parity. Same-family pairings narrow the question to two
-measurements: the quality the diffusion design gives up at matched size, and
-whether its per-user speed at low concurrency carries over to the batch sizes
-of shared serving. The current evidence establishes more viable designs for
-text generation and leaves open whether any of them will replace autoregression.
-Diffusion can also work inside autoregressive decoding, as a small block
-diffusion drafter whose proposals the autoregressive target verifies, which
-leaves the target's output distribution unchanged (@sec-faster-decoding)
-[@chen2026dflash].
+updates and bidirectional context favor fixed-canvas editing and arbitrary-order
+completion. Autoregression keeps a simple stop rule, a stable streaming prefix,
+and mature causal caching. Fast-dLLM's approximate cache cuts recomputation, but
+has not been compared with cached autoregression on matched stacks. Scale demonstrations remove "these models cannot be made large"
+as an objection, but parameter count and author-reported throughput do not prove
+frontier-quality or cost-matched parity. Same-family pairings reduce the question
+to two measurements: the quality given up at matched size, and whether per-user
+speed at low concurrency survives the batch sizes of shared serving. Diffusion
+can also work inside autoregressive decoding, as a small block diffusion drafter
+whose proposals the autoregressive target verifies, which leaves the target's
+output distribution unchanged (@sec-faster-decoding) [@chen2026dflash]. The
+evidence establishes several viable designs and leaves open whether any will
+replace autoregression.
 :::
 
 ::: {.callout-tip}
 ## Lower-layer constraint
 
-The serving stack determines whether parallel token prediction becomes a
-latency win. A full masked round exposes parallel work but often recomputes a
-bidirectional canvas. Autoregression exposes little parallelism within one
-request but reuses a causal prefix. Block diffusion trades between those
-properties. The decisive measurements are network evaluations, positions
-recomputed, cache bytes, memory bandwidth, batch, and kernels. A round count
-such as “eight rounds” describes the algorithm; its latency has to be measured
-on the serving stack.
+The serving stack decides whether parallel token prediction becomes a latency
+win. A full masked round exposes parallel work but recomputes a bidirectional
+canvas, autoregression exposes little parallelism in one request but reuses a
+causal prefix, and block diffusion trades between them. A round count describes
+the algorithm. Its latency has to be measured on the stack that will serve it,
+on the team's own requests, at the batch sizes it will see.
 :::
 
 ## Further reading
