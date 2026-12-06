@@ -12,41 +12,17 @@ committed: the commit log already holds that.
 
 ### Changed
 
-- **Eleven more chapters are rewritten** in English and Chinese under the
-  same conventions. Chapters that share a case are listed together.
-  - Three chapters follow the help desk. *The Model as an Artifact* follows
-    the download of the model the desk hosts itself through the places
-    where it can break, and asks what each check proves. *Benchmarks as
-    Measurement Contracts* compares a cheaper model B with the current
-    model A on 400 of the desk's own resolved tickets, and shows how trying
-    100 prompt variants on the same tickets inflates the best score by
-    about six points. *Serving, Gateways, and Compute* sizes the desk's
-    ticket-sorting model, gpt-oss-120b on one H100 per replica, from a
-    replayed load sweep: one replica carries the peak with a warm prefix
-    cache and two with a cold one, plus a spare.
-  - Three chapters use Llama 3. *Frameworks and Automatic Differentiation*
-    follows one feed-forward block of the 8B model as it is differentiated,
-    compiled, and spread over eight GPUs. *Beyond Dense Transformers*
-    rebuilds the 8B model as a mixture of eight experts, 47.5 billion
-    parameters stored and 13.7 billion evaluated per token, and as a
-    hybrid with state-space layers. *Mid-Training* follows the end of the
-    405B model's run: six stages that lengthen the context to 128K tokens,
-    then the final anneal.
-  - *Verifiable Rewards and Reasoning Transfer* returns to the consultancy,
-    which now trains on 5,000 tasks that each start from a failing test. A
-    policy learns to special-case the visible tests, and hidden tests
-    catch it.
-  - *Runtime Safety* continues the agent that fixes a flaky test: a
-    stranger's comment on an issue asks it to post a CI token from a
-    private repository.
-  - *Eliciting Reasoning* follows a freight quote that should come to 31
-    boxes and $155, and that a model answering at once rounds down to 30
-    boxes and $150.
-  - *Multimodal Models* follows a marketplace assistant that reads a
-    seller's photo, makes a 1,024-pixel image, and then a 16-second clip,
-    counting the positions each step costs: 576, 4,096, and 73,728.
-  - *RAG and Retrieval* follows one question from an on-call engineer
-    across 40,000 runbooks, postmortems, and tickets.
+- **Eleven more chapters are rewritten** in English and Chinese, each
+  around one running case. For the help desk: *The Model as an Artifact*,
+  *Benchmarks as Measurement Contracts*, and *Serving, Gateways, and
+  Compute*. For Llama 3: *Frameworks and Automatic Differentiation*,
+  *Beyond Dense Transformers*, and *Mid-Training*. For the consultancy:
+  *Verifiable Rewards and Reasoning Transfer*. For the agent that fixes a
+  flaky test: *Runtime Safety*. With a case of their own: *Eliciting
+  Reasoning*, *Multimodal Models*, and *RAG and Retrieval*.
+- **The reader changelog's entry for this week is a third of its length.**
+  It lists the rewritten chapters by the case they share and gives each
+  correction in a few sentences, where it had retold every chapter.
 
 ### Fixed
 
