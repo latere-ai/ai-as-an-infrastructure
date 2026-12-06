@@ -1,66 +1,133 @@
 # Evaluation and Observability {#sec-eval-practice}
 
-An evaluation begins with an **evaluation release**: a named decision about one
-version of a complete system. Before anything runs, the release fixes the
-system fingerprint (the revisions of every component that can change behavior),
-the decision claim, the target population, the critical slices (named subsets
-of cases, such as one language, that are judged separately), the
-release gate, and the rollback target. The result tells an owner whether to
-merge, canary, ramp, stop, or continue operating the system.
+The flaky-test agent of @sec-agents-practice runs for a platform team with about two hundred repositories. Each run ends in a pull request, or in a comment that no cause was found, and a maintainer approves its one push. That chapter ended with a question it could not answer: when somebody asks about a run, what did the run leave behind? Here the team has a second reason to ask. It wants to move the agent to a new model version, and it will not do that on the strength of a few runs that looked good.
 
-This chapter turns the measurement principles from @sec-benchmarks,
-@sec-statistical-reliability, @sec-human-evaluation-rubrics,
-@sec-judging-holistic, @sec-factuality-grounding, @sec-evaluating-agents, and
-@sec-operational-evaluation into an operating protocol. The subject is the
-running application, including the serving layer (@sec-serving-stack), model
-gateway (@sec-wiring-stack), retrieval (@sec-retrieval-practice), agents
-(@sec-agents-practice), and any fine-tuned model (@sec-training-practice).
+Suppose the agent finishes about 40 runs a day. A maintainer opens a pull request from last Tuesday and asks why the agent changed one line of a test and not the line above it. Answering takes the model's replies and the tool results.
 
-## Freeze the release contract
+## What should a run record?
 
-The **release contract** records the answers to six questions before any result
-is visible.
+The harness already keeps a journal of every model reply, tool result, and approval, so that a restarted worker can rebuild the run (@sec-the-harness). The journal belongs to one run and sits in the harness's store. The maintainer's question crosses services: the gateway that forwarded the model call, the tool server that answered `run_tests`, the sandbox that ran the suite, and the tracker that started the run. @gls-observability, the ability to tell what a system did from the records it emits, is what that question needs, and the record is a trace. The harness writes it from its own journal and not from the model's account of itself, because a record the model writes is not evidence of what ran (@sec-runtime-safety).
 
-| Contract field | What to record |
-| --- | --- |
-| Decision | Merge, shadow, canary, ramp, rollback, or continued operation; owner and expiry |
-| System fingerprint | Model revision, prompt revision, retrieval snapshot, tool schema, policy revision, parser, and gateway configuration |
-| Claim | Decision claim, metric direction, independent unit, target population, time window, and case weight |
-| Evidence | Dataset revision and provenance, scoring protocol, repeated-trial policy, critical slices, and uncertainty method |
-| Gate | Hard constraints, non-inferiority margins, risk ceilings, latency and cost budgets, and stop rules |
-| Recovery | Last-known-good revision, rollback trigger, rollback procedure, and requalification trigger |
+The unit of that record is the span, introduced by Google's Dapper in 2010 for requests that cross many services [@sigelman2010dapper]. A span is one timed operation with a start, an end, a status, and attributes, and a trace is the tree of spans that belong to one request. In the agent's case a trace is one run. Its root span covers the whole run, and under it sit one span per model call, one per tool call, one per approval wait, and one for the sandbox start. Spans in OpenTelemetry carry a trace ID, a span ID, and the parent's ID, and a span link associates a span with others that are causally related without being its parent [@otel2026tracesconcept].
 
-The fingerprint lists component revisions because a prompt, index, tool
-description, safety policy, parser, route, or provider alias can change behavior
-while the model name and the application version stay the same. Each evaluation
-result is therefore bound to immutable component digests. Without that binding,
-production ML systems accumulate hidden dependencies and failure modes that
-appear when the world around them changes [@sculley2015debt; @breck2017mltest].
+The OpenTelemetry GenAI conventions fix names for the common spans: `invoke_agent` for the agent, `chat` for a model call, `execute_tool` for a tool call, and attributes such as `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, and `gen_ai.tool.name` [@otel2026genaisemconv]. They also cover retrieval, which this agent lacks. The response model matters because it records which model answered, which can differ from the one the request named. A provider that swaps the model behind an alias is a change the record must show. The conventions are still in development, so the team pins the release it emits (the dated block below).
 
-### Three different jobs
+Names alone leave out what @sec-agents-practice asked for: what each tool call was and what allowed it. That part is the team's own schema, written down so that another reader can use it. On each `execute_tool` span the team adds the bundle version of @sec-the-harness (instructions, model, tool schemas, and policies as one numbered unit), the sandbox image digest, the destination of any outbound connection, and the decision of the guard. For `git_push` the decision names the approval and the commit ID the maintainer was shown, so the span can answer whether the push was the approved one.
 
-Evaluation asks whether declared evidence supports a decision about a fixed
-system. In a running system, @gls-observability records enough structured events
-to reconstruct what the system did. Monitoring compares measurements with
-thresholds over time and routes exceptions to an owner. The three jobs can share
-storage and instrumentation, but each answers a different question.
+Two kinds of run are easy to lose. A denied call never executes, so no tool span exists unless the guard writes one, with the rule that refused the call and a status of denied. A crashed worker never closes the spans it had open. The harness knows which call was in flight when the lease changed hands, so the successor closes that span with an unknown outcome and starts its own, linked to it.
 
-A trace is partial evidence of what the system did; it is not a label and not
-ground truth. Instrumentation can be absent, sampled, dropped, redacted, or
-wrong, and a quality score can also be wrong. Keeping traces and scores apart
-prevents a telemetry export failure from looking like an improvement in product
-quality.
+Evaluation adds one requirement. Every row needs stable identifiers for the repository, the run, the model, and the scorer, or the pairs and clusters of a comparison cannot be rebuilt (@sec-statistical-reliability). The repository ID goes on the root span and on every span below it.
 
-## Choose the tooling
+::: {.callout-tip}
+## Constraint arrow
 
-The tools divide along the same jobs, and the first division is between
-capability evaluation and application evaluation. A capability harness
-measures a model: it compares checkpoints, validates a fine-tune
-(@sec-training-practice), or reproduces a published benchmark number. An
-application evaluation tool measures the running system, one prompt, retrieval
-pipeline, and agent, against the release contract. Observability platforms
-record traces, and most of them now also score traces and manage datasets, so
-one product often serves several jobs while the jobs themselves stay separate.
+The harness decides what evaluation can later do. A run whose record holds the bundle version, the resolved model, and every tool result can be replayed and paired against another version. A run kept as text in a log cannot, and no scorer built afterward repairs that. Hidden dependencies like these are machine learning's technical debt [@sculley2015debt; @breck2017mltest].
+:::
+
+## How does the record cross services?
+
+A trace spans services only if each hop passes along who it belongs to. W3C Trace Context does this with a `traceparent` header that holds the trace ID, the caller's span ID, and a flags byte whose one defined bit says whether the caller recorded the trace [@w3c2021trace]. The harness sends it on every call to the gateway, the tool servers, and the sandbox, and each starts its spans as children.
+
+A header from outside cannot be trusted just because it parses. The standard calls the flags a recommendation, partly because of abuse: a service that continues every trace marked as sampled can be flooded with tracing work by an attacker [@w3c2021trace]. The tracker's webhook starts each run, so the harness starts a fresh trace there, links to the incoming one, and decides about sampling itself.
+
+Baggage is the companion header for key-value pairs that travel with the trace. The team puts the repository name in it, so a tool server can label its own spans without calling back. Baggage goes to every service the request reaches, the model provider included, so it holds no credentials, no personal data, and no repository text. It also confers no authority. A tool server that read `approved=true` from it would trust a header any caller can write, so the server checks the approval itself (@sec-wiring-stack).
+
+## What leaves the sandbox?
+
+The run reads files, and the files contain things nobody meant to export. Suppose a maintainer lets the run read `api`, and a `read_file` call returns `deploy/ci.env`, which holds a token (@sec-runtime-safety). Recorded in full, the token would sit in the trace backend, readable by everyone who can read traces. The conventions make tool arguments and results opt-in and warn that they may hold sensitive data [@otel2026genaisemconv], and the team goes further: it records a size and a pointer, and a digest only for content too long to guess. The token is still in the journal and in the run's context, where the guards of that chapter, not the trace, keep the run from sending it out.
+
+The pointer leads to the journal, where the content already lives under the run's own access rules. A trace answers which call, when, and how long, and a person with the right to read the content follows the pointer. Retention, deletion, and tenant isolation then apply to one store of content and not to every backend, cache, and derived dataset [@nist2023airmf].
+
+Content that comes back in is untrusted text. A test log can hold a line telling the judge to mark the cause correct, or to use a tool or loop and spend. So the judge has no production write access, no network tool, no secrets, and a bounded budget.
+
+## Which runs does the backend keep?
+
+Keeping every span of every run costs storage, so the backend keeps some. Dapper made sampling a design choice from the start, and its authors count it among the reasons it ran at Google's scale with low overhead [@sigelman2010dapper]. OpenTelemetry names the two places to decide. Head sampling decides at the start of a trace, and so cannot know whether the run will fail. Tail sampling waits until most of the trace has arrived, and it is hard to run because the sampler must hold large amounts of state [@otel2026sampling]. A run that waits hours for a maintainer's approval makes that state much larger.
+
+The harness has a cheaper place to decide, because it holds every event in its journal anyway. It makes a head decision at the start, keeping one run in ten, and records it in the trace flags. When a run ends in a denied call or a crash, it exports that run's whole trace from the journal. So every denied and crashed run is kept, and a tenth of the rest. The price is a delay between the end of the run and the arrival of its trace.
+
+A kept sample is not a picture of traffic. Suppose 1,000 runs, 20 of which end in a denial or a crash. The harness keeps all 20 and about 98 of the other 980, so the backend shows 20 errors among 118 traces, about 17 percent, when the real rate is 2 percent. The correction is to weight each kept run by the inverse of its chance of being kept, a ratio form of the weighting that Horvitz and Thompson introduced in 1952 for samples with unequal chances [@horvitz1952sampling].
+
+$$
+\widehat{p}=\frac{\sum_{i\in S} Y_i/\pi_i}{\sum_{i\in S} 1/\pi_i}
+$$
+
+Here $S$ is the set of kept runs, $Y_i$ is 1 when run $i$ ended in error, and $\pi_i$ is its chance of being kept. Every error has $\pi=1$ and every other run $\pi=0.1$, so each kept success stands for ten runs and the estimate is about 20 over 1,000. It does not repair a missing record, because a trace lost by a failing exporter has an unknown chance. The dashboard therefore reports dropped spans, broken parentage, and exporter failures as rates of their own, and never counts unknown evidence as success.
+
+```{figure}
+//| figure: trace-sampling
+//| label: fig-observability-sampling
+//| fig-cap: "An illustrative population of 2,000 traces, one square each, with error rate $p$. Head sampling keeps each trace with probability $h$ before its outcome is known, and the tail rule also keeps a share $t$ of the error traces. The chart plots against $t$ the error rate a dashboard computes over the kept traces (curve: large-sample value, dot: this sample), the weighted estimate that gives each kept trace the weight $1/\pi$, and the population rate. The case above is $p = 2%$, $h = 10%$, $t = 100%$. With $t = 0$ both estimates are unbiased, and any tail retention inflates the unweighted rate, most when $h$ is small. The population is seeded and the rates are illustrative."
+```
+
+## Which runs do maintainers read?
+
+A second sampling follows the first. A judge model can score every kept run, but the judge is measured against people, and people cannot read them all. Suppose maintainers can read about 30 comments a week out of about 280 runs. Thirty drawn at random would hold a handful of wrong causes, too few to estimate how often the judge misses one.
+
+So the review sample over-draws failures and borderline scores, and the estimate reweights each stratum to its real share.
+
+Suppose that in a week 12 runs get a clear fail from the judge, 28 a borderline score, and 240 a clear pass. The maintainers read half of the first two groups and one in twenty of the last. A clear pass that gets read then stands for 20 runs, a read failure for 2. Every label is stored with its stratum and its chance of being read. Suppose maintainers mark 4 of the 6 read failures, 4 of the 14 read borderline runs, and 1 of the 12 read clear passes as having a wrong cause. The weighted count is $4\cdot 2+4\cdot 2+1\cdot 20=36$ wrong causes among 280 runs, about 13 percent, where the raw share of the 32 read would say about 28 percent.
+
+A diagnostic sample, such as every run a maintainer closed unmerged, finds defects fast, but its raw average describes the queue and not the traffic. If those reads also enter the estimate, they enter with their chance of being read. Labels that merely happened to arrive support no rate at all.
+
+## Can a recorded run be replayed?
+
+A maintainer asks whether the new model version would have fixed last Tuesday's failure. Replaying the run is the way to find out, and replays come in three strengths. An exact replay needs everything pinned: model, prompt, tool results, environment, and random state. It is out of reach here, because the provider's alias moves, and because the test fails about one run in five in CI (@sec-agent-architectures), so rerunning `run_tests` would not give the recorded answer.
+
+A structural replay runs the same sequence of steps against the recorded tool results. A semantic replay asks only whether the new system still meets the case's criterion, with different tokens and different steps.
+
+Each replay is labeled with the fidelity it reached and records the resolved model. A replay never repeats a push, a pull request, or a comment. Those three tools get a recorded response or a dry-run adapter, and the three that stay inside the sandbox run for real.
+
+Replay also decides whether a failure can become training data or a test, and two rules follow. A production failure becomes a training prompt only if the run recorded enough to reproduce it: the bundle version, the repository's commit, and every tool result. And the repository a failure came from, the problem's family, stays out of the evaluation set once any of it is in training, so splits assign whole repositories before anything is fitted (@sec-training-practice).
+
+## How do records become a suite?
+
+The loop closes when production cases flow back into the suite. A case does not go straight from a trace to a test. An owner first clears it for use, rebuilds the bundle version it ran under, confirms it reproduces, and assigns it a role, such as the locked holdout that confirms a release (@sec-operational-evaluation gives the steps and the roles). A holdout case that influenced the prompt or judge is contamination and leaves the confirming evidence [@kapoor2023leakage].
+
+```{dot}
+//| label: fig-eval-loop
+//| fig-cap: "The operating loop. A production case passes through triage and labeling before it can enter a regression suite, and a release moves through staged traffic back into monitoring."
+digraph {
+  bgcolor="transparent";
+  rankdir=TB;
+  nodesep=0.12;
+  ranksep=0.2;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9,
+        color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1",
+        margin="0.07,0.045", width=1.6];
+  edge [color="#6b7280", arrowsize=0.62, fontsize=9];
+  observe [label="Observe"];
+  triage [label="Triage + label"];
+  suite [label="Deduplicate\n+ split"];
+  gate [label="Regression gate"];
+  stage [label="Shadow + canary"];
+  monitor [label="Monitor"];
+  observe -> triage -> suite -> gate -> stage -> monitor;
+  monitor -> observe;
+}
+```
+
+Suppose the suite holds 300 past incidents whose causes a maintainer confirmed. Each runs three times against each model version. Repeats are costly: the harness's completion check is fifty runs of the full suite, so five machine-hours for each run (@sec-agent-architectures). So 900 runs cost about 4,500 machine-hours per version, a little under two days on 100 sandboxes, and that cost is why the suite stays at 300 cases. Every timeout and crash stays in the record, and taking the best of three would be valid only if production did the same.
+
+The comparison is paired, and the interval is computed over repositories and not over runs, by the paired difference and cluster bootstrap [@efron1979bootstrap] of @sec-statistical-reliability. Repeated trials estimate run noise and are not new cases [@bouthillier2021variance]. The help desk's comparison of two drafting releases on 400 tickets is the same procedure, with tickets grouped by organization. The release rule, the stages, and drift belong to @sec-operational-evaluation. Slices are reported separately, as HELM does [@liang2022helm], and a slice with too few cases is unresolved and not safe. A team that tries many prompt variants on the same cases needs a correction for the search [@dror2018significance].
+
+A passing test does not show that the pull request names the right cause, so a judge model scores the cause in the comment against the confirmed one. How a judge leans toward position, length, or its own family, and how text it reads can steer it, is the subject of @sec-judging-holistic [@zheng2023judge; @wang2023large; @panickssery2024selfpreference; @liu2023geval].
+
+The review sample adds a consequence. The judge is qualified on the comments maintainers read, and that sample has a different share of wrong causes than traffic. Suppose maintainers read 200 comments and mark 20 as wrong. The judge calls 16 of those wrong and passes 4, and it calls 18 of the 180 right ones wrong. Raw agreement is 0.89 and Cohen's kappa [@cohen1960kappa], agreement beyond what the label frequencies alone would give, is 0.53. The same judge on 200 comments with 100 wrong causes scores 0.85 and 0.70. The judge's error rates are computed within each stratum of the review sample and weighted like any other rate.
+
+```{figure}
+//| figure: judge-qualification
+//| label: fig-evaluation-and-observability-judge-kappa
+//| fig-cap: "The qualification example: 200 read comments, rows the maintainers' label and columns the judge's, with the judge's false-pass and false-fail rates held fixed while the share of cases humans label good changes. It opens on the matrix [[16, 4], [18, 162]]. As good cases approach 100%, raw agreement $p_o$ approaches the judge's accuracy on good cases, $\kappa$ falls toward 0, and the false-pass rate rests on fewer bad cases, so its 95% Wilson interval (shaded) widens. Counts are whole cases, so when one label has few cases the table's realized rates, which the dots mark, depart from the settings. The error rates are illustrative. The figure in @sec-human-evaluation-rubrics holds raw agreement fixed between two raters, and this one holds the judge's behavior fixed."
+```
+
+Kappa moved from 0.53 to 0.70 though the judge did not change (@sec-human-evaluation-rubrics explains why), so a kappa from an over-drawn sample cannot be quoted for traffic. The error rates carry over: here one wrong cause in five slips past the judge.
+
+Judging is cheap beside reading. Suppose a judged run costs one model call over the log of about 9,000 tokens, the diff, and the comment. The agent's own run already makes many such calls, so the judge can score every kept run, and the maintainers' reading is the budget the sample must ration.
+
+## Which tools run it?
+
+The team needs somewhere to send spans and a way to run the suite on every change. A capability harness measures a model, and an application tool measures the running system against a gate. Observability platforms record traces, and most also score them and keep datasets, so one product often serves several jobs.
 
 | Tool | What it is | License | Fits |
 |---|---|---|---|
@@ -80,21 +147,7 @@ one product often serves several jobs while the jobs themselves stay separate.
 | Braintrust | Evaluation-first platform with experiments, scoring, tracing, and a prompt playground | Proprietary service | Product teams that want evaluation and tracing in one interface |
 | W&B Weave | Tracing, evaluation, and version tracking in the Weights & Biases ecosystem | Apache 2.0 SDK; hosted service | Teams already using Weights & Biases |
 
-The tables follow each project's documentation or repository
-[@lmevalharness2026; @inspectai2026; @inspectevals2026; @promptfoo2026docs;
-@deepeval2026; @deepeval2026judge; @ragas2026repo; @mlflow2026genai;
-@langfuse2026repo; @phoenix2026repo; @opik2026; @langsmith2026;
-@braintrust2026; @wandb2026weave]. Under both sits the instrumentation
-substrate. The OpenTelemetry GenAI semantic conventions define vendor-neutral
-`gen_ai.*` attributes for model, tool, and agent spans, metrics, and events
-[@otel2026genaisemconv], and OpenInference supplies conventions that complement
-them together with automatic instrumentation for model SDKs, agent frameworks,
-and retrieval libraries, emitting to any OpenTelemetry backend
-[@openinference2026repo]. Instrumenting once against this substrate is what
-lets a team change backends without re-instrumenting, which matters in a
-category whose products change owners.
-
-Four questions narrow the application tooling.
+The tables follow each project's documentation [@lmevalharness2026; @inspectai2026; @inspectevals2026; @promptfoo2026docs; @deepeval2026; @deepeval2026judge; @ragas2026repo; @mlflow2026genai; @langfuse2026repo; @phoenix2026repo; @opik2026; @langsmith2026; @braintrust2026; @wandb2026weave]. OpenInference supplies conventions that complement the GenAI ones, with automatic instrumentation for model SDKs, agent frameworks, and retrieval libraries, emitting to any OpenTelemetry backend [@openinference2026repo]. Instrumenting once against this layer lets a team change backends without re-instrumenting.
 
 | Question | Options | When they fit |
 |---|---|---|
@@ -106,29 +159,13 @@ Four questions narrow the application tooling.
 | | A vendor SDK | Faster setup, at the cost of coupling code to one vendor |
 | Is red-teaming in scope? | Promptfoo | Built-in adversarial scans for prompt injection, jailbreaks, and data leakage |
 
-A team shipping one or two features that wants a continuous loop without a
-platform team can start from open, self-hostable, OpenTelemetry-native parts:
-Langfuse for tracing, Promptfoo for application evaluations and red-teaming in
-CI with DeepEval where pytest-style metrics fit better, Inspect or
-lm-evaluation-harness for capability evaluation, and OpenTelemetry GenAI spans
-emitted through OpenInference. A managed platform can replace the tracing and
-evaluation parts later without new instrumentation. A team already standardized
-on MLflow or on Weights & Biases uses the evaluation features of that platform
-in preference to adding another vendor.
-
 ::: {.callout-note .dated}
-## As of November 2026
+## As of December 2026
 
 ClickHouse acquired Langfuse in January 2026 [@clickhouse2026langfuse].
-Promptfoo agreed on 9 March 2026 to be acquired by OpenAI, subject to closing
-conditions, and states that it will remain open source
-[@promptfoo2026openai; @openai2026acquirepromptfoo]. OpenAI announced on 3 June
-2026 that its hosted Evals platform is deprecated: the dashboard and API became
-read-only for existing users on 31 October 2026 [@openai2026evalsguide] and are
-scheduled to shut down on 30 November 2026, and the deprecations page points to
-Promptfoo as the migration path; the open-source `openai/evals` repository is separate [@openai2026evalsdeprecation;
-@openai2026evalsrepo]. Langfuse Cloud lists Hobby free, Core at $29, Pro at
-$199, and Enterprise at $2,499 per month, each with 100,000 units included and
+Promptfoo agreed on 9 March 2026 to be acquired by OpenAI. Its about page now says it is part of OpenAI and remains open source [@promptfoo2026openai; @openai2026acquirepromptfoo; @promptfoo2026about]. OpenAI announced on 3 June
+2026 that its hosted Evals platform is deprecated: the dashboard and API shut down on 30 November 2026 [@openai2026evalsguide], and the deprecations page lists them among past deprecations and points to Promptfoo as the migration path [@openai2026evalsdeprecation]. The open-source `openai/evals` repository is separate [@openai2026evalsrepo]. Langfuse Cloud lists Hobby free with 50,000 units, Core at $29, Pro at
+$199, and Enterprise at $2,499 per month, the paid plans each with 100,000 units included and
 $8 per additional 100,000 [@langfuse2026pricing]. LangSmith's Developer plan is
 free for one seat and Plus costs $39 per seat per month plus usage
 [@langchain2026pricing]. Braintrust's platform fee is $0, $249 per month for
@@ -139,454 +176,23 @@ GenAI conventions published their first tagged release, v0.1.0, on 21 November
 attributes, so an integration pins the version it emits [@otel2026genaiv010].
 :::
 
-## Build an evaluation dataset
-
-An **evaluation case** is a versioned input plus the environment, expected
-behavior, allowed actions, label provenance, privacy status, and slice metadata
-needed to score it. The case also records whether it came from a designed
-scenario, a public benchmark, a synthetic generator, expert review, or
-production.
-
-Production traffic is a selected sample, not a random draw from the target
-population, and consent or another valid authority must cover its use. Before a trace enters any suite, it is redacted,
-triaged, given an adjudicated expected behavior, deduplicated, and assigned to a
-split. The splits serve three separate roles:
-
-- a development suite for prompt, policy, and scorer iteration;
-- a diagnostic suite for incidents, adversarial cases, and exploratory slices;
-- a locked holdout, kept out of all iteration, for confirmation.
-
-Cases are grouped by the unit that can leak information across splits: user,
-tenant, conversation family, repository, source document, or time block.
-Grouping happens before split assignment, and a search for exact and near
-duplicates across splits follows it. If a holdout case, answer, label, or close
-paraphrase influenced the prompt, retriever, judge, parser, or selection of the
-candidate, it counts as contamination and is removed from confirmatory evidence
-[@kapoor2023leakage].
-
-### Cases and repeated trials
-
-A **stochastic trial** is one run of one system on one evaluation case under a
-recorded random seed and environment snapshot. Repeated trials of a case
-estimate run-to-run variation, and repeated trials are not independent cases:
-they add no new user, task, or document. Every timeout, refusal, parser failure,
-tool error, and empty result stays in the record. Selecting the best attempt is
-valid only when production uses that same selection policy.
-
-The independent unit and case weight must follow the deployment claim. For a
-conversation product, turns and spans are nested within a conversation. For a
-repository assistant, files and tool calls may be nested within a repository
-task. Sample size therefore counts independent units, not rows.
-
-## Score behavior without hiding failure
-
-Each criterion is scored with the most direct evidence available among five
-kinds.
-
-1. A **deterministic check** executes an invariant: schema validity,
-   authorization, exact calculation, tool arguments, citation existence, or a
-   latency ceiling. An output that parses can still be semantically wrong, so a
-   passing check does not establish semantic correctness.
-2. A **task or reference score** measures an observable outcome: tests passed,
-   evidence retrieved, claims supported, trajectory completed, or user goal
-   achieved.
-3. A **human judgment** applies a criterion-separated rubric when expertise and
-   context are required.
-4. A **qualified model judge**, a language model that scores outputs and has
-   passed the qualification described below, approximates a specific human or
-   executable scoring protocol.
-5. An **operational metric** measures availability, end-to-end latency, resource
-   use, or cost. A separate security criterion measures policy violations and
-   attack success.
-
-These kinds of evidence are reported separately rather than collapsed into one
-“quality” number. The report covers every predeclared slice, including
-low-volume and high-risk slices, and records `pass`, `fail`, `invalid`, `error`,
-`abstain`, and `fallback` as separate outcomes. A slice with too few cases to
-decide is reported as unresolved rather than treated as safe, and an aggregate
-gain does not offset a regression inside a slice. HELM's multi-metric,
-multi-scenario design applies the same principle to benchmark evaluation
-[@liang2022helm].
-
-### Compare complete revisions
-
-The comparison runs candidate system $B$ and baseline system $A$ on the same
-cases in a compatible environment, using a score where higher is better. Here
-$i$ indexes cases, $r$ indexes repeats, $R_i$ is the number of declared repeats
-for case $i$, $s$ is the score, and $w_i$ is the predeclared case weight. The
-paired change is estimated as
-
-$$
-\widehat{\Delta}
-=
-\frac{1}{\sum_i w_i}
-\sum_i w_i
-\left(
-  \frac{1}{R_i}
-  \sum_{r=1}^{R_i}
-  \left(s_{ir}^{B}-s_{ir}^{A}\right)
-\right).
-$$
-
-Here $s_{ir}^{B}$ is the candidate score and $s_{ir}^{A}$ is the baseline score
-for the same case and repeat; $\widehat{\Delta}$ is their deployment-weighted
-paired change. Both systems share the case, corpus snapshot, tool policy,
-budgets, and scorer. The random seed is shared only when both implementations
-interpret it the same way.
-
-The report gives a confidence interval for this paired change. A bootstrap
-interval (@sec-statistical-reliability) must resample cases, or the higher-level
-user, conversation, repository, or document clusters named by the contract,
-rather than their nested turns, spans, or repeats. A hierarchical bootstrap,
-which resamples clusters and then units within them, can represent both case and
-run variation. A row-wise bootstrap treats rows that share a deployment unit as
-independent, which invents information and narrows the interval
-[@efron1979bootstrap; @bouthillier2021variance].
-
-The cell below measures how much. It simulates paired differences for 60 cases
-with 8 repeated trials each, where the true change varies across cases by
-`between` and each trial adds run noise `within`, and it computes a 95 percent
-interval both ways. The case bootstrap is wider by close to the square root of
-the design effect, $\sqrt{1+(R-1)\,\mathrm{ICC}}$, where $\mathrm{ICC}$, the
-intraclass correlation, is the share of the variance that lies between cases.
-Raising `R` to 32 narrows the row-wise interval further while the case interval
-barely moves, because repeats add runs of the same cases and no new cases.
-
-:::: {.runnable}
-```python
-import numpy as np
-
-rng = np.random.default_rng(0)
-cases, R = 60, 8               # independent cases, repeated trials per case
-between, within = 0.15, 0.05   # spread of the true change across cases, run noise
-
-effect = rng.normal(0.02, between, cases)                 # true change of B over A per case
-d = effect[:, None] + rng.normal(0, within, (cases, R))   # paired differences s_B - s_A
-B = 4000
-
-rows = d.ravel()
-row_boot = rng.choice(rows, (B, rows.size)).mean(axis=1)             # rows treated as independent
-case_boot = d[rng.integers(0, cases, (B, cases))].mean(axis=(1, 2))  # whole cases resampled
-
-w_row = np.subtract(*np.percentile(row_boot, [97.5, 2.5]))
-w_case = np.subtract(*np.percentile(case_boot, [97.5, 2.5]))
-icc = between**2 / (between**2 + within**2)
-predicted = np.sqrt(1 + (R - 1) * icc)   # square root of the design effect
-print(f"paired change {d.mean():+.3f}")
-print(f"95% width, row-wise bootstrap {w_row:.3f}")
-print(f"95% width, case bootstrap     {w_case:.3f}")
-print(f"ratio {w_case / w_row:.2f}, predicted sqrt(1 + (R-1)*ICC) = {predicted:.2f}")
-assert abs(w_case / w_row / predicted - 1) < 0.15
-```
-::::
-
-### Predeclare the release gate
-
-The full gate is in @sec-operational-evaluation; this section uses its
-non-inferiority rule and hard constraints. Here $L_j$ denotes the lower
-confidence bound for change $j$ (one criterion on one slice, oriented so that
-higher is better), and $\delta_j$ denotes its non-inferiority margin, the largest
-regression the gate tolerates. A release can require
-
-$$
-L_j \ge -\delta_j
-\qquad
-\text{for every required slice and criterion }j.
-$$
-
-The gate also requires every hard constraint to pass, for example zero
-cross-tenant access, valid tool authorization, an upper risk bound below its
-ceiling, and a tail-latency budget. No margin or confidence level is universal;
-each follows from consequence, desired precision, sample design, and decision
-cost. Confirmatory claims are prespecified, and searching many comparisons for a
-favorable result requires a multiple-comparison correction
-[@dror2018significance].
-
-Observing no failures in a sample does not show that the risk is zero. When
-critical events are rare, the report gives an upper uncertainty bound on their
-rate; if that bound does not fall below the risk ceiling, the gate is
-unresolved. A hard policy failure can remain a stop even when its estimated rate
-is imprecise.
-
-## Treat a model judge as an instrument
-
-A model judge extends review capacity and is handled as a versioned measurement
-instrument: its error rates are measured, by the protocol of
-@sec-judging-holistic, before its scores count as evidence. The judge revision,
-rubric revision, prompt, decoding settings (the sampling parameters that shape
-its output), candidate order, output schema, and parser are frozen, and the
-judge is qualified on a locked human-labeled set for each criterion and slice
-where it will operate.
-
-Qualification reports the confusion matrix (counts of each human label paired
-with each judge label), false-pass and false-fail rates, abstentions, parser
-errors, uncertainty, and disagreement with humans. A judge can favor a candidate
-for its position, its length, or its resemblance to the judge's own outputs.
-Swapping candidate order and
-identifiers tests position bias; meaning-preserving padding tests verbosity
-bias; generator-identifying and paraphrased outputs test self-preference.
-Further tests cover repeated-run stability and prompt injection carried in the
-candidate text. Research has documented position, verbosity, and
-self-preference effects, so a judge from another model family counts as
-independent only once that independence is tested
-[@zheng2023judge; @wang2023large; @panickssery2024selfpreference].
-G-Eval shows that rubric-guided judging can improve agreement with human ratings
-on the tasks it studied; that result does not establish validity on other tasks
-[@liu2023geval].
-
-Cohen's kappa, introduced for human raters in @sec-human-evaluation-rubrics,
-corrects observed categorical agreement for the agreement expected from the
-marginal label frequencies, how often each rater uses each label
-[@cohen1960kappa]. In confusion-matrix notation it is
-
-$$
-p_o=\frac{1}{n}\sum_{a\in\mathcal C}n_{aa},
-\qquad
-p_e=\frac{1}{n^2}\sum_{a\in\mathcal C}n_{a\cdot}n_{\cdot a},
-\qquad
-\kappa=\frac{p_o-p_e}{1-p_e}.
-$$
-
-Here $\mathcal C$ is the label set, $n_{ab}$ counts human label $a$ and judge
-label $b$, $n$ is the number of cases, and the dotted subscripts are marginal
-totals. Kappa measures agreement, not correctness or safety, and it changes with
-the prevalence of each label. It is reported beside criterion-specific error
-rates and confidence intervals; no kappa value serves as a universal trust
-threshold.
-
-:::: {.runnable}
-```python
-def cohen_kappa(matrix):
-    total = sum(sum(row) for row in matrix)
-    observed = sum(matrix[i][i] for i in range(len(matrix))) / total
-    row_totals = [sum(row) for row in matrix]
-    col_totals = [sum(matrix[r][c] for r in range(len(matrix)))
-                  for c in range(len(matrix))]
-    expected = sum(r * c for r, c in zip(row_totals, col_totals)) / total**2
-    return observed, (observed - expected) / (1 - expected)
-
-# Rows are human labels; columns are judge labels: [bad, good].
-agreement, kappa = cohen_kappa([[16, 4], [18, 162]])
-assert round(agreement, 2) == 0.89
-assert round(kappa, 2) == 0.53
-print(f"agreement={agreement:.2f}, kappa={kappa:.2f}")
-```
-::::
-
-```{figure}
-//| figure: judge-qualification
-//| label: fig-evaluation-and-observability-judge-kappa
-//| fig-cap: "The chapter's qualification example: human-labeled cases, rows the human label and columns the judge label, with the judge's false-pass and false-fail rates held fixed while the share of cases humans label good changes. It opens on the runnable matrix [[16, 4], [18, 162]]. As good cases approach 100%, raw agreement $p_o$ approaches the judge's accuracy on good cases, $\kappa$ falls toward 0, and the false-pass rate rests on fewer bad cases, so its 95% Wilson interval (shaded) widens. Counts are whole cases, so when one label has few cases the table's realized rates, which the dots mark, depart from the settings. The error rates are illustrative. The figure in @sec-human-evaluation-rubrics holds raw agreement fixed between two raters; this one holds the judge's behavior fixed."
-```
-
-## Promote production evidence carefully
-
-Production cases added to the suite over time should extend its coverage
-without contaminating it. A complaint, incident, judge disagreement, or unusual
-trace enters a diagnostic queue first. An owner verifies use authority, removes
-sensitive data, reconstructs the system fingerprint, decides whether the case is
-reproducible, labels or adjudicates the expected behavior, deduplicates it, and
-assigns a suite role. The case becomes a regression case only after these steps.
-
-Two production samples are kept:
-
-- a probability or stratified sample for estimating population behavior;
-- a risk queue for incidents, rare failures, complaints, and uncertain cases.
-
-The risk queue serves discovery. Its cases were selected because they looked
-risky or unusual, so its average is not a population rate. For the inference
-sample, the record includes each case's inclusion probability (the chance that
-the sampler selected it), the assignment unit, nonresponse, and label delay.
-User feedback, retries, and abandonment are selected observational signals, and
-they do not identify the causal effect of a release. When the decision requires
-a causal claim, it needs randomized, sticky assignment and valid exposure logs
-[@kohavi2009experiments].
-
-```{dot}
-//| label: fig-eval-loop
-//| fig-cap: "The operating loop separates observation from triage and labeling before a production case can enter a regression suite. Releases move through staged traffic and return to monitoring."
-digraph {
-  bgcolor="transparent";
-  rankdir=TB;
-  nodesep=0.16;
-  ranksep=0.2;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9,
-        color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1",
-        margin="0.12,0.08", width=1.6];
-  edge [color="#6b7280", arrowsize=0.62];
-  observe [label="Observe"];
-  triage [label="Triage + label"];
-  suite [label="Deduplicate + split"];
-  gate [label="Regression gate"];
-  stage [label="Shadow + canary"];
-  monitor [label="Monitor"];
-  observe -> triage -> suite -> gate -> stage -> monitor;
-  monitor -> observe;
-}
-```
-
-## Define the trace contract
-
-A trace groups work that belongs to one distributed request or task. The trace
-contract fixes the fields each span in it carries: a trace ID, span ID, parent
-span when one exists, operation name, start and end times, status, and
-attributes. A span event records a timestamped occurrence inside a span; a span
-link connects causally related work that is not a parent-child edge. Queues,
-fan-out, retries, and multi-agent work produce such relations.
-
-For an AI operation, the span also records the immutable system fingerprint,
-model and route, prompt and policy identifiers, retrieval and tool revisions,
-input digest, output digest, usage, cache result, retry number, and evidence
-IDs. Raw content is not required for correlation. OpenTelemetry provides general
-trace semantics and evolving GenAI conventions, but custom attributes still need
-a local schema and version [@otel2026trace; @otel2026genaisemconv].
-
-W3C Trace Context propagates the `traceparent` identifier across service
-boundaries [@w3c2021tracecontext]. Baggage carries application metadata along
-with that context and is not a secret store, so credentials, personally
-identifiable information, tenant content, and authorization grants never go into
-it. Incoming context is validated because external callers can forge it.
-
-### Minimize before export
-
-Data classification happens at instrumentation time, and raw payload recording
-is off by default. The pipeline must redact before export and may tokenize or
-hash only when the threat model permits it. Access to sensitive content is
-separate from ordinary trace access. Tenant isolation, purpose-bound roles, an
-access log, retention limits, and tested deletion apply across the collector,
-backend, cache, archive, and derived evaluation datasets. The telemetry path is
-a data system and belongs inside the AI risk-management boundary
-[@nist2023airmf].
-
-Prompts, retrieved text, tool results, and model output are untrusted data. They
-may contain indirect prompt injection (instructions planted in content the
-system later reads) or instructions aimed at a later judge. An evaluator should
-have no production write authority, secrets, network tools, or unbounded budget.
-
-### Sampling changes the estimate
-
-**Head sampling** decides near request start, usually from a fixed probability.
-**Tail sampling** waits for outcome information and can retain errors, slow
-requests, rare routes, or security events. Tail rules help diagnosis and, by
-construction, oversample the outcomes they select. @fig-observability-sampling
-measures that oversampling for an error rate.
-
-A report of population rates records the inclusion probability of each sampling
-stratum and computes a design-weighted estimate, which weights each retained
-trace by the inverse of its inclusion probability. A stable probability sample
-is kept alongside special retention for errors, rare slices, security signals,
-and judge disagreement; without it, a dashboard over retained traces shows a
-biased sample. Missing telemetry, collector queue depth, dropped spans, broken
-parentage, and export failure are monitored as first-class rates, so that
-unknown evidence is not silently counted as success.
-
-```{figure}
-//| figure: trace-sampling
-//| label: fig-observability-sampling
-//| fig-cap: "An illustrative population of 2,000 traces, one square each, with error rate $p$. Head sampling keeps each trace with probability $h$ before its outcome is known; the tail rule also keeps a share $t$ of the error traces. The chart plots against $t$ the error rate a dashboard computes over the kept traces (curve: large-sample value; dot: this sample), the design-weighted estimate that weights each kept trace by $1/\pi$, the inverse of its inclusion probability, and the population rate. With $t = 0$ both estimates are unbiased; any tail retention inflates the unweighted rate, most when $h$ is small. The population is seeded and the rates are illustrative."
-```
-
-### Replay has levels
-
-An **exact replay** requires immutable model artifacts, prompts, index, tool
-results, environment, and stochastic state. That is uncommon for hosted model
-aliases and live tools. A **structural replay** reruns the same operation graph
-against recorded or stubbed dependencies. A **semantic replay** asks whether the
-new system still satisfies the case criterion despite different tokens or
-steps.
-
-Each replay is labeled with the fidelity it achieved. The record includes the
-external state and the resolved provider revision, because a mutable model alias
-is not reproducible evidence. A replay does not repeat a write, payment,
-message, or other tool side effect to reproduce a trace; it uses an idempotent
-sandbox, a recorded response, or an explicit dry-run adapter instead.
-
-## Monitor a qualified release
-
-An alert definition is a contract in the same sense as the release contract. It
-records the metric revision, numerator, denominator, population and slices,
-aggregation window, label delay, threshold, required duration, missing-data
-rule, owner, and runbook, and the reference window and detector are versioned.
-An alert without an owner and a tested response produces notifications that no
-one acts on.
-
-Monitoring covers at least:
-
-- traffic mix, critical slices, and system-fingerprint integrity;
-- trace completeness, missing telemetry, and schema validity;
-- deterministic, task, security, and delayed human-label rates;
-- judge output and disagreement between judge and human labels on a fixed
-  anchor set, a locked human-labeled sample reused across releases;
-- availability, end-to-end latency, tokens, and cost per accepted task.
-
-End-to-end latency includes queueing, every retry, cache lookup, model call, and
-tool call until an accepted result or terminal fallback. Cost per accepted task
-includes failed attempts, judge cost, and allocated human review in addition to
-the last completion.
-
-A drift detector reports that a monitored distribution changed. Drift does not
-identify the cause, prove that quality declined, or isolate the changed
-component. Before a movement is attributed to a cause, trace integrity, traffic
-mix, system revision, label delay, and evaluator stability are checked. A judge
-whose scores change on the fixed human anchor set shows evaluator drift, which
-can occur while the application itself is unchanged.
-
-## Test failures before release
-
-| Layer | Failure case | Required treatment |
-| --- | --- | --- |
-| Evidence | Holdout leakage, duplicate case, stale fingerprint | Invalidate the affected claim |
-| Execution | Timeout, refusal, parser error, fallback | Preserve the outcome and denominator |
-| Judge | Judge disagreement, order reversal, injected rubric override | Abstain, escalate, or disable the judge |
-| Trace | Missing span, duplicate span, broken link, export failure | Mark completeness unknown; repair instrumentation |
-| Sampling | Sampling bias, unknown inclusion probability, label nonresponse | Do not report an unweighted population rate |
-| Privacy | Privacy leak, secret in baggage, cross-tenant trace | Hard stop, contain, delete, and investigate |
-| Replay | Mutable model alias, changed external state, tool side effect | Downgrade fidelity; use a sandbox or recording |
-| Rollout | Critical-slice regression, latency breach, runaway cost | Stop ramp and restore last-known-good |
-
-## Operate the release lifecycle
-
-1. Freeze the decision, system fingerprint, population, slices, metrics, and
-   privacy boundary.
-2. Version the dataset manifest, provenance, consent basis, labels, and split
-   assignment.
-3. Declare cases, independent units, repeated trials, weights, invalid outcomes,
-   and uncertainty method.
-4. Qualify every human protocol and model judge against appropriate reference
-   evidence.
-5. Run baseline and candidate under matched conditions; retain every attempt.
-6. Apply hard constraints and confidence-bound gates to every required slice.
-7. Use shadow execution where it can reveal integration faults without user
-   effects, then start a small sticky canary.
-8. Ramp only while quality, security, latency, cost, and telemetry-completeness
-   stop rules pass.
-9. Roll back atomically to the last-known-good revision when a rollback trigger
-   fires.
-10. Store estimates, intervals, invalid outcomes, waivers, approvals, canary
-    results, expiry, rollback target, and each requalification trigger.
-
-Steps 5 and 6 run in CI on every change. In the minimal Promptfoo configuration
-below, the harness and the judge reach models only through the model gateway
-(@sec-wiring-stack), each with its own budget-capped key, and a deterministic
-check runs before the judge so that cheap failures cost no judge call. The model
-names are gateway aliases, and the judge alias routes to a different model
-family from the system under test.
+The full suite reruns the agent and takes close to two days. The step that runs on every change is cheaper: for each of the 300 incidents the recorded log and diff go to the candidate model, which writes the cause as a pull request comment, and a judge scores it against the confirmed cause. A fine-tune's gate (@sec-training-practice) runs the same step. The harness and the judge reach models only through the gateway (@sec-wiring-stack), each with its own budget-capped key.
 
 ```yaml
 # promptfooconfig.yaml
 providers:
-  - id: openai:chat:smart              # gateway alias for the system under test
+  - id: openai:chat:smart              # gateway alias for the model under test
     config:
       apiBaseUrl: https://llm-gateway.internal/v1
       apiKeyEnvar: EVAL_GATEWAY_KEY    # the harness's own scoped key
 prompts:
-  - "Using only the context, answer as JSON with fields answer and citations.\n{{context}}\n\nQ: {{question}}"
+  - "From the log and diff, state the cause of the flaky test as JSON with fields cause and evidence.\n{{log}}\n\n{{diff}}"
 tests:
-  - vars: { question: "...", context: "..." }
+  - vars: { log: "...", diff: "...", confirmed_cause: "..." }
     assert:
       - type: is-json                  # deterministic check, runs first
       - type: llm-rubric               # a qualified model judge
-        value: "Every claim in the answer is supported by a cited context passage."
+        value: "The stated cause is the same as this confirmed cause: {{confirmed_cause}}"
         provider:
           id: openai:chat:judge        # gateway alias, a different model family
           config:
@@ -594,37 +200,22 @@ tests:
             apiKeyEnvar: JUDGE_GATEWAY_KEY
 ```
 
-The CI step is one command, `npx promptfoo@latest eval -c promptfooconfig.yaml
---no-cache -o results.json`. It exits with status 100 when any test fails or
-the pass rate falls below `PROMPTFOO_PASS_RATE_THRESHOLD`, so the pipeline fails
-without further scripting [@promptfoo2026cli]. This per-test gate complements
-the statistical gate above: the configuration catches known failures on
-individual cases, and the paired comparison with its interval decides whether
-the candidate as a whole is non-inferior.
+The command is `npx promptfoo@<pinned version> eval -c promptfooconfig.yaml --no-cache -o results.json`, with the version pinned for the same reason as the conventions. It exits with status 100 when any test fails or the pass rate falls below `PROMPTFOO_PASS_RATE_THRESHOLD`, so the pipeline fails without more scripting [@promptfoo2026cli]. A judge that fails one good cause in ten would turn the first condition red on nearly every run, so the team sets the threshold just under the pass rate the current model reaches on the same 300 cases.
 
-The output is an evaluation release record. It binds the claim and evidence to
-the exact system that was released, explains uncertainty and unresolved slices,
-and makes recovery executable.
+## What should raise an alert?
 
-::: {.callout-tip}
-## Constraint arrow
+After release the question is who hears about a regression, and when. An alert is a definition with a metric, a numerator and denominator, a window, and a threshold. Two more parts decide whether it works. Without an owner and a tested response it produces notifications nobody acts on. Without a rule for missing data, a window with no telemetry reads as healthy.
 
-The serving architecture constrains what can be evaluated and replayed. Stable
-component identifiers, scoped evaluator credentials, metering, and a gateway or
-equivalent routing record make paired comparison safer. Trace completeness and
-judge validity are established separately, by the trace contract and by judge
-qualification.
-:::
+Two signals fit the agent. The share of runs that end in a denied call or a crash arrives within the hour, and it pages the platform team. A denial is the guard working, so a rise means the new model asks for calls it should not, or the guard changed, and either needs a person. The share of pull requests a maintainer merges arrives after days, so each day's runs are filed under their start date and shown as pending until their label arrives, as @sec-reliability sets out for late labels.
+
+A merge is also not evidence about a release. Maintainers choose what to merge, so a rise after the model change may come from the repositories that filed more tickets. A causal claim needs repositories assigned to the new version at random and kept there (@sec-deployment-lifecycle) [@kohavi2009experiments].
+
+Monitors also watch the record itself: incomplete traces, the model named in each response span, the judge's agreement with maintainers on a fixed set of read comments, and cost per accepted pull request including failed attempts and judging. A drift detector says a distribution moved and not why (@sec-operational-evaluation), so the first check is whether the traces, traffic, bundle version, label delay, or judge changed.
 
 ::: {.callout-important}
 ## What's contested
 
-How much judgment to automate remains unsettled. Deterministic checks are
-precise but narrow; model judges scale but inherit bias and attack surface;
-human reviewers add expertise along with disagreement, selection effects, and
-delay. Each method suits the criteria it can support. Whatever the mix,
-abstention and uncertainty stay in the record, and the release record names the
-evidence the decision rested on.
+How much judgment to automate is unsettled. A deterministic check is precise and narrow, such as whether the diff leaves the CI configuration alone. A judge scales, and the example above lets one wrong cause in five through. Maintainers add expertise and delay. Whatever the mix, abstention and uncertainty stay in the record, and the release names the evidence it rested on.
 :::
 
 ## Further reading
