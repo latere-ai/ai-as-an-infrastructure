@@ -10,6 +10,14 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **The Chinese edition uses one word for the help desk.** Eleven chapters
+  said 客服系统 or 客服台 where the others say 帮助台. All now say 帮助台.
+- ***Runtime Safety* points to *Factuality, Grounding, and Evidence*** for
+  the trade between coverage and risk and for what calibration changes in
+  it.
+
 ## v0.11.11 - 2026-12-08
 
 ### Changed
