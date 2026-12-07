@@ -1,179 +1,67 @@
 # The Whole Stack in One Pass {#sec-whole-stack}
 
-AI systems have two histories. The first happens before a user arrives: data is
-collected, a model is trained, its behavior is refined, and its weights are
-deployed. The second begins when a request reaches the deployed system: a model
-service generates tokens, an agent runtime invokes tools, and tests or other
-observations determine what happens next. These histories meet at deployment, but they are not the same
-process.
+Suppose a user types into a coding assistant: "`TestLoadRejectsBadPort` in package `config` fails. Find the bug, propose a fix, and explain it." The repository is a small Go program. Six model calls later the assistant answers with a short change and a paragraph on why it works. This chapter follows that request, and the history behind an assistant that could answer it, from the first corpus to the passing test.
 
-This chapter follows both and shows how the expected runtime workload can change
-earlier design choices. A model that is cheap to train may be expensive to
-serve. An agent that can call tools needs stronger evaluation
-and security boundaries than a model that only produces text. Later chapters
-develop each mechanism in detail; here the aim is to establish the connections.
+AI systems have two histories. The first happens before the user arrives: data is collected, a model is trained, its behavior is refined, and its weights, the numbers training produced, are deployed. The second begins when the request reaches the deployed system: a model service generates tokens, an agent runtime calls tools, and a test result decides what happens next. The two meet at the deployed weights. They also share a bill, so what the second history costs can change a decision made in the first.
 
-The chapter follows one running task: *a user asks an assistant to find a bug
-in a small repository, propose a fix, and explain it.* Building that capability requires
-training. Executing the request requires serving, tools, and feedback from the
-repository. Keeping those phases separate will make their dependencies easier
-to see.
+In the repository, `config.Load` reads a port with `strconv.Atoi`, Go's string-to-integer conversion, and discards the error it returns. The malformed port `80a` therefore loads as 0 and no error comes back, and the test, which expects one, fails every time. The assistant has three tools: it can read a file, edit a file, and run the tests. It pushes nothing and opens no pull request, and the user reads the proposed fix. The flaky-test agent of @sec-the-harness is a larger and different job.
 
-```{figure}
-//| figure: layer-pressure
-//| label: fig-whole-stack-1
-//| fig-cap: "Five layers of the stack against the three pressures used to judge a design, with the resource or property that binds in each cell. Outlined cells mark where the chapter argues each pressure binds hardest: capability in pre-training, efficiency in serving, and trust in the agent runtime. That placement is the chapter's reading, not a measurement. Choosing a layer shows why each of its constraints binds in the bug-fixing task and which chapter develops it."
-```
+## What was the assistant built from?
 
-Two released systems provide concrete architecture examples. Llama 3 uses a
-dense Transformer, which applies nearly all of the model's layers and parameters
-to every token [@grattafiori2024llama]. DeepSeek-V3 is a @gls-moe model that
-activates only a few expert sub-networks for each token: 37 billion of its 671
-billion parameters are active for that token [@deepseek2024deepseekv3]. These
-models are not a controlled comparison of equal capability. They are useful
-because they expose two different cost structures. Later releases in both
-families also use sparse architectures: Meta introduced its first
-mixture-of-experts Llama models in April 2025 [@meta2025llama4], and DeepSeek
-released a preview of its sparse V4 family in April 2026 [@deepseek2026v4].
+The request never touches a training corpus, but the ability to answer it was built from one. A corpus combines text, code, and other data, then loses low-quality records and repeated material. Near-duplicate removal matters for code, because a library copied into thousands of repositories would otherwise count thousands of times. Decontamination checks whether evaluation problems, or close copies of them, have entered the training set. Without it a benchmark may measure recall instead of skill. @sec-data-curation takes these choices up.
 
-## Building the capability: data and tokens
+Llama 3's largest model read 15.6 trillion tokens [@grattafiori2024llama], and DeepSeek-V3 read 14.8 trillion [@deepseek2024deepseekv3]. A token is an integer id for a piece of the input, not necessarily a word. The model reads and writes ids, and a tokenizer converts between text and ids. Whether `strconv.Atoi` becomes one id or several changes the length of every sequence, and every later stage pays per token. @sec-tokenization develops the step from bytes to ids.
 
-The user's request does not pass through a training corpus. The capability to
-handle it was built from one. A training corpus combines text, code, and other
-data, then removes low-quality records and repeated material. Near-duplicate
-removal matters because copying the same repository many times would give it
-more influence than intended. Decontamination checks whether evaluation
-problems, or close copies of them, have entered the training set. Without that
-check, a benchmark may measure recall rather than generalization. These choices
-are the subject of @sec-data-curation.
+## How does a model learn to write `return nil, err`?
 
-Llama 3's largest model was pre-trained on 15.6 trillion tokens
-[@grattafiori2024llama], and DeepSeek-V3 on 14.8 trillion
-[@deepseek2024deepseekv3]. A token is an integer identifier for a piece of the
-input, not necessarily a word. The tokenizer and its vocabulary determine
-whether a variable such as `readUserConfig` becomes one familiar unit or several
-smaller pieces. That representation affects sequence length, multilingual text,
-and how efficiently the model can learn code. @sec-tokenization develops this
-step from bytes to token identifiers.
+Pre-training trains a network of parameters, the learned numbers (also called weights) that the model is made of. It gives the model a prefix and asks it to predict the next token. A loss scores each prediction, a number that grows as the model gives less probability to the token that actually follows. After `if err != nil {`, a model that expects `return` pays less than one that expects something else, and @sec-borrowed-ideas works out what that line costs in bits.
 
-## Pre-training produces a base model
+A training step also propagates the loss backward through the network. That yields a gradient, one number per parameter that says how the parameter should change to lower the loss, and the step moves every parameter a little that way.
 
-Pre-training repeatedly gives the model a prefix and asks it to predict the next
-token. Each prediction is scored by a loss, a number that grows as the model
-assigns less probability to the token that actually follows. Given
-`if err != nil {`, for example, a model that assigns high probability to
-`return` incurs less loss than one that assigns the probability elsewhere. A
-training step computes this prediction error and propagates it backward through
-the network, which yields a gradient for each parameter, a measure of how that
-parameter should change to reduce the loss. The step then updates the model's
-parameters. Repeating the process over a large corpus produces a base model: a
-general predictor of likely continuations, not yet a reliable assistant.
+Repeated over the whole corpus, this produces a base model, a predictor of likely continuations that is not yet an assistant. Asked why a test fails, it may continue with a second question. Two choices set its price. The first is size against data: for a fixed compute budget, parameters and tokens trade against each other, and scaling laws fit how loss responds to each [@kaplan2020scaling; @hoffmann2022chinchilla]. @sec-scaling-laws explains what the fits can and cannot predict. The second is the network's design. The Transformer, a design built on attention, begins with Vaswani et al. [@vaswani2017attention] and is the subject of @sec-transformer-architecture.
 
-For a fixed compute budget, model size and training-token count cannot both grow
-without limit. Empirical scaling laws estimate how loss changes with parameters,
-data, and compute [@kaplan2020scaling]. Hoffmann et al. then studied the balance
-between parameters and tokens that minimizes loss under a training-compute
-budget [@hoffmann2022chinchilla]. @sec-scaling-laws explains what these fits can
-and cannot predict. The Transformer components that perform the prediction,
-including attention, residual connections, and normalization, begin with
-Vaswani et al. [@vaswani2017attention] and are developed in
-@sec-transformer-architecture.
+The architecture also changes what a token costs. Llama 3's 405-billion-parameter model is dense: nearly all of its parameters work on every token [@grattafiori2024llama]. DeepSeek-V3 is a @gls-moe model: its feed-forward layers are split into many expert sub-networks, and a router picks a few for each token. It stores 671 billion parameters and activates 37 billion for each token [@deepseek2024deepseekv3].
 
-Architecture changes the cost of this process. Llama 3's 405-billion-parameter
-model is dense, so most parameterized computation runs for every token
-[@grattafiori2024llama]. DeepSeek-V3 stores a larger pool of expert parameters
-but activates only part of it for each token. DeepSeek-V3 combines this routing
-with @gls-mla, an attention design that shrinks the inference-time cache
-[@deepseek2024deepseekv3]. Sparse activation reduces arithmetic per token, but
-the full expert pool must remain available across the serving system's
-accelerator memory, and routing tokens among experts adds communication and
-load-balancing work.
-@sec-moe-ssm-hybrids examines that trade-off.
+Sparse activation cuts the arithmetic per token, while the whole pool of experts must still sit in the memory of an accelerator, a GPU or similar chip that does the arithmetic (@sec-moe-ssm-hybrids). The two are not a controlled comparison of equal capability. They are useful because they have different cost structures.
 
-At this scale, the training system is part of the model design. Thousands of
-accelerators must exchange gradients, recover from hardware faults, and avoid
-waiting on slow workers. @sec-training-at-scale develops these problems using,
-among other examples, DeepSeek-V3's FP8 mixed-precision training and its reported
-2.788 million H800 GPU-hours for the full training pipeline
-[@deepseek2024deepseekv3].
+::: {.callout-note .dated}
+## As of December 2026
 
-Many training runs add @gls-mid-training before post-training. This phase shifts
-the data mixture toward high-quality or specialized material, such as code and
-mathematics, or extends the sequence length. For the running example, a
-code-heavy mixture can improve repository understanding before instruction
-tuning begins. @sec-mid-training explains why this phase is distinct from both
-broad pre-training and later behavior shaping.
+Later releases of both families also use sparse architectures. Meta introduced its first mixture-of-experts Llama models, Scout and Maverick, in April 2025 and described a third, Behemoth, as still training [@meta2025llama4]. DeepSeek's V4 paper, submitted in April 2026, presents a preview of two mixture-of-experts models, one with 49 billion of 1.6 trillion parameters active and one with 13 billion of 284 billion [@deepseek2026v4]. The larger model's card still calls the series a preview [@deepseek2026v4procard]. A later release of either family may supersede these.
+:::
 
-Part I calls this full sequence *base-model formation*: data preparation,
-pre-training, and the mid-training bridge that produces the raw model later
-adapted for use.
+At this scale the training system is part of the model design. Thousands of accelerators must exchange gradients and survive hardware faults, and DeepSeek-V3's report gives 2.788 million H800 GPU-hours for its full pipeline [@deepseek2024deepseekv3]. @sec-training-at-scale shows how such runs are split and kept stable.
 
-## Post-training shapes behavior
+Many runs then add @gls-mid-training, a phase that shifts the data toward code, mathematics, or longer documents. For this assistant, a code-heavy mix improves how it reads a repository before behavior shaping starts (@sec-mid-training).
 
-A base model continues text. A deployed assistant must instead interpret a
-request, follow constraints, and present a useful result. Supervised fine-tuning
-(@sec-sft-peft) begins this change by training on demonstrations of desired
-responses. A behavior specification and preference dataset then state which
-responses annotators or automated graders prefer (@sec-behavior-specs).
+## How does a base model become an assistant?
 
-Preference training follows two common routes. In reinforcement learning from
-human feedback, a reward model learns to score responses, and the language model
-is treated as a policy, the reinforcement-learning term for the component that
-chooses actions, and optimized to receive higher scores (@sec-rlhf). Direct preference
-methods train from preferred and rejected response pairs without a separate
-reward model (@sec-dpo-variants). Safety tuning adds rules about which
-instructions take priority and when the model should refuse
-(@sec-safety-tuning).
+An assistant must read a request, follow its constraints, and present a result, where a base model only continues text. Supervised fine-tuning begins the change by training on demonstrations of good responses (@sec-sft-peft). Preference data then records which of two responses annotators or automated graders prefer (@sec-behavior-specs). InstructGPT put these steps together in 2022 with a reward model that learned from ranked comparisons [@ouyang2022training].
 
-For the bug-fixing task, post-training turns plausible code completion into a
-sequence of useful behaviors: inspect the repository, state a plan, use tools,
-and explain a patch. Reasoning-oriented training and test-time methods, which
-run while the model answers a request, may also allocate more computation to
-difficult steps. Part IV follows that path from elicitation and search to
-verification, distillation, and inference-time routing (@sec-eliciting-reasoning
-through @sec-inference-time-scaling).
+Two routes turn preferences into training. In reinforcement learning from human feedback, the reward model scores responses and the language model is treated as a policy, the reinforcement-learning name for the model seen as choosing each next token, then optimized for higher scores (@sec-rlhf). Direct preference methods train on pairs of preferred and rejected responses with no separate reward model (@sec-dpo-variants). Safety tuning adds rules for which instruction wins when two disagree, and when to refuse (@sec-safety-tuning).
 
-## Deployment turns weights into a service
+For the bug fix, post-training turns plausible code completion into useful steps: inspect the repository, use tools, and explain a patch. Reasoning-oriented training goes further and lets the model write a chain of thought before it answers, tokens that each call pays for like any others. Part IV follows that path, ending at inference-time scaling (@sec-inference-time-scaling).
 
-A trained checkpoint is a set of weights. A service must load those weights,
-accept concurrent requests, schedule accelerator work, and return tokens within
-a latency budget. Processing the input prompt, called *prefill*, often demands
-substantial arithmetic. Generating later tokens, called *decode*, repeatedly
-reads model weights and is often limited by memory bandwidth.
+::: {.callout-important}
+## What's contested
+Whether reinforcement learning teaches a model new reasoning or brings out what pre-training put there. DeepSeek-R1-Zero showed that reinforcement learning without a preliminary supervised stage can improve reported reasoning performance and produce recognizable reasoning behaviors [@guo2025deepseek]. That result does not settle whether training created capability, made existing capability easier to elicit, or did both (@sec-training-to-reason).
+:::
 
-During generation, each new token draws information from earlier tokens
-through attention, the Transformer operation that relates positions in a
-sequence. Attention needs a key vector and a value vector computed for every
-earlier token. The @gls-kv-cache stores this state so the model does not
-recompute the entire prefix at every step, but the cache grows with the number
-of tokens and active requests. @sec-serving-problem introduces this cost; @sec-memory-scheduling
-explains batching and paging the cache. Speculative decoding proposes several
-tokens cheaply and verifies them with the target model (@sec-faster-decoding).
-Quantization stores selected weights or cache values at lower precision, reducing
-memory and bandwidth at some risk to accuracy (@sec-quantization-kernels).
+## What does serving the request cost?
 
-## Runtime: the request enters the system
+A released model is a set of weight files, tied to a version that was evaluated before release (@sec-model-artifacts, @sec-operational-evaluation). A service must load those weights, accept concurrent requests, schedule accelerator work, and return tokens within a latency budget. Processing the prompt is called *prefill*, and it demands a great deal of arithmetic. Generating the reply is called *decode*. Each decode step reads the model's weights again to produce one token, so it is usually limited by memory bandwidth.
 
-The user's bug report enters the system at this stage. An agent runtime sends
-the request to the model service, interprets the response as text or a tool
-call, executes permitted actions, and returns observations to the model. A
-typical trace reads a file, runs a test, inspects the failure, edits the code,
-and runs the test again. In this trace the model requests each action, and the
-runtime checks the request against the task's permissions before executing it.
-The repository and the test runner then provide the evidence about the result.
+Each new token also draws on every earlier token through attention, the Transformer operation that relates positions in a sequence. Attention needs a key vector and a value vector for each earlier token, and the @gls-kv-cache stores them so the model does not recompute the whole prefix at every step. The cache grows with the number of tokens and active requests, and it decides how many requests fit on one GPU (@sec-serving-problem). DeepSeek-V3 also uses @gls-mla, an attention design that shrinks this cache [@deepseek2024deepseekv3].
 
-@sec-agent-architectures develops this control loop, and @sec-the-harness covers
-the runtime built around it, which the book calls the harness. Some systems use
-retrieval-augmented generation (@sec-rag-retrieval) to select relevant material
-from an index. A code agent may instead use file search and repository tools
-directly. In both cases,
-@sec-context-engineering addresses the same problem. A model call accepts a
-bounded amount of input, called its context, so the runtime must choose which
-instructions, files, tool results, and summaries accompany the next call.
+Three later chapters attack the cost. Paging the cache, and reusing the part that requests share, is @sec-memory-scheduling. Speculative decoding proposes several tokens cheaply and checks them with the real model (@sec-faster-decoding). Quantization stores weights or cache values at lower precision, saving memory and bandwidth at some risk to accuracy (@sec-quantization-kernels).
 
-@fig-whole-stack-pipeline keeps the lifecycle and runtime paths separate. The
-deployed weights connect them: training produces the artifact that serving
-loads, while the request itself moves only through the runtime path.
+## What happens when the request arrives?
+
+An agent runtime is the program that wraps the model in a loop. It sends the request to the model service and reads each reply as text or as a request for a tool. A request for a tool is checked against the task's permissions, executed, and its result returned to the model. @sec-agent-architectures studies this loop, which ReAct proposed in 2022 [@yao2023react], and @sec-the-harness covers the runtime built around it, which the book calls the harness.
+
+The assistant's run has six model calls that alternate with five tool actions. The first call asks to read the test file, and the second to run the test, which fails because `80a` loaded without an error. The third reads the failing function, `Load`. The fourth writes the edit, `if err != nil { return nil, err }`, and the fifth runs the test again, which passes. The sixth call needs no tool. It writes the explanation the user reads.
+
+@fig-whole-stack-pipeline draws the two paths.
 
 ```{dot}
 //| label: fig-whole-stack-pipeline
@@ -181,9 +69,9 @@ loads, while the request itself moves only through the runtime path.
 digraph {
   bgcolor="transparent";
   rankdir=TB;
-  nodesep=0.35; ranksep=0.45;
-  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
-  edge [fontsize=10, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
+  nodesep=0.12; ranksep=0.4;
+  node [shape=box, style="rounded,filled", margin="0.07,0.045", fontname="Helvetica", fontsize=10, color="#6b7280", fontcolor="#6b7280", fillcolor="#f1ece1", penwidth=1.1];
+  edge [fontsize=9, fontname="Helvetica", color="#6b7280", fontcolor="#6b7280"];
   LIFE [shape=plain, style="", label="MODEL LIFECYCLE", fontsize=10];
   subgraph build {
     D [label="curated data"];
@@ -191,7 +79,7 @@ digraph {
     P [label="pre-training"];
     M [label="mid-training"];
     A [label="post-training"];
-    W [label="deployed weights"];
+    W [label="deployed\nweights"];
     { rank=same; D; T; }
     { rank=same; P; M; }
     { rank=same; A; W; }
@@ -201,12 +89,12 @@ digraph {
   subgraph run {
     U [label="user request"];
     G [label="agent runtime"];
-    S [label="model service"];
-    E [label="tools + repository"];
+    S [label="model\nservice"];
+    E [label="tools +\nrepository"];
     { rank=same; S; E; }
     U -> G;
     G -> S [label="model call"];
-    S -> G [label="text or tool request"];
+    S -> G [label="text or\ntool request"];
     G -> E [label="permitted action"];
     E -> G [label="observation"];
   }
@@ -217,25 +105,14 @@ digraph {
 }
 ```
 
+The model sees only what the harness puts in front of it, its context, a bounded amount of input per call. The runtime must choose which instructions, files, and earlier results accompany the next call, and @sec-context-engineering is about that choice. This assistant has no search tool and no index. It reads the files it names, which is enough for a small repository. Where the material is too large to read, systems retrieve passages from an index and put them in the context (@sec-rag-retrieval).
+
 ## Three processes at different timescales
 
-Three repeated processes recur throughout the book, but only two are nested.
-Training happens upstream and produces the weights. A model call then decodes
-one token at a time from those fixed weights. An agent task may contain several
-model calls, interleaved with tool actions and observations.
+Three repeating processes recur throughout the book. The **training loop** processes batches, computes a loss, and updates parameters with gradients, and its cost is shared by every request the released model version serves. The **inference loop** is the decoding inside each model call: every generated token joins the input of the next step while the weights stay fixed, and its cost grows with input and output length. The **agent loop** runs at the task level, where model calls alternate with actions, and its cost and chance of failure accumulate over the run.
 
-The **training loop** processes batches, computes a loss, and updates parameters
-with gradients. Its cost is amortized over a released model version. The
-**decoding loop** runs inside each model call: every generated token becomes
-part of the input to the next step, while the weights remain unchanged. Its cost
-depends on input and output length. The **agent loop** runs at the task level,
-where model calls alternate with actions in an environment. Its total cost and
-failure probability accumulate across the trajectory.
-
-@fig-whole-stack-loops shows these relationships. The agent loop contains model
-calls, and each call contains token-by-token decoding. Training sits above them
-as their dependency rather than inside them. This gives three useful accounting
-units: per model version, per token and model call, and per task.
+@fig-whole-stack-loops draws the bug fix this way. The agent loop contains six calls, each call contains token-by-token decoding, and training sits above both as their dependency. That gives three units of accounting: per model version, per call and token, and per task. In the figure's illustrative trace the six calls read about 29,000 input tokens in all, though the context at the end holds about 6,600, because each call reads the whole growing context again. A service that caches the shared start of the context recomputes less
+(@sec-memory-scheduling).
 
 ```{figure}
 //| figure: process-timescales
@@ -243,140 +120,26 @@ units: per model version, per token and model call, and per task.
 //| fig-cap: "Training, one agent task, and its model calls, each on its own timescale. Top: DeepSeek-V3's reported training run on 2,048 H800 GPUs, which ends at release; the task runs later, on the fixed weights. Middle: one task after release, in which six model calls alternate with five tool actions; the latest call is outlined and drawn below at its own scale, with its prefill, ticks for decoded tokens, and the context it reads and extends. Bottom: the durations on one logarithmic axis, and the tokens and GPU time of each accounting unit so far. Training figures are from the DeepSeek-V3 report [@deepseek2024deepseekv3]; the decode speed and the GPU time per token are DeepSeek's reported serving averages from February 2025; the task's token counts, tool durations, and prefill rate are illustrative."
 ```
 
-The processes are separated in time, but their costs are coupled. Expected
-runtime demand can therefore change a training-time decision.
-
 ::: {.callout-tip}
 ## Constraint arrow
-Training-compute scaling asks which parameter and token allocation minimizes
-loss for a fixed training budget [@hoffmann2022chinchilla]. Deployment adds a
-second term: the expected cost of serving the model. When demand is high enough,
-it can be economical to spend more on training a smaller model that costs less
-per generated token. This is a conditional result, not a rule that smaller
-models are always better [@sardana2024beyond]. The serving workload in
-@sec-serving-problem has reached back into the training decision studied in
-@sec-scaling-laws.
-
-Sparse models express a related pressure through architecture. DeepSeek-V3
-activates 37 billion of 671 billion parameters per token, reducing expert
-arithmetic while paying for a larger resident parameter pool, routing,
-communication, and load balancing [@deepseek2024deepseekv3]. Inference-aware
-model sizing and mixture-of-experts routing are different techniques, but in
-both the expected serving cost shapes choices made before training.
+Serving, the upper layer, reaches back into a training decision. Training-compute scaling asks which split of parameters and tokens gives the lowest loss for a fixed training budget, the compute-optimal point [@hoffmann2022chinchilla]. Serving adds a second term, the cost of every token the model will generate. Meta's Llama 3 report gives this as its reason for training small models far past the compute-optimal point: at the same inference budget they beat compute-optimal ones [@grattafiori2024llama]. @sec-scaling-laws works out the request volume above which that pays [@sardana2024beyond].
 :::
 
-A lifecycle cost comparison between two hypothetical designs makes the
-condition explicit. For a design $j$, let
+## Capability, efficiency, trust
 
-$$
-C_j(V) = T_j + V I_j,
-$$
+The loops describe how the system runs. Three separate questions judge it, and @fig-whole-stack-1 sets them against five layers of the stack: data and tokens, pre-training, post-training, serving, and the agent runtime. Capability asks which tasks the system completes and how reliably: here, whether it finds the defect, writes a correct patch, and explains it. Efficiency asks what that costs in compute, memory, time, and money: here, the six calls, their tokens, and the GPU time behind them. Trust asks what evidence shows that required properties hold and that failures can be detected or contained. An improvement in one can leave the others unchanged or cost them.
 
-where $C_j(V)$ is total lifecycle cost at serving volume $V$, $T_j$ is the
-one-time training cost for a model version, and $I_j$ is the incremental serving
-cost per unit of volume. Suppose design B costs more to train than design A,
-$T_B>T_A$, but less to serve, $I_B<I_A$. B becomes cheaper only above the
-break-even volume
-
-$$
-V^* = \frac{T_B-T_A}{I_A-I_B}.
-$$
-
-This small model omits hardware utilization, prompt processing, memory capacity,
-and engineering labor. It shows only the condition under which expected serving
-cost justifies a larger up-front training cost.
-
-The cell below draws both cost lines and then treats the lifetime volume as
-what it is when training starts, a forecast. It samples a lognormal volume
-around a median of 70 billion tokens, counts the scenarios in which B is
-cheaper, and checks that the lines cross at $V^*$ and that the mean saving
-equals its closed form $(I_A-I_B)\,\mathbb{E}[V]-(T_B-T_A)$. Because cost is
-linear in $V$, the choice that minimizes expected cost depends on the mean
-volume, not the median: with `sigma = 1.2`, B is cheaper in fewer than half of
-the scenarios and still saves on average. Set `sigma = 0.5` and the expected
-saving turns negative while the median stays at 70.
-
-:::: {.runnable}
-```python
-import numpy as np
-import matplotlib.pyplot as plt
-
-# Two hypothetical designs that reach the same quality, in normalized compute
-# units: T is the one-time training cost, I the serving cost per billion tokens.
-T = {"A": 100.0, "B": 140.0}
-I = {"A": 0.80, "B": 0.35}
-V_star = (T["B"] - T["A"]) / (I["A"] - I["B"])
-
-# Lifetime volume is a forecast when training starts: lognormal around a median.
-median, sigma = 70.0, 1.2  # billions of tokens; try sigma = 0.5
-rng = np.random.default_rng(0)
-V = median * np.exp(sigma * rng.standard_normal(100_000))
-saving = (T["A"] + V * I["A"]) - (T["B"] + V * I["B"])  # > 0 where B is cheaper
-
-# Checks: the cost lines cross at V*, and the mean saving has a closed form.
-grid = np.logspace(0, 3, 30_001)
-gap = (T["A"] + grid * I["A"]) - (T["B"] + grid * I["B"])
-assert abs(grid[np.argmin(abs(gap))] / V_star - 1) < 1e-3
-closed = (I["A"] - I["B"]) * median * np.exp(sigma**2 / 2) - (T["B"] - T["A"])
-assert abs(saving.mean() - closed) < 0.02 * abs(closed) + 1
-p_b = np.mean(saving > 0)
-
-fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.2, 6.4))
-for j in T:
-    ax1.plot(grid, T[j] + grid * I[j], label=f"design {j}")
-ax1.axvline(V_star, ls="--", c="grey")
-ax1.text(V_star, 820, f" V* = {V_star:.0f}", va="top")
-ax1.set(xscale="log", xlabel="lifetime volume, B tokens", ylabel="lifecycle cost")
-ax1.legend()
-bins = np.logspace(0, 3.6, 60)
-ax2.hist([V[saving <= 0], V[saving > 0]], bins, stacked=True, label=["A cheaper", "B cheaper"])
-for x, style, name in [(median, ":", "median"), (V_star, "--", "V*"), (V.mean(), "-.", "mean")]:
-    ax2.axvline(x, ls=style, c="grey", lw=1.5, label=name)
-ax2.set(xscale="log", xlabel="forecast volume, B tokens", ylabel="scenarios")
-ax2.legend(fontsize=9)
-fig.suptitle(f"B is cheaper in {p_b:.0%} of scenarios, yet saves {saving.mean():.0f} on average")
-fig.tight_layout()
-print(f"V* = {V_star:.1f}; mean volume {V.mean():.0f}; expected saving of B {saving.mean():.1f} (closed form {closed:.1f})")
+```{figure}
+//| figure: layer-pressure
+//| label: fig-whole-stack-1
+//| fig-cap: "Five layers of the stack against the three questions used to judge a design, with the resource or property that binds in each cell. Outlined cells mark where the text reads each question as binding hardest: capability in pre-training, efficiency in serving, and trust in the agent runtime. That placement is a reading, not a measurement. Choosing a layer shows why each of its constraints binds in the bug-fixing task and which chapter develops it."
 ```
-::::
 
-## Evaluating the system: capability, efficiency, trust
+The outlined cells are an argument. What the base model learned about Go limits what later stages can build on, so capability is mostly set where loss is minimized. Every token of every request pays for weight reads and cache bytes, so efficiency is set in serving. The agent runtime is the one layer that edits files and runs commands, so trust is set where authority is checked.
 
-The three processes describe how the system runs. A second motif provides three
-separate questions for judging a design. They are not coordinates in a fixed
-budget, and an improvement in one does not necessarily reduce another.
+The run's evidence is a single passing test, plus the diff the user will read. The test shows that `Load` now rejects `80a`. It supports one behavior under one set of conditions. The tour ends on that green result, and @sec-field-map starts from what it did not show.
 
-| Dimension | Question | Evidence for the bug-fixing task |
-|---|---|---|
-| Capability | Which tasks can the system complete, and how reliably? | It locates the defect, produces a correct patch, and explains the change. |
-| Efficiency | What compute, memory, latency, energy, and money does that result require? | End-to-end time, model calls, generated tokens, accelerator use, and tool cost. |
-| Trust | What evidence shows that required properties hold and failures can be detected or contained? | A reproducing test, regression tests, review, restricted tool permissions, provenance, and a rollback path. |
-
-A passing test supplies evidence for one behavior under one set of conditions.
-It does not by itself make the patch trustworthy: the test may be incomplete,
-another path may regress, or the agent may have exceeded its authority. Trust
-therefore applies to the whole system, including the model, harness, tools,
-context, and operating controls.
-
-The later evaluation chapters develop this evidence in stages: @sec-benchmarks
-for what a static score measures, @sec-statistical-reliability for uncertainty in
-observed differences, @sec-factuality-grounding for support behind generated
-claims, @sec-evaluating-agents for multi-step trajectories, and
-@sec-oversight-control for constraining capable systems. @sec-economics connects
-capability and resource use to a price that a deployment can sustain.
-
-## How to read from here
-
-The next chapter, @sec-field-map, places these mechanisms in the full structure
-of the book. From there, readers can follow the lifecycle in order or enter at a
-current engineering problem and use the cross-references to recover its
-dependencies.
-
-This first pass establishes two distinctions. Model development and request
-execution are two connected timelines that meet at the deployed weights.
-Capability, efficiency, and trust must be evaluated for the complete deployed
-system, not inferred from model architecture alone. The rest of the book develops the
-mechanisms behind those claims.
+Trust applies to the whole system, the model, harness, tools, context, and operating controls together. @sec-evaluating-agents scores a run like this one by what it did, @sec-security-authorization bounds what the agent may touch, and @sec-economics turns the resource bill into a price.
 
 ## Further reading
 
