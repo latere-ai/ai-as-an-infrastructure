@@ -10,6 +10,60 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Nine more chapters are rewritten** in English and Chinese, each around
+  one running case. For the help desk: *Edge and On-Device Deployment*,
+  *The Production Data Engine*, *Evaluating Agents and Capabilities*,
+  *Operational Evaluation and Governance*, and *The Agent Economy*. The
+  four chapters of Part 0 share a new case, a coding assistant asked to
+  fix one failing test in a small Go repository: *The Whole Stack in One
+  Pass*, *A Field Map and How to Read This Book*, *Borrowed Ideas*, and
+  *The Infrastructure Before This One*.
+- **The nine were read for repeats and cut before release.** Where one of
+  them explained what another chapter explains, it gives the idea in one
+  clause and points there. *Verifiers and Process Supervision* now points
+  to *The Verification Frontier* for the review work that cheaper
+  generation creates, and the introduction to Part 0 describes its four
+  chapters as they are now. *A Field Map and How to Read This Book* no
+  longer has the figure that fitted two curves to loss against compute.
+  The *Scaling Laws* chapter fits the same Chinchilla runs. *Evaluating
+  Agents and Capabilities* no longer repeats the note on Terminal-Bench 4.1
+  that *Benchmarks as Measurement Contracts* gives.
+- **Dated notes were checked on 6 December 2026** in *The Agent Economy*,
+  *Edge and On-Device Deployment*, *The Whole Stack in One Pass*, and *The
+  Infrastructure Before This One*. They now give the Web Bot Auth working
+  group's draft of 29 October, the payment minimums in Stripe's
+  documentation, LiteRT-LM v0.20.1 of 3 December, the devices Apple lists
+  for its AFM Core Advanced model, Gemma 4's parameter counts, and what
+  Chrome's Prompt API requires. *The Whole Stack in One Pass* gains a
+  dated note on Llama 4 and DeepSeek-V4, and *The Infrastructure Before
+  This One* gains one on two generative recommenders. The December note on
+  runtimes in *Edge and On-Device Deployment* replaces its notes of
+  September and November.
+- **Entries on the References page changed.** The Harness-Bench entry has
+  the title and the thirteen authors of the paper's current version, and
+  the entry for the individual Web Bot Auth draft says that the working
+  group's draft replaced it. Three links were updated: Levine's essay on
+  agentic commerce, the Gemma 4 model card, and ONNX Runtime GenAI, whose
+  entry now links to the project's documentation.
+
+### Fixed
+
+- **Four statements in *The Agent Economy* said more than the pages they
+  cited.** Each now follows its source. ACP's page says an agent's
+  application can offer purchases without being the merchant of record,
+  where the chapter said ACP keeps the merchant as the system of record.
+  UCP's page lists payment handlers, where the chapter said payment-token
+  exchange. The x402 repository states no protocol version, where the
+  chapter described a typical version 2 exchange. And the announcement of
+  MPP does not mention the 402 status. Stripe's documentation does, and
+  the chapter now cites it.
+- ***Evaluating Agents and Capabilities* said ToolBench isolates planning,
+  API retrieval, and API calling.** Its paper presents a dataset for
+  training tool use, with a retriever. The sentence now names API-Bank
+  alone.
+
 ## v0.11.10 - 2026-12-06
 
 ### Changed
