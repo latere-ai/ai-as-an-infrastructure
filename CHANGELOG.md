@@ -10,6 +10,13 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **The Chinese edition uses one word each for three more terms.** A
+  model judge is 评判者, an open-weight model is 开放权重, and a support
+  agent is 客服人员. Seven chapters, two summaries, and three figures had
+  used another word.
+
 ## v0.11.16 - 2026-12-08
 
 ### Fixed
