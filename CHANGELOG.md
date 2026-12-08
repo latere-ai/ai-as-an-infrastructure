@@ -10,6 +10,21 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- ***Operating Contracts* is merged into the chapters that own its
+  ideas**, and its address redirects to *Reliability for Nondeterministic
+  Systems*, which already held objectives, error budgets, and incidents.
+  Five short passages moved first: tenant boundaries that are tested one
+  at a time and under contention (*Security and Authorization*), an
+  error-budget policy with a middle state and what an incident must
+  preserve (*Reliability for Nondeterministic Systems*), charges that match
+  no request (*Compute Markets and Unit Economics*), a policy change
+  released like any other (*The Deployment Lifecycle*), and who approves a
+  standing rule after an emergency override (*Operational Evaluation and
+  Governance*). The book now has 93 chapters, and each follows a running
+  case.
+
 ## v0.11.14 - 2026-12-08
 
 ### Changed
