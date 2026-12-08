@@ -10,6 +10,15 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Part introductions and summaries match the rewritten chapters.**
+  Thirty-eight pages in the two languages, the preface among them, said
+  that a chapter covers something it no longer covers, or used a name the
+  chapters dropped. Those sentences were corrected. The introduction and
+  summary of Part XII no longer describe its chapters as a set of
+  contracts.
+
 ## v0.11.13 - 2026-12-08
 
 ### Fixed
