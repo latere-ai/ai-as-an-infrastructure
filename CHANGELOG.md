@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.14 - 2026-12-08
+
 ### Changed
 
 - **Part introductions and summaries match the rewritten chapters.**
