@@ -10,6 +10,12 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **The Chinese reference notes use the same three words.** Eleven
+  notes and summaries on the References and Further reading lists said
+  裁判 or 坐席 where the chapters now say 评判者 and 客服人员.
+
 ## v0.11.17 - 2026-12-08
 
 ### Changed
