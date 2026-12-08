@@ -150,7 +150,7 @@ const COMPS: readonly Comp[] = [
     name: { en: "Self-hosted serving", zh: "自托管推理服务" },
     examples: { en: "vLLM, SGLang; llm-d or Dynamo at scale", zh: "vLLM、SGLang；规模化时用 llm-d 或 Dynamo" },
     more: { en: "vLLM or SGLang behind an OpenAI-compatible endpoint (vLLM also serves the Anthropic Messages API); llm-d or NVIDIA Dynamo for cache-aware routing and disaggregated serving across many replicas.", zh: "对外提供 OpenAI 兼容端点的 vLLM 或 SGLang（vLLM 也提供 Anthropic Messages API）；副本很多时，用 llm-d 或 NVIDIA Dynamo 做感知缓存的路由和分离式服务。" },
-    does: { en: "Open-weight or fine-tuned models on the stack's own GPUs, with continuous batching and prefix caching. It reports overload as 429 or 503 and streams typed events like any provider.", zh: "在自有 GPU 上运行开源权重模型或微调模型，使用连续批处理和前缀缓存。过载时返回 429 或 503，并像其他提供商一样输出带类型的事件流。" },
+    does: { en: "Open-weight or fine-tuned models on the stack's own GPUs, with continuous batching and prefix caching. It reports overload as 429 or 503 and streams typed events like any provider.", zh: "在自有 GPU 上运行开放权重模型或微调模型，使用连续批处理和前缀缓存。过载时返回 429 或 503，并像其他提供商一样输出带类型的事件流。" },
     contracts: ["operation"],
     spans: true,
   },
@@ -172,10 +172,10 @@ const COMPS: readonly Comp[] = [
   },
   {
     id: "evals", layer: "observe",
-    name: { en: "Evaluation and judge", zh: "评测与裁判" },
+    name: { en: "Evaluation and judge", zh: "评测与评判者" },
     examples: { en: "Promptfoo, DeepEval, Braintrust, LangSmith", zh: "Promptfoo、DeepEval、Braintrust、LangSmith" },
-    more: { en: "Promptfoo or DeepEval in CI; Braintrust or LangSmith as hosted evaluation; a judge from a different model family than the one under test.", zh: "在 CI 中运行 Promptfoo 或 DeepEval；以 Braintrust 或 LangSmith 作为托管评测；裁判模型与被测模型来自不同的模型家族。" },
-    does: { en: "Scores sampled traces and release candidates with assertions, reference metrics, and a calibrated judge model, called through the gateway on its own budget.", zh: "用断言、基于参考答案的指标和经过校准的裁判模型，为抽样追踪和候选版本打分；裁判模型通过网关调用，使用单独的预算。" },
+    more: { en: "Promptfoo or DeepEval in CI; Braintrust or LangSmith as hosted evaluation; a judge from a different model family than the one under test.", zh: "在 CI 中运行 Promptfoo 或 DeepEval；以 Braintrust 或 LangSmith 作为托管评测；评判模型与被测模型来自不同的模型家族。" },
+    does: { en: "Scores sampled traces and release candidates with assertions, reference metrics, and a calibrated judge model, called through the gateway on its own budget.", zh: "用断言、基于参考答案的指标和经过校准的评判模型，为抽样追踪和候选版本打分；评判模型通过网关调用，使用单独的预算。" },
     contracts: ["telemetry", "tests"],
   },
   {
@@ -206,7 +206,7 @@ const HOPS: readonly Hop[] = [
   { from: "gateway", to: "serving", cred: "workload", call: { en: "OpenAI-compatible call", zh: "OpenAI 兼容调用" }, detail: { en: "carries an in-cluster service identity over mTLS", zh: "携带集群内基于 mTLS 的服务身份" } },
   { from: "serving", to: "compute", cred: "none", call: { en: "runs on scheduled GPUs", zh: "运行在调度分配的 GPU 上" }, detail: { en: "no request credential; the scheduler places the replicas", zh: "不携带请求凭据，由调度器安排副本位置" } },
   { from: "traces", to: "evals", cred: "workload", call: { en: "sampled traces", zh: "抽样追踪" }, detail: { en: "carries a read-only credential on the trace store", zh: "携带追踪存储上的只读凭据" } },
-  { from: "evals", to: "gateway", cred: "vkey", call: { en: "judge calls", zh: "裁判调用" }, detail: { en: "carries its own virtual key with a separate budget", zh: "携带预算独立的专用虚拟密钥" } },
+  { from: "evals", to: "gateway", cred: "vkey", call: { en: "judge calls", zh: "评判者调用" }, detail: { en: "carries its own virtual key with a separate budget", zh: "携带预算独立的专用虚拟密钥" } },
   { from: "evals", to: "dataset", cred: "workload", call: { en: "promote failing traces", zh: "转入失败追踪" }, detail: { en: "carries a credential that can write only to the regression set", zh: "携带只能写入回归数据集的凭据" } },
 ];
 

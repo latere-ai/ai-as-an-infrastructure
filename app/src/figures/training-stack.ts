@@ -141,9 +141,9 @@ const COMPS: readonly Comp[] = [
   {
     id: "reward", layer: "rl",
     name: { en: "Rewards and verifiers", zh: "奖励与验证器" },
-    examples: { en: "rule checkers, test runners, reward models, model judges", zh: "规则检查器、测试运行器、奖励模型、模型裁判" },
-    more: { en: "Rule-based checkers such as Math-Verify, test runs inside the sandbox, reward-model servers, and model judges served by the same kind of engine as the rollouts.", zh: "Math-Verify 这类规则检查器、在沙箱里执行的测试、奖励模型服务，以及由与 rollout 同类的推理引擎提供服务的模型裁判。" },
-    does: { en: "Scores finished trajectories with a deterministic checker, a test run, a learned reward model, or a model judge. It runs outside the policy's writable boundary and versions its own code.", zh: "用确定性检查器、测试运行、学到的奖励模型或模型裁判，为已完成的轨迹打分。它运行在策略可写范围之外，自身代码也有版本。" },
+    examples: { en: "rule checkers, test runners, reward models, model judges", zh: "规则检查器、测试运行器、奖励模型、模型评判者" },
+    more: { en: "Rule-based checkers such as Math-Verify, test runs inside the sandbox, reward-model servers, and model judges served by the same kind of engine as the rollouts.", zh: "Math-Verify 这类规则检查器、在沙箱里执行的测试、奖励模型服务，以及由与 rollout 同类的推理引擎提供服务的模型评判者。" },
+    does: { en: "Scores finished trajectories with a deterministic checker, a test run, a learned reward model, or a model judge. It runs outside the policy's writable boundary and versions its own code.", zh: "用确定性检查器、测试运行、学到的奖励模型或模型评判者，为已完成的轨迹打分。它运行在策略可写范围之外，自身代码也有版本。" },
     section: "env",
   },
   {

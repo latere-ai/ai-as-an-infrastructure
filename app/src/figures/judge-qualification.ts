@@ -108,17 +108,17 @@ const labels = {
     describe: "{n} cases, {g} labeled good by humans; the judge passes {fp} of the bad cases and fails {ff} of the good ones. Raw agreement {po}, κ {k}. The false-pass rate rests on {b:bad case/bad cases}, 95% interval {lo} to {hi}.",
   },
   zh: {
-    title: "用人工标签验证模型裁判",
+    title: "用人工标签验证模型评判者",
     table: "{n} 个验证用例，人工把其中 {g} 标为好",
     human: "人工标签",
-    judge: "裁判标签",
+    judge: "评判者标签",
     bad: "不好（0）",
     good: "好（1）",
     total: "合计",
     agree: "一致",
     fpass: "假通过",
     ffail: "假不通过",
-    chart: "裁判错误率不变，好用例的比例变化",
+    chart: "评判者错误率不变，好用例的比例变化",
     xTitle: "人工标为好的用例比例（%）",
     po: "原始一致率 p_o",
     kappa: "κ",
@@ -137,7 +137,7 @@ const labels = {
     vRate: "{x} / {k} = {v}，95% 区间 {lo} 到 {hi}",
     noCases: "没有这种人工标签的用例",
     undefined: "没有定义",
-    describe: "{n} 个用例，人工把其中 {g} 标为好；裁判把 {fp} 的不好用例判为通过，把 {ff} 的好用例判为不通过。原始一致率 {po}，κ 为 {k}。假通过率只基于 {b} 个不好用例，95% 区间为 {lo} 到 {hi}。",
+    describe: "{n} 个用例，人工把其中 {g} 标为好；评判者把 {fp} 的不好用例判为通过，把 {ff} 的好用例判为不通过。原始一致率 {po}，κ 为 {k}。假通过率只基于 {b} 个不好用例，95% 区间为 {lo} 到 {hi}。",
   },
 };
 type L = typeof labels.en;
@@ -318,8 +318,8 @@ export default defineFigure({
       kind: "range", label: { en: "Share of cases humans label good", zh: "人工标为好的比例" }, min: PI_MIN, max: PI_MAX, step: 0.01, default: 0.9,
       marks: [{ value: 0.9, label: { en: "example", zh: "示例" } }],
     },
-    falsePass: { kind: "range", label: { en: "Judge passes this share of bad cases", zh: "裁判把不好用例判为通过的比例" }, min: 0, max: 0.5, step: 0.01, default: 0.2 },
-    falseFail: { kind: "range", label: { en: "Judge fails this share of good cases", zh: "裁判把好用例判为不通过的比例" }, min: 0, max: 0.5, step: 0.01, default: 0.1 },
+    falsePass: { kind: "range", label: { en: "Judge passes this share of bad cases", zh: "评判者把不好用例判为通过的比例" }, min: 0, max: 0.5, step: 0.01, default: 0.2 },
+    falseFail: { kind: "range", label: { en: "Judge fails this share of good cases", zh: "评判者把好用例判为不通过的比例" }, min: 0, max: 0.5, step: 0.01, default: 0.1 },
     n: {
       kind: "choice", label: { en: "Qualification cases", zh: "验证用例数" }, default: 200,
       options: [
