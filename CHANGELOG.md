@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.15 - 2026-12-08
+
 ### Changed
 
 - ***Operating Contracts* is merged into the chapters that own its
