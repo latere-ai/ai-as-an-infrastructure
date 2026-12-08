@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.16 - 2026-12-08
+
 ### Fixed
 
 - **Two summaries claimed more than their chapters hold.** The summary of
