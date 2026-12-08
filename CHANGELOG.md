@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.13 - 2026-12-08
+
 ### Fixed
 
 - **The References page listed forty-nine works two or three times.**
