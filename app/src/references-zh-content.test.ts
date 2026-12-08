@@ -16,7 +16,8 @@ const wholeBookTimeout = 240_000;
 
 test("the Chinese References summary overlay contains prose only", () => {
   const overlay = parseBib(summaryOverlay, { errorHandler: () => {} });
-  expect(overlay.entries.length).toBeGreaterThan(280);
+  // 277 after duplicate keys of the same work were merged (was 287)
+  expect(overlay.entries.length).toBeGreaterThan(270);
 
   for (const entry of overlay.entries) {
     const fields = entry.fields as Record<string, unknown>;
