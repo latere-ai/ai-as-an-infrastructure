@@ -10,6 +10,15 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Fixed
+
+- **Two summaries claimed more than their chapters hold.** The summary of
+  Part XII described cost reservation, unknown states, and incidents in
+  the terms of the chapter that was merged away, and the summary of Part X
+  named a record the verification chapter does not describe. Both now
+  follow the chapters. The introduction to Part X restates the chapter's
+  sentence on how fast the task suite was saturated.
+
 ## v0.11.15 - 2026-12-08
 
 ### Changed
