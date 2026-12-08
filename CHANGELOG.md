@@ -10,6 +10,12 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Fixed
+
+- **The References page listed forty-nine works two or three times.**
+  Chapters cited the same work under different keys. Each work is now
+  cited under one key and listed once.
+
 ## v0.11.12 - 2026-12-08
 
 ### Changed
