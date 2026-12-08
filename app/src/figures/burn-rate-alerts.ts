@@ -1,5 +1,5 @@
 // Multiwindow, multi-burn-rate alerting on an event SLO, over one day with one
-// incident. The operating-contracts chapter's burn rate over a window W is
+// incident. The reliability chapter's burn rate over a window W is
 //
 //   β_W = q_W / b,   b = 1 − S*,
 //

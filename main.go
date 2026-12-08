@@ -159,6 +159,12 @@ var redirects = []redirect{
 	// dir, so an old link takes one hop, not two.
 	{regexp.MustCompile(`^/(en|zh)/(?:practice|p10-practical)/(?:\d+-)?wiring-a-2026-stack(?:\.html)?/?$`),
 		`/${1}/practice/wiring-the-application-stack`},
+	// Exception: "Operating Contracts" was merged into the chapters that own its
+	// ideas. Its address goes to the reliability chapter, which holds objectives,
+	// error budgets and incidents. This rule covers the /practice/ path and the
+	// legacy p10-practical dir, so an old link takes one hop.
+	{regexp.MustCompile(`^/(en|zh)/(?:practice|p10-practical)/(?:\d+-)?operating-contracts(?:\.html)?/?$`),
+		`/${1}/practice/reliability-nondeterministic`},
 	// Bulk per-old-part-dir renames (strip optional NN-, remap the part slug).
 	{regexp.MustCompile(`^/(en|zh)/p0-orientation/(?:\d+-)?([a-z0-9-]+?)(?:\.html)?/?$`), `/${1}/orientation/${2}`},
 	{regexp.MustCompile(`^/(en|zh)/p1-foundations/(?:\d+-)?([a-z0-9-]+?)(?:\.html)?/?$`), `/${1}/foundations/${2}`},

@@ -114,8 +114,7 @@ its opening page on the site.
 - **[Part XII, Practice and Operations](https://aaai.latere.ai/en/practice).**
   Choosing a model, serving, edge devices, fine-tuning, agents and sandboxes,
   retrieval, evaluation and observability, wiring a 2026 stack, deployment,
-  reliability, human oversight surfaces, the production data engine, and
-  operating contracts for SLOs, cost governance, incidents, and multi-tenancy.
+  reliability, human oversight surfaces, and the production data engine.
 
 Also on the site: a dated State of the Field page that links each
 development to the chapter that explains it, a

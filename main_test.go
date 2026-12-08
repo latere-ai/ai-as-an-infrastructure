@@ -134,6 +134,11 @@ func TestRouting(t *testing.T) {
 	noloop(t, follow, base, "/en/p3-reasoning/inference-time-scaling/")
 	noloop(t, follow, base, "/zh/infrastructure/verification-frontier/")
 
+	// A merged chapter sends its old addresses to the chapter that took its core.
+	loc(t, nf, base, "/en/practice/operating-contracts", "/en/practice/reliability-nondeterministic", "")
+	loc(t, nf, base, "/zh/p10-practical/14-operating-contracts.html", "/zh/practice/reliability-nondeterministic", "")
+	noloop(t, follow, base, "/en/practice/operating-contracts")
+
 	// Missing content paths answer 404, including the paths a crawler composes.
 	code(t, nf, base, "/zh/nope", 404)
 	code(t, nf, base, "/safety/safety/reasoning/foundations/practice/agents-and-sandboxes", 404)
