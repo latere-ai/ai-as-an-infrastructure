@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.18 - 2026-12-08
+
 ### Changed
 
 - **The Chinese reference notes use the same three words.** Eleven
