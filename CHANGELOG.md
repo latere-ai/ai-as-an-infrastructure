@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.12 - 2026-12-08
+
 ### Changed
 
 - **The Chinese edition uses one word for the help desk.** Eleven chapters
