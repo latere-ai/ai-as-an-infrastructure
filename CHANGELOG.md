@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.19 - 2026-12-09
+
 ### Changed
 
 - **The Chinese edition says 推断 for inference throughout**, as its part
