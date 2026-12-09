@@ -10,6 +10,18 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **The Chinese edition says 推断 for inference throughout**, as its part
+  and chapter titles do, and keeps 推理 for reasoning. Fifteen chapters,
+  three summaries and part pages, two figures, and three glossary
+  definitions had said 推理服务, 推理引擎, or a similar compound.
+
+### Fixed
+
+- **The README counted 94 chapters.** The book has 93 since *Operating
+  Contracts* was merged.
+
 ## v0.11.18 - 2026-12-08
 
 ### Changed
