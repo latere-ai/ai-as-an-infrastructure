@@ -147,7 +147,7 @@ const COMPS: readonly Comp[] = [
   },
   {
     id: "serving", layer: "providers",
-    name: { en: "Self-hosted serving", zh: "自托管推理服务" },
+    name: { en: "Self-hosted serving", zh: "自托管推断服务" },
     examples: { en: "vLLM, SGLang; llm-d or Dynamo at scale", zh: "vLLM、SGLang；规模化时用 llm-d 或 Dynamo" },
     more: { en: "vLLM or SGLang behind an OpenAI-compatible endpoint (vLLM also serves the Anthropic Messages API); llm-d or NVIDIA Dynamo for cache-aware routing and disaggregated serving across many replicas.", zh: "对外提供 OpenAI 兼容端点的 vLLM 或 SGLang（vLLM 也提供 Anthropic Messages API）；副本很多时，用 llm-d 或 NVIDIA Dynamo 做感知缓存的路由和分离式服务。" },
     does: { en: "Open-weight or fine-tuned models on the stack's own GPUs, with continuous batching and prefix caching. It reports overload as 429 or 503 and streams typed events like any provider.", zh: "在自有 GPU 上运行开放权重模型或微调模型，使用连续批处理和前缀缓存。过载时返回 429 或 503，并像其他提供商一样输出带类型的事件流。" },

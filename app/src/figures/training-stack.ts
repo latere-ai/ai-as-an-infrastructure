@@ -135,14 +135,14 @@ const COMPS: readonly Comp[] = [
     name: { en: "Rollout engines", zh: "rollout 引擎" },
     examples: { en: "vLLM, SGLang", zh: "vLLM、SGLang" },
     more: { en: "vLLM or SGLang replicas that generate with the current policy, return token IDs and log-probabilities, and take new weights over NCCL, CUDA IPC, or disk.", zh: "用当前策略生成的 vLLM 或 SGLang 副本，返回词元 ID 和对数概率，通过 NCCL、CUDA IPC 或磁盘接收新权重。" },
-    does: { en: "Generate trajectories with the current policy. They are serving engines inside the training job: batched and cache-aware, and paused or updated in place when new weights arrive.", zh: "用当前策略生成轨迹。它们是训练任务里的推理服务引擎：批处理、复用缓存，新权重到达时暂停或原地更新。" },
+    does: { en: "Generate trajectories with the current policy. They are serving engines inside the training job: batched and cache-aware, and paused or updated in place when new weights arrive.", zh: "用当前策略生成轨迹。它们是训练任务里的推断服务引擎：批处理、复用缓存，新权重到达时暂停或原地更新。" },
     section: "rollout",
   },
   {
     id: "reward", layer: "rl",
     name: { en: "Rewards and verifiers", zh: "奖励与验证器" },
     examples: { en: "rule checkers, test runners, reward models, model judges", zh: "规则检查器、测试运行器、奖励模型、模型评判者" },
-    more: { en: "Rule-based checkers such as Math-Verify, test runs inside the sandbox, reward-model servers, and model judges served by the same kind of engine as the rollouts.", zh: "Math-Verify 这类规则检查器、在沙箱里执行的测试、奖励模型服务，以及由与 rollout 同类的推理引擎提供服务的模型评判者。" },
+    more: { en: "Rule-based checkers such as Math-Verify, test runs inside the sandbox, reward-model servers, and model judges served by the same kind of engine as the rollouts.", zh: "Math-Verify 这类规则检查器、在沙箱里执行的测试、奖励模型服务，以及由与 rollout 同类的推断引擎提供服务的模型评判者。" },
     does: { en: "Scores finished trajectories with a deterministic checker, a test run, a learned reward model, or a model judge. It runs outside the policy's writable boundary and versions its own code.", zh: "用确定性检查器、测试运行、学到的奖励模型或模型评判者，为已完成的轨迹打分。它运行在策略可写范围之外，自身代码也有版本。" },
     section: "env",
   },
@@ -167,7 +167,7 @@ const COMPS: readonly Comp[] = [
     name: { en: "Release", zh: "发布" },
     examples: { en: "safetensors, card, license, signature", zh: "safetensors、模型卡、许可证、签名" },
     more: { en: "Weights converted to safetensors with the tokenizer, chat template, and generation defaults; a model card and license; a signature under the OpenSSF model signing specification; published to a model hub or an OCI registry.", zh: "转换成 safetensors 的权重，连同分词器、对话模板和生成默认值；模型卡和许可证；按 OpenSSF 模型签名规范做的签名；发布到模型仓库或 OCI 镜像仓库。" },
-    does: { en: "Converts the gated checkpoint into a serving artifact, checks that it loads and reproduces the evaluated outputs, signs it, and hands it to serving with its card and license.", zh: "把通过关卡的检查点转换成推理服务用的产物，检查它能加载且能复现评测时的输出，签名后连同模型卡和许可证交给推理服务。" },
+    does: { en: "Converts the gated checkpoint into a serving artifact, checks that it loads and reproduces the evaluated outputs, signs it, and hands it to serving with its card and license.", zh: "把通过关卡的检查点转换成推断服务用的产物，检查它能加载且能复现评测时的输出，签名后连同模型卡和许可证交给推断服务。" },
     section: "release",
   },
   {
@@ -208,7 +208,7 @@ const HOPS: readonly Hop[] = [
   { from: "ckpt", to: "gate", kind: "weights", call: { en: "candidate checkpoints", zh: "候选检查点" } },
   { from: "gate", to: "tracking", kind: "evidence", call: { en: "scores for each checkpoint", zh: "每个检查点的分数" } },
   { from: "gate", to: "release", kind: "evidence", call: { en: "a passed candidate with its report", zh: "通过的候选及其报告" } },
-  { from: "release", to: "out", kind: "weights", call: { en: "signed artifact for serving", zh: "交给推理服务的已签名产物" } },
+  { from: "release", to: "out", kind: "weights", call: { en: "signed artifact for serving", zh: "交给推断服务的已签名产物" } },
 ];
 
 const KIND_ORDER: readonly Kind[] = ["data", "weights", "rollouts", "evidence"];
@@ -273,8 +273,8 @@ const labels = {
     callsIn: "接收",
     hopOut: "到{to}：{call}",
     hopIn: "来自{from}：{call}",
-    out: "推理服务",
-    outLabel: "交给推理服务",
+    out: "推断服务",
+    outLabel: "交给推断服务",
     legend: "箭头颜色表示交接传递的内容",
     legendPhone: "色块颜色表示交接传递的内容",
     kindLine: "{kind}：{list}",
