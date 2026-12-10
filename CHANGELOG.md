@@ -10,6 +10,15 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **The December check of dated notes has begun.** Every sentence of an
+  "As of" note is read again at its source, and a note's month moves to
+  December only when all of it was checked. First: the notes of *Scaling
+  Laws and Compute Allocation*, *Tokenization*, *Beyond Dense
+  Transformers*, and *Training at Scale*, read on 10 December 2026.
+  Nothing in them had changed.
+
 ## v0.11.19 - 2026-12-09
 
 ### Changed
