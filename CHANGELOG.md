@@ -10,6 +10,29 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **The December check reached Parts VIII and IX.** Eight more chapters
+  have all their dated notes at December, among them *The Compute
+  Frontier* and *Scalable Oversight and Control*. *Law, Regulation, and
+  Policy* gives Meta's framework under its new name: version 2.1 of
+  2 October 2026 renamed it the Meta Superintelligence Scaling Framework.
+- **Eleven notes in these two parts keep their earlier month**, because a
+  source refused automated reading or could not be read: one in *Making
+  the Silicon*, five in *Powering It*, four in *Law, Regulation, and
+  Policy*, and one in *Confidential Inference*.
+
+### Fixed
+
+- ***Scalable Oversight and Control* overstated a red-team result.** The
+  UK AI Security Institute found vulnerabilities in every version it
+  tested of Anthropic's monitor, and several vulnerabilities in Google
+  DeepMind's. The chapter had said every version of both.
+- ***The Compute Frontier* said MLCommons lists the Vera Rubin NVL72
+  inference entries as preview** and that an available-system result was
+  still owed. The v6.1 results repository holds a preview and an available
+  system description for both submitters. The note now says that.
+
 ## v0.11.20 - 2026-12-10
 
 ### Changed
