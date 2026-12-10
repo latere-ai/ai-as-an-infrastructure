@@ -15,12 +15,26 @@ committed: the commit log already holds that.
 - **The December check of dated notes has begun.** Every sentence of an
   "As of" note is read again at its source, and a note's month moves to
   December only when all of it was checked. First, on 10 December 2026:
-  the notes of fifteen chapters in Parts I, II, III, VII, and X. In
-  fourteen nothing had changed. *Benchmarks as Measurement Contracts* now
-  gives the GAIA leaderboard as it stood that day (61 entries, the top
+  the notes of thirty-two chapters in Parts I to VII and X. In
+  twenty-seven nothing had changed. *Benchmarks as Measurement Contracts*
+  now gives the GAIA leaderboard as it stood that day (61 entries, the top
   score of 94.35 percent shared by two) and Epoch AI's GPQA Diamond
-  ranking as read that day. One note in *The Verification Frontier* stays
-  dated November, because one of its sources could not be read.
+  ranking as read that day. *Structured and Long-Context Inference* adds
+  that MiniMax's model card now points to a newer model, and *Training
+  Models to Reason* adds verl v0.10.0 of 3 December. One note in *The
+  Verification Frontier* stays dated November, because one of its sources
+  could not be read.
+
+### Fixed
+
+- ***Multi-Agent Systems* quoted METR inexactly.** METR writes that one
+  of the agents it delegated analysis to, GPT-5.6 Sol, "would often
+  uncritically adopt the perspective of the agent in the transcript it was
+  reviewing." The chapter had shortened the quotation and applied it to
+  all the agents.
+- ***Training Agents to Act* called two figures from labs' technical
+  reports the largest.** No source ranks them. The note now says only that
+  the two reports count different things.
 
 ## v0.11.19 - 2026-12-09
 
