@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.22 - 2026-12-10
+
 ### Changed
 
 - **The December check is complete: Parts XI and XII.** Fifteen more
