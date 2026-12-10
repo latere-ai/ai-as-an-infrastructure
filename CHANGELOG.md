@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.21 - 2026-12-10
+
 ### Changed
 
 - **The December check reached Parts VIII and IX.** Eight more chapters
