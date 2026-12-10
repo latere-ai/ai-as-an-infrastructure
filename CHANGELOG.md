@@ -10,6 +10,43 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **The December check is complete: Parts XI and XII.** Fifteen more
+  chapters were read against their sources on 10 December 2026, and
+  fourteen have all their dated notes at December. They give the current
+  releases (vLLM v0.35.0 of 8 December, SGLang v1.0.0 of 4 December, TRL
+  v1.20.0 of 9 December, and the agent frameworks, document parsers, and
+  vector stores named in *Agents, Frameworks, and Sandboxes* and
+  *Retrieval and Document Intelligence*) and the current prices and
+  lists: getdeploying's H100 median of USD 3.81 across 52 providers for
+  the week of 7 December, Modal's H100 at USD 0.001192 per second, the
+  models OpenAI lists for Flex, Anthropic's fast mode, Google's
+  deprecation of Gemini 4 Argon on 1 December, FOCUS 1.5 as published,
+  and Artificial Analysis's cost and tokens per task for four models.
+  *The Model Landscape* and *Choosing a Model* add Alibaba's first
+  open-weight Qwen4 model and Meta's Muse Spark Open.
+- **One note in *The AI Value Chain* keeps November.**
+  Its figures come from a prospectus on a site that refuses automated
+  reading.
+
+### Fixed
+
+- ***The Model Landscape* and *Choosing a Model* gave 30 September 2026
+  for Mistral Large 4.** Mistral announced it on 6 October as a public
+  preview, and its weights followed in late October. The November State
+  of the Field page has the same date and, as a past edition, is not
+  revised.
+- **Seven smaller dates, names, and lists were wrong in the same two parts.**
+  MiniMax announced M3.1 Flash on 19 October, not 17 October. GLM-5.3 was
+  released on 14 August, where *Choosing a Model* said late August. xAI's
+  model list includes Grok 4.5, which the chapter left out. Envoy AI
+  Gateway was renamed Agent Router with v1.2.0 on 7 October, not in
+  September, and Cohere labels one reranker, not the series, previous
+  generation (*Wiring the Application Stack*). FOCUS 1.4 speaks of
+  consumption currency, not virtual currency, and OpenAI lists Flex for
+  more than the four models named (*Compute Markets and Unit Economics*).
+
 ## v0.11.21 - 2026-12-10
 
 ### Changed
