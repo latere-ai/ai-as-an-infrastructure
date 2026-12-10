@@ -10,6 +10,32 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Added
+
+- **State of the Field, December 2026.** The page records the field on
+  10 December 2026 and covers 29 November to 10 December. It is built
+  from the dated notes checked this month: the first open-weight Qwen4
+  model, the retirement of Gemini 4 Argon, the releases of the first ten
+  days of December, and the H100 rental price. It also lists what the
+  November page missed or had wrong, and the thirteen notes that could
+  not be checked and why.
+
+### Fixed
+
+- ***Serving, Gateways, and Compute* cited release pages of older
+  versions** for the current vLLM, llm-d, and Dynamo releases. The
+  sentence now cites each project's own releases.
+- ***Programs, Solvers, and Symbolic Scaffolds* said neither Harmonic nor
+  ByteDance explained how the answers to the determine-the-value problems
+  of IMO 2025 entered their Lean statements.** Both papers do: people
+  translated the problems, and a language model first generated candidate
+  answers.
+- **Three sentences in notes already dated December were tightened** after
+  a second read of the ones a first checker had doubts about: a
+  settlement-payment date now past (*Data Rights and Compliance Economics*), a
+  financing year its source does not show (*The AI Value Chain*), and a
+  release month with no source (*Choosing a Model*).
+
 ## v0.11.22 - 2026-12-10
 
 ### Changed
