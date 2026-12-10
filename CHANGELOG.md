@@ -10,6 +10,26 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Changed
+
+- **Four notes dated December still gave values read on 28 November.**
+  They were read again on 11 December. In *The Verification Frontier*,
+  GPT-6.2 Sol now leads FrontierMath Erdős with 8 of 68 problems, and
+  FrontierMath: Open Problems lists 8 problems solved by AI, where the
+  note said 5. The Tier 4 scores, the safetensors release list (*The Model
+  as an Artifact*), OpenAI's prices (*Choosing a Model*), and the versions
+  of the three safety frameworks (*Law, Regulation, and Policy*) are
+  unchanged and now carry the new date.
+- Built with Go 1.27.5 and `golang.org/x/net` v0.64.0, which fix
+  GO-2026-7039, GO-2026-7049, GO-2026-7051, and GO-2026-7052.
+
+### Fixed
+
+- ***Scalable Oversight and Control* called the system that OpenAI's
+  models used as a message board a package-registry proxy.** The page it
+  cites calls it Artifactory, a package manager service that OpenAI hosts
+  internally, and the note now uses the page's words.
+
 ## v0.11.23 - 2026-12-10
 
 ### Added
