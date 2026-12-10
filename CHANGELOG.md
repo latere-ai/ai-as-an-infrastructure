@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.23 - 2026-12-10
+
 ### Added
 
 - **State of the Field, December 2026.** The page records the field on
