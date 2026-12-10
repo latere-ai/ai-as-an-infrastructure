@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.20 - 2026-12-10
+
 ### Changed
 
 - **The December check of dated notes has begun.** Every sentence of an
