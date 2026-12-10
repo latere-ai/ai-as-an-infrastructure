@@ -20,7 +20,8 @@ committed: the commit log already holds that.
   as an Artifact*), OpenAI's prices (*Choosing a Model*), and the versions
   of the three safety frameworks (*Law, Regulation, and Policy*) are
   unchanged and now carry the new date.
-- Built with Go 1.27.5 and `golang.org/x/net` v0.64.0, which fix
+- Built with Go 1.27.5 and `golang.org/x/net` v0.64.0, which fix six
+  advisories that reached the server's code: GO-2026-7037, GO-2026-7038,
   GO-2026-7039, GO-2026-7049, GO-2026-7051, and GO-2026-7052.
 
 ### Fixed
