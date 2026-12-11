@@ -10,6 +10,8 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+## v0.11.24 - 2026-12-11
+
 ### Changed
 
 - **Four notes dated December still gave values read on 28 November.**
