@@ -10,6 +10,13 @@ committed: the commit log already holds that.
 
 ## Unreleased
 
+### Fixed
+
+- **A role you lose is gone at the next renewal of your sign-in.** A session
+  kept a role that had been taken away until the person signed in again.
+- **A slow or unreachable sign-in service no longer holds up requests.**
+  Sign-ins are checked with the keys at hand while it recovers.
+
 ## v0.11.24 - 2026-12-11
 
 ### Changed
